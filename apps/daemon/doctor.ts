@@ -1,0 +1,205 @@
+import fs from "node:fs";
+
+import { diskUsageBytes } from "../../packages/output-store/index.js";
+import { ReasonCode, type ReasonCode as Code, type Recovery, type ToolResult } from "../../packages/protocol/index.js";
+import {
+  dbPath,
+  detectGitRoots,
+  loadConfig,
+  normalizePath,
+  pipeNameForUser,
+  processExists,
+  stateRoot,
+  tokenPath
+} from "../../packages/security/index.js";
+import { resolvePowerShell } from "../../packages/terminal-core/index.js";
+import { isProcessInJob } from "../../packages/windows-process/index.js";
+import { listNativeTerminals } from "../../packages/native-console/index.js";
+import { independenceReport } from "./process-tree.js";
+import type { Registry } from "./registry.js";
+import type { SessionManager } from "./sessions.js";
+
+export type DoctorFinding = {
+  id: string;
+  ok: boolean;
+  code: Code;
+  message: string;
+};
+
+export function buildDoctor(
+  projectRoot: string,
+  registry: Registry,
+  sessions: SessionManager,
+  ipcListening: boolean
+): ToolResult<Record<string, unknown>> {
+  const project = normalizePath(projectRoot);
+  const git = detectGitRoots(project.display);
+  const independent = independenceReport(process.pid);
+  const inJob = isProcessInJob(process.pid);
+  const listed = sessions.list(project.display);
+  const logs = diskUsageBytes();
+  const config = loadConfig();
+  let shell: { executable: string; kind: string; encoding: string } | { error: string };
+  try {
+    const launch = resolvePowerShell();
+    shell = { executable: launch.executable, kind: launch.kind, encoding: launch.encoding };
+  } catch (error) {
+    shell = { error: error instanceof Error ? error.message : String(error) };
+  }
+
+  const findings: DoctorFinding[] = [];
+  if (!independent.independent) {
+    findings.push({
+      id: "process_tree",
+      ok: false,
+      code: ReasonCode.DAEMON_NOT_INDEPENDENT,
+      message: independent.reason || "Daemon is still parented by Codex or termbridge-mcp"
+    });
+  } else {
+    findings.push({
+      id: "process_tree",
+      ok: true,
+      code: ReasonCode.OK,
+      message: inJob
+        ? "Daemon ancestry looks independent; process is inside a Windows Job Object"
+        : "Daemon is not parented by Codex or termbridge-mcp"
+    });
+  }
+  findings.push({
+    id: "job_object",
+    ok: independent.independent,
+    code: independent.independent ? ReasonCode.OK : ReasonCode.DAEMON_NOT_INDEPENDENT,
+    message: inJob ? "Process is a member of a Windows Job Object" : "Process is not in a Job Object"
+  });
+  findings.push({
+    id: "ipc",
+    ok: ipcListening,
+    code: ipcListening ? ReasonCode.OK : ReasonCode.DAEMON_UNAVAILABLE,
+    message: ipcListening ? `Listening on ${pipeNameForUser()}` : "IPC server is not listening"
+  });
+  const dbOk = fs.existsSync(dbPath());
+  findings.push({
+    id: "registry",
+    ok: dbOk,
+    code: dbOk ? ReasonCode.OK : ReasonCode.STALE_REGISTRY,
+    message: dbOk ? "SQLite registry is present" : "Registry database is missing"
+  });
+  findings.push({
+    id: "encoding",
+    ok: !("error" in shell),
+    code: "error" in shell ? ReasonCode.UNSUPPORTED_SHELL : ReasonCode.OK,
+    message: "error" in shell ? shell.error : `PowerShell startup protocol is ${shell.encoding}`
+  });
+  const natives = listNativeTerminals(project.display);
+  if (!listed.ok && listed.code === ReasonCode.NO_MANAGED_TERMINAL) {
+    findings.push({
+      id: "managed_terminals",
+      ok: natives.length > 0,
+      code: natives.length > 0 ? ReasonCode.OK : ReasonCode.NO_MANAGED_TERMINAL,
+      message: natives.length
+        ? `No TermBridge session; ${natives.length} Codex native tab(s) are readable`
+        : listed.message
+    });
+  } else {
+    findings.push({
+      id: "managed_terminals",
+      ok: true,
+      code: ReasonCode.OK,
+      message: `Found ${listed.terminals?.length ?? 0} TermBridge terminal(s) in this worktree`
+    });
+  }
+  findings.push({
+    id: "codex_native",
+    ok: true,
+    code: ReasonCode.OK,
+    message: natives.length
+      ? `Found ${natives.length} visible Codex native tab(s): ${natives.map((item) => item.name).join(", ")}`
+      : "No Codex native tabs matched this project"
+  });
+
+  const workers = sessions.workerHealth();
+  const deadWorkers = workers.filter((worker) => !worker.ok);
+  if (deadWorkers.length) {
+    findings.push({
+      id: "workers",
+      ok: false,
+      code: ReasonCode.WORKER_UNREACHABLE,
+      message: `${deadWorkers.length} worker process(es) are gone`
+    });
+  } else {
+    findings.push({
+      id: "workers",
+      ok: true,
+      code: ReasonCode.OK,
+      message: workers.length ? `${workers.length} worker process(es) reachable` : "No live workers in this daemon"
+    });
+  }
+
+  const lost = registry.listAll().filter((row) => row.status === "LOST");
+  if (lost.length) {
+    findings.push({
+      id: "lost_terminals",
+      ok: false,
+      code: ReasonCode.STALE_REGISTRY,
+      message: `${lost.length} terminal record(s) are LOST after a worker or PTY exit`
+    });
+  }
+
+  const blocking = findings.find((finding) => !finding.ok && finding.code === ReasonCode.DAEMON_NOT_INDEPENDENT)
+    || findings.find((finding) => !finding.ok && finding.id === "ipc")
+    || findings.find((finding) => !finding.ok && finding.code === ReasonCode.NO_MANAGED_TERMINAL)
+    || findings.find((finding) => !finding.ok);
+
+  const recoveries: Recovery[] = listed.recoveries ?? [];
+  if (lost.length && !recoveries.some((item) => item.action === "create")) {
+    recoveries.push({
+      action: "create",
+      tool: "terminal_create",
+      history_recoverable: false,
+      suggested_command: registry.lastCommand(lost[0]!.id) ?? undefined
+    });
+  }
+
+  const daemonHealthy = independent.independent && ipcListening && dbOk;
+  return {
+    ok: daemonHealthy,
+    code: blocking?.code ?? ReasonCode.OK,
+    message: blocking?.message
+      ?? "Daemon, IPC, registry and encoding look healthy. Check scope is TermBridge only.",
+    scope: {
+      project_root: project.display,
+      project_root_key: project.key,
+      source: "termbridge_registry"
+    },
+    recoveries: recoveries.length ? recoveries : undefined,
+    findings,
+    daemon: {
+      pid: process.pid,
+      ppid: process.ppid,
+      alive: processExists(process.pid),
+      independent: independent.independent,
+      in_job: inJob,
+      ancestry: independent.ancestry,
+      start_mode: config.daemon.start_mode
+    },
+    ipc: {
+      listening: ipcListening,
+      pipe: pipeNameForUser(),
+      token_present: fs.existsSync(tokenPath())
+    },
+    registry: listed,
+    encoding: {
+      startup_protocol: "utf-8",
+      shell
+    },
+    paths: {
+      state_root: stateRoot(),
+      project: project,
+      worktree_root: git.worktreeRoot,
+      git_common_dir: git.gitCommonDir
+    },
+    logs,
+    screens: { state_root: stateRoot() },
+    workers
+  };
+}

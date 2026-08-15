@@ -1,0 +1,238 @@
+#!/usr/bin/env node
+import { McpServer } from "@modelcontextprotocol/server";
+import { serveStdio } from "@modelcontextprotocol/server/stdio";
+import * as z from "zod/v4";
+
+import { ensureDaemonRunning, IpcSession } from "../../packages/ipc-client/index.js";
+import { assertInstructionsBudget, MCP_INSTRUCTIONS, PRODUCT_VERSION } from "../../packages/protocol/index.js";
+
+assertInstructionsBudget();
+
+const optionalId = z.string().optional().describe("Stable TermBridge terminal id");
+const projectRoot = z.string().optional().describe("Project root. Defaults to the current working directory.");
+
+function createServer(): McpServer {
+  const server = new McpServer(
+    { name: "termbridge", version: PRODUCT_VERSION, description: MCP_INSTRUCTIONS },
+    { instructions: MCP_INSTRUCTIONS }
+  );
+  const session = new IpcSession();
+  let ready: Promise<void> | null = null;
+
+  function ensureReady(): Promise<void> {
+    if (!ready) {
+      ready = (async () => {
+        await ensureDaemonRunning();
+        await session.connect();
+      })().catch((error: unknown) => {
+        ready = null;
+        throw error;
+      });
+    }
+    return ready;
+  }
+
+  async function call(method: string, params: Record<string, unknown>, timeoutMs?: number) {
+    await ensureReady();
+    const result = await session.request(method, params, timeoutMs);
+    return {
+      content: [{ type: "text" as const, text: JSON.stringify(result, null, 2) }],
+      structuredContent: result
+    };
+  }
+
+  server.registerTool(
+    "terminal_inspect",
+    {
+      title: "Inspect TermBridge terminal",
+      description:
+        "First tool for checking a terminal. Reads TermBridge sessions and visible Codex native tabs. Keep using built-in exec/shell for this chat.",
+      inputSchema: z.object({
+        id: optionalId,
+        name: z.string().optional().describe("Terminal name in the current project"),
+        project_root: projectRoot
+      }),
+      annotations: { readOnlyHint: true, openWorldHint: false }
+    },
+    async (args) => call("terminal.inspect", args)
+  );
+
+  server.registerTool(
+    "terminal_list",
+    {
+      title: "List TermBridge terminals",
+      description: "List TermBridge sessions and visible Codex native tabs for a project. Prefer terminal_inspect when you just want status.",
+      inputSchema: z.object({ project_root: projectRoot }),
+      annotations: { readOnlyHint: true, openWorldHint: false }
+    },
+    async (args) => call("terminal.list", args)
+  );
+
+  server.registerTool(
+    "terminal_create",
+    {
+      title: "Create TermBridge terminal",
+      description: "Create a persistent PowerShell terminal that survives this chat. Use for servers, simulations, and watches.",
+      inputSchema: z.object({
+        name: z.string().describe("Stable name inside the project, e.g. simulation"),
+        project_root: projectRoot,
+        cwd: z.string().optional(),
+        command: z.string().optional().describe("Optional first command to run"),
+        cols: z.number().int().optional(),
+        rows: z.number().int().optional()
+      }),
+      annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false }
+    },
+    async (args) => call("terminal.create", args)
+  );
+
+  server.registerTool(
+    "terminal_read",
+    {
+      title: "Read TermBridge output",
+      description: "Read incremental output using a cursor returned by terminal_inspect or a previous terminal_read.",
+      inputSchema: z.object({
+        cursor: z.string().describe("Cursor from inspect/read, tb1:<id>:<generation>:<seq>"),
+        max_bytes: z.number().int().optional(),
+        max_lines: z.number().int().optional(),
+        format: z.enum(["plain", "ansi", "screen", "events"]).optional()
+      }),
+      annotations: { readOnlyHint: true, openWorldHint: false }
+    },
+    async (args) => call("terminal.read", args)
+  );
+
+  server.registerTool(
+    "terminal_send",
+    {
+      title: "Write to TermBridge terminal",
+      description: "Write text to a TermBridge session or a visible Codex native tab. Must pass the current generation from inspect.",
+      inputSchema: z.object({
+        id: z.string(),
+        generation: z.number().int(),
+        text: z.string(),
+        submit: z.boolean().optional().describe("Append Enter after the text")
+      }),
+      annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false }
+    },
+    async (args) => call("terminal.send", args)
+  );
+
+  server.registerTool(
+    "terminal_stop",
+    {
+      title: "Stop TermBridge terminal",
+      description: "Send Ctrl+C, then force-kill after a grace period. Destructive.",
+      inputSchema: z.object({
+        id: z.string(),
+        generation: z.number().int(),
+        force: z.boolean().optional()
+      }),
+      annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false }
+    },
+    async (args) => call("terminal.stop", args)
+  );
+
+  server.registerTool(
+    "terminal_doctor",
+    {
+      title: "Diagnose TermBridge",
+      description: "Use only when inspect fails or the user can see a terminal you cannot.",
+      inputSchema: z.object({ project_root: projectRoot }),
+      annotations: { readOnlyHint: true, openWorldHint: false }
+    },
+    async (args) => call("terminal.doctor", args)
+  );
+
+  server.registerTool(
+    "terminal_delete",
+    {
+      title: "Delete TermBridge terminal",
+      description: "Stop the terminal if needed and delete its registry record and logs. Destructive.",
+      inputSchema: z.object({ id: z.string() }),
+      annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false }
+    },
+    async (args) => call("terminal.delete", args)
+  );
+
+  server.registerTool(
+    "terminal_wait",
+    {
+      title: "Wait for TermBridge output",
+      description: "Block until new output, a pattern, or process exit. Max 30s. Prefer inspect/read when you already have a cursor.",
+      inputSchema: z.object({
+        id: optionalId,
+        name: z.string().optional(),
+        cursor: z.string().optional().describe("Start after this cursor"),
+        project_root: projectRoot,
+        pattern: z.string().optional().describe("Substring or regex to match"),
+        regex: z.boolean().optional(),
+        timeout_ms: z.number().int().optional().describe("Wait budget, max 30000"),
+        exit: z.boolean().optional().describe("Also succeed if the process exits")
+      }),
+      annotations: { readOnlyHint: true, openWorldHint: false }
+    },
+    async (args) => {
+      const timeout = Math.max(200, Math.min(30_000, Number(args.timeout_ms ?? 5000)));
+      return call("terminal.wait", args, timeout + 5000);
+    }
+  );
+
+  server.registerTool(
+    "terminal_search",
+    {
+      title: "Search TermBridge output",
+      description: "Search retained output for a substring or regex.",
+      inputSchema: z.object({
+        id: optionalId,
+        name: z.string().optional(),
+        project_root: projectRoot,
+        query: z.string().describe("Substring or regex"),
+        regex: z.boolean().optional(),
+        max_hits: z.number().int().optional()
+      }),
+      annotations: { readOnlyHint: true, openWorldHint: false }
+    },
+    async (args) => call("terminal.search", args)
+  );
+
+  server.registerTool(
+    "terminal_claim_prepare",
+    {
+      title: "Prepare nested terminal claim",
+      description:
+        "When the user can see a native Codex terminal that TermBridge cannot read, prepare a one-time paste command. It starts a nested managed shell. Prior output is not imported.",
+      inputSchema: z.object({
+        name: z.string().describe("Name for the new managed terminal, e.g. simulation"),
+        project_root: projectRoot,
+        cwd: z.string().optional(),
+        command: z.string().optional().describe("Optional first command after the nested shell starts"),
+        cols: z.number().int().optional(),
+        rows: z.number().int().optional()
+      }),
+      annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false }
+    },
+    async (args) => call("terminal.claim_prepare", args)
+  );
+
+  server.registerTool(
+    "terminal_lease",
+    {
+      title: "Claim or release write lease",
+      description: "Acquire a short write lease so another client cannot send at the same time. TTL defaults to 15s.",
+      inputSchema: z.object({
+        id: z.string(),
+        generation: z.number().int(),
+        release: z.boolean().optional(),
+        ttl_ms: z.number().int().optional()
+      }),
+      annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false }
+    },
+    async (args) => call("terminal.lease", args)
+  );
+
+  return server;
+}
+
+void serveStdio(createServer);
+console.error("termbridge-mcp running on stdio");

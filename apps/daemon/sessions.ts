@@ -1,0 +1,1507 @@
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+
+import { logDirFor, OutputStore, sweepRetention } from "../../packages/output-store/index.js";
+import {
+  compileUserRegex,
+  decodeCursor,
+  encodeCursor,
+  failResult,
+  NAME_PATTERN,
+  okResult,
+  ReasonCode,
+  stripAnsi,
+  TerminalStatus,
+  type OutputFormat,
+  type TerminalSummary,
+  type ToolResult
+} from "../../packages/protocol/index.js";
+import { readScreenCheckpoint } from "../../packages/screen-model/checkpoint.js";
+import type { ScreenSnapshot } from "../../packages/protocol/index.js";
+import {
+  detectGitRoots,
+  isPathAllowed,
+  listWorkerMetas,
+  loadConfig,
+  logsRoot,
+  normalizePath,
+  processExists,
+  readWorkerMeta,
+  removeWorkerMeta,
+  type TermBridgeConfig
+} from "../../packages/security/index.js";
+import { claimPasteCommand } from "../../packages/ipc-client/index.js";
+import {
+  findNativeTerminal,
+  isNativeTerminalId,
+  listNativeTerminals,
+  nativeScreen,
+  nativeToSummary,
+  screenSeq,
+  writeNativeTerminal,
+  type NativeTerminal
+} from "../../packages/native-console/index.js";
+import { killProcessTree } from "../../packages/windows-process/index.js";
+import { WorkerClient } from "./worker-client.js";
+import { killProcessIfAlive, spawnWorkerProcess, waitForWorker } from "./worker-spawn.js";
+import { Registry, type TerminalRow } from "./registry.js";
+
+export type AttachListener = (event: { type: "output" | "exit"; data?: string; seq?: number; exitCode?: number | null }) => void;
+
+type LiveSession = {
+  id: string;
+  generation: number;
+  worker: WorkerClient;
+  workerPid: number;
+  attachCount: number;
+  encoding: string;
+  shellKind: string;
+};
+
+type Lease = {
+  clientId: string;
+  until: number;
+};
+
+type PendingClaim = {
+  token: string;
+  name: string;
+  projectRoot: string;
+  cwd?: string;
+  command?: string;
+  cols?: number;
+  rows?: number;
+  createdAt: number;
+  expiresAt: number;
+  clientId?: string;
+  consumed?: boolean;
+  inFlight?: boolean;
+};
+
+const DEFAULT_READ_BYTES = 32 * 1024;
+const DEFAULT_READ_LINES = 200;
+const DEFAULT_LEASE_MS = 15_000;
+const MAX_WAIT_MS = 30_000;
+const CLAIM_TTL_MS = 5 * 60 * 1000;
+const MAX_PENDING_CLAIMS = 16;
+const HEARTBEAT_MS = 3000;
+const SEQ_FLUSH_MS = 200;
+
+export class SessionManager {
+  private readonly live = new Map<string, LiveSession>();
+  private readonly attachListeners = new Map<string, Set<AttachListener>>();
+  private readonly leases = new Map<string, Lease>();
+  private readonly claims = new Map<string, PendingClaim>();
+  private readonly creates = new Map<string, Promise<ToolResult<{ terminal?: TerminalSummary; reused?: boolean }>>>();
+  private readonly pendingSeq = new Map<string, { seq: number; timer: NodeJS.Timeout }>();
+  private readonly config: TermBridgeConfig;
+  private readonly heartbeat: NodeJS.Timeout;
+
+  constructor(private readonly registry: Registry) {
+    this.config = loadConfig();
+    this.heartbeat = setInterval(() => void this.beat(), HEARTBEAT_MS);
+    this.heartbeat.unref();
+  }
+
+  async recover(): Promise<number> {
+    this.sweepOrphans();
+    let recovered = 0;
+    for (const row of this.registry.listActive()) {
+      if (await this.reconnect(row)) {
+        recovered += 1;
+        continue;
+      }
+      await this.handleWorkerGone(row.id, { lost: true });
+    }
+    return recovered;
+  }
+
+  async create(input: {
+    name: string;
+    projectRoot: string;
+    cwd?: string;
+    command?: string;
+    cols?: number;
+    rows?: string | number;
+    clientId?: string;
+  }): Promise<ToolResult<{ terminal?: TerminalSummary; reused?: boolean }>> {
+    const project = normalizePath(input.projectRoot);
+    const key = `${project.key}\0${input.name}`;
+    const inflight = this.creates.get(key);
+    if (inflight) {
+      return inflight.then((result) => {
+        if (!result.ok) return result;
+        return okResult({ terminal: result.terminal, reused: true }, "Reusing in-flight create");
+      });
+    }
+    const run = this.createUnlocked(input, project).finally(() => {
+      if (this.creates.get(key) === run) this.creates.delete(key);
+    });
+    this.creates.set(key, run);
+    return run;
+  }
+
+  list(projectRoot: string): ToolResult<{
+    terminals: TerminalSummary[];
+    native_terminals: TerminalSummary[];
+    other_worktrees: TerminalSummary[];
+  }> {
+    const project = normalizePath(projectRoot);
+    const git = detectGitRoots(project.display);
+    const rows = this.registry.listByProject(project.key);
+    const natives = listNativeTerminals(project.display);
+    const others = git.gitCommonDir
+      ? this.registry.listByGitCommonDir(git.gitCommonDir, project.key)
+      : [];
+    if (rows.length === 0 && natives.length === 0) {
+      return failResult(
+        ReasonCode.NO_MANAGED_TERMINAL,
+        "当前项目没有 TermBridge 受管终端，也没有可读取的 Codex 原生标签。短任务请继续用 Codex 内置 exec/shell。",
+        { terminals: [], native_terminals: [], other_worktrees: others.map((row) => this.toSummary(row, this.live.has(row.id))) },
+        unmanagedRecoveries(),
+        { project_root: project.display, project_root_key: project.key, source: "termbridge_registry" }
+      );
+    }
+    return okResult({
+      terminals: rows.map((row) => this.toSummary(row, this.live.has(row.id))),
+      native_terminals: natives.map(nativeToSummary),
+      other_worktrees: others.map((row) => this.toSummary(row, this.live.has(row.id)))
+    });
+  }
+
+  async inspect(input: {
+    id?: string;
+    name?: string;
+    projectRoot: string;
+    retried?: boolean;
+  }): Promise<ToolResult<Record<string, unknown>>> {
+    const resolved = this.resolve(input);
+    if (!resolved.ok) return resolved;
+    if (!resolved.id) return failResult(ReasonCode.NOT_FOUND, "Unknown terminal");
+    if (isNativeTerminalId(resolved.id)) {
+      const native = findNativeTerminal({ id: resolved.id, refresh: true });
+      if (!native) return failResult(ReasonCode.NOT_FOUND, "Codex native terminal is no longer running");
+      return this.inspectNative(native);
+    }
+    const row = this.registry.get(resolved.id)!;
+    if ((row.status === TerminalStatus.RUNNING || row.status === TerminalStatus.DETACHED) && !this.live.has(row.id)) {
+      if (!(await this.reconnect(row))) await this.handleWorkerGone(row.id, { lost: true });
+    }
+    let live = this.live.get(row.id);
+    let screen: ScreenSnapshot | null = readScreenCheckpoint(row.id, row.generation);
+    let recent = "";
+    let latestSeq = row.latest_seq;
+    let oldestSeq = row.oldest_seq;
+    let encoding = live?.encoding ?? "utf-8";
+    let shell = live?.shellKind ?? row.shell;
+    if (live) {
+      try {
+        const remote = await live.worker.request<{
+          latest_seq: number;
+          oldest_seq: number;
+          encoding: string;
+          shell: string;
+          screen: ScreenSnapshot;
+          recent_output: string;
+          recent_output_plain: string;
+          pid?: number;
+        }>("inspect");
+        screen = remote.screen;
+        recent = remote.recent_output;
+        latestSeq = remote.latest_seq;
+        oldestSeq = remote.oldest_seq;
+        encoding = remote.encoding;
+        shell = remote.shell;
+        this.registry.update(row.id, { latest_seq: latestSeq, oldest_seq: oldestSeq, last_output_at: Date.now(), pid: remote.pid ?? row.pid });
+      } catch {
+        this.forgetLive(row.id);
+        if (!input.retried && (await this.reconnect(row))) {
+          return this.inspect({ ...input, retried: true });
+        }
+        await this.handleWorkerGone(row.id, { lost: true });
+        live = undefined;
+      }
+    } else {
+      const disk = OutputStore.open(row.id, row.generation);
+      recent = disk ? disk.recentText(8 * 1024) : "";
+      latestSeq = disk?.latestSeq ?? row.latest_seq;
+      oldestSeq = disk?.oldestSeq ?? row.oldest_seq;
+    }
+    const generation = row.generation;
+    const cursor = encodeCursor({ terminalId: row.id, generation, nextSeq: (latestSeq || 0) + 1 || 1 });
+    const fresh = this.registry.get(row.id) ?? row;
+    const reachable = Boolean(this.live.get(row.id));
+    const payload = {
+      terminal: this.toSummary(fresh, reachable),
+      screen,
+      recent_output: recent,
+      recent_output_plain: stripAnsi(recent),
+      generation,
+      latest_seq: latestSeq,
+      oldest_seq: oldestSeq,
+      next_cursor: cursor,
+      encoding,
+      shell,
+      last_command: this.registry.lastCommand(row.id, generation),
+      lease: this.leaseInfo(row.id)
+    };
+    if (latestSeq === 0 && fresh.status === TerminalStatus.RUNNING && reachable) {
+      return failResult(ReasonCode.NO_OUTPUT_YET, "Terminal is running but has not produced output yet", {
+        ...payload,
+        recent_output: "",
+        recent_output_plain: ""
+      });
+    }
+    if (fresh.status === TerminalStatus.EXITED) {
+      return failResult(ReasonCode.TERMINAL_EXITED, "Process has exited. Tail output is still readable.", payload, [
+        recreateRecovery(this.registry.lastCommand(row.id, generation), row.name)
+      ]);
+    }
+    if (fresh.status === TerminalStatus.LOST || !reachable) {
+      return failResult(
+        ReasonCode.STALE_REGISTRY,
+        "PTY is gone. Retained logs are still readable; recreate in a managed terminal to continue.",
+        payload,
+        [recreateRecovery(this.registry.lastCommand(row.id, generation), row.name)]
+      );
+    }
+    return okResult(payload);
+  }
+
+  async read(input: {
+    cursor: string;
+    maxBytes?: number;
+    maxLines?: number;
+    format?: OutputFormat;
+  }): Promise<ToolResult<Record<string, unknown>>> {
+    const parsed = decodeCursor(input.cursor);
+    if (!parsed) {
+      return failResult(ReasonCode.INVALID_CURSOR, "Cursor must look like tb1:<id>:<generation>:<seq>");
+    }
+    if (isNativeTerminalId(parsed.terminalId)) {
+      const native = findNativeTerminal({ id: parsed.terminalId, refresh: true });
+      if (!native) return failResult(ReasonCode.NOT_FOUND, "Codex native terminal is no longer running");
+      return this.readNative(native, input.format ?? "plain", parsed.nextSeq);
+    }
+    const row = this.registry.get(parsed.terminalId);
+    if (!row || row.status === TerminalStatus.DELETED) {
+      return failResult(ReasonCode.NOT_FOUND, "Unknown terminal id in cursor");
+    }
+    if (parsed.generation !== row.generation) {
+      return failResult(ReasonCode.GENERATION_MISMATCH, "Cursor belongs to an older process generation", {
+        generation: row.generation,
+        next_cursor: encodeCursor({ terminalId: row.id, generation: row.generation, nextSeq: row.latest_seq + 1 })
+      });
+    }
+    const maxBytes = input.maxBytes ?? DEFAULT_READ_BYTES;
+    const maxLines = input.maxLines ?? DEFAULT_READ_LINES;
+    const live = this.live.get(row.id);
+    if (live) {
+      try {
+        const remote = await live.worker.request<{
+          events?: Array<{ seq: number; ts: number; b64: string }>;
+          nextSeq: number;
+          truncated: boolean;
+          gap: boolean;
+          oldestSeq: number;
+          latestSeq: number;
+        }>("read", { from_seq: parsed.nextSeq, max_bytes: maxBytes, max_lines: maxLines });
+        return this.formatRead(row, input.format ?? "plain", {
+          events: (remote.events ?? []).map((event) => ({ seq: event.seq, ts: event.ts, bytes: Buffer.from(event.b64, "base64") })),
+          nextSeq: remote.nextSeq,
+          truncated: remote.truncated,
+          gap: remote.gap,
+          oldestSeq: remote.oldestSeq,
+          latestSeq: remote.latestSeq
+        });
+      } catch {
+        // fall through to disk
+      }
+    }
+    const store = OutputStore.open(row.id, row.generation);
+    if (!store) {
+      if (row.status === TerminalStatus.LOST) {
+        return failResult(ReasonCode.STALE_REGISTRY, "Terminal record exists but no retained output is available");
+      }
+      return failResult(ReasonCode.WORKER_UNREACHABLE, "Cannot read: PTY is not attached and no log exists");
+    }
+    return this.formatRead(
+      row,
+      input.format ?? "plain",
+      store.read({ fromSeq: parsed.nextSeq, maxBytes, maxLines })
+    );
+  }
+
+  async send(input: { id: string; generation: number; text: string; submit?: boolean; clientId?: string }): Promise<ToolResult> {
+    if (isNativeTerminalId(input.id)) {
+      if (input.generation !== 1) {
+        return failResult(ReasonCode.GENERATION_MISMATCH, "Native Codex tabs always use generation 1");
+      }
+      const written = writeNativeTerminal(input.id, input.text, input.submit !== false);
+      this.registry.audit({
+        clientId: input.clientId,
+        terminalId: input.id,
+        action: "send",
+        argumentDigest: digest(input.text),
+        resultCode: written.ok ? ReasonCode.OK : ReasonCode.WORKER_UNREACHABLE
+      });
+      return written.ok
+        ? okResult({ source: "codex_native" }, written.message)
+        : failResult(ReasonCode.WORKER_UNREACHABLE, written.message);
+    }
+    const gate = this.assertWrite(input.id, input.generation, input.clientId);
+    if (!gate.ok) return gate;
+    try {
+      await this.writeLive(input.id, input.text, Boolean(input.submit));
+    } catch (error) {
+      return failResult(ReasonCode.WORKER_UNREACHABLE, error instanceof Error ? error.message : "Worker write failed");
+    }
+    this.registry.audit({
+      clientId: input.clientId,
+      terminalId: input.id,
+      action: "send",
+      argumentDigest: digest(input.text),
+      resultCode: ReasonCode.OK
+    });
+    return okResult({}, "Input written");
+  }
+
+  sendQuiet(input: { id: string; generation: number; text: string; submit?: boolean; clientId?: string }): void {
+    const gate = this.assertWrite(input.id, input.generation, input.clientId);
+    if (!gate.ok) return;
+    const live = this.live.get(input.id);
+    live?.worker.notify("send", { text: input.text, submit: Boolean(input.submit) });
+  }
+
+  async resize(input: { id: string; generation: number; cols: number; rows: number; clientId?: string }): Promise<ToolResult> {
+    const gate = this.assertWrite(input.id, input.generation, input.clientId);
+    if (!gate.ok) return gate;
+    const live = this.live.get(input.id)!;
+    const cols = Math.max(20, Math.min(400, Math.floor(input.cols)));
+    const rows = Math.max(5, Math.min(120, Math.floor(input.rows)));
+    try {
+      await live.worker.request("resize", { cols, rows });
+    } catch (error) {
+      return failResult(ReasonCode.WORKER_UNREACHABLE, error instanceof Error ? error.message : "Worker resize failed");
+    }
+    this.registry.audit({
+      clientId: input.clientId,
+      terminalId: input.id,
+      action: "resize",
+      argumentDigest: `${cols}x${rows}`,
+      resultCode: ReasonCode.OK
+    });
+    return okResult({ cols, rows }, "Resized");
+  }
+
+  async attach(input: { id: string; generation?: number; listener: AttachListener; clientId?: string }): Promise<ToolResult<{
+    cursor?: string;
+    screen?: ScreenSnapshot | null;
+    attach_count?: number;
+  }>> {
+    const row = this.registry.get(input.id);
+    if (!row || row.status === TerminalStatus.DELETED) {
+      return failResult(ReasonCode.NOT_FOUND, "Unknown terminal");
+    }
+    if (input.generation && input.generation !== row.generation) {
+      return failResult(ReasonCode.GENERATION_MISMATCH, "Attach targeted an old generation");
+    }
+    if (!this.live.has(row.id)) await this.reconnect(row);
+    const live = this.live.get(input.id);
+    if (!live) {
+      return failResult(
+        row.status === TerminalStatus.LOST ? ReasonCode.STALE_REGISTRY : ReasonCode.WORKER_UNREACHABLE,
+        "Cannot attach: worker is not live. Recreate the command in a managed terminal.",
+        undefined,
+        [{ action: "create", tool: "terminal_create", history_recoverable: false, suggested_name: row.name }]
+      );
+    }
+    live.attachCount += 1;
+    this.addListener(input.id, input.listener);
+    await live.worker.request("subscribe");
+    this.registry.update(input.id, { status: TerminalStatus.RUNNING });
+    this.registry.audit({ clientId: input.clientId, terminalId: input.id, action: "attach", resultCode: ReasonCode.OK });
+    const remote = await live.worker.request<{ latest_seq: number; screen: ScreenSnapshot }>("inspect");
+    return okResult(
+      {
+        cursor: encodeCursor({ terminalId: row.id, generation: row.generation, nextSeq: remote.latest_seq + 1 }),
+        screen: remote.screen,
+        attach_count: live.attachCount
+      },
+      "Attached"
+    );
+  }
+
+  detach(input: { id: string; listener: AttachListener; clientId?: string }): ToolResult {
+    const live = this.live.get(input.id);
+    this.removeListener(input.id, input.listener);
+    if (live && live.attachCount > 0) live.attachCount -= 1;
+    if (live && live.attachCount === 0 && this.registry.get(input.id)?.status === TerminalStatus.RUNNING) {
+      this.registry.update(input.id, { status: TerminalStatus.DETACHED });
+    }
+    this.registry.audit({ clientId: input.clientId, terminalId: input.id, action: "detach", resultCode: ReasonCode.OK });
+    return okResult({ attach_count: live?.attachCount ?? 0 }, "Detached");
+  }
+
+  async stop(input: { id: string; generation: number; force?: boolean; clientId?: string }): Promise<ToolResult> {
+    const gate = this.assertWrite(input.id, input.generation, input.clientId, { skipLease: Boolean(input.force) });
+    if (!gate.ok && gate.code !== ReasonCode.WORKER_UNREACHABLE) return gate;
+    const live = this.live.get(input.id);
+    if (!live) {
+      this.registry.markExited(input.id, input.generation, this.registry.get(input.id)?.exit_code ?? null);
+      return okResult({ exit_code: null }, "Terminal was not live; marked exited");
+    }
+    await live.worker.request("stop", { force: Boolean(input.force) });
+    if (input.force) {
+      await sleep(80);
+      await this.shutdownWorker(input.id);
+    }
+    this.registry.audit({ clientId: input.clientId, terminalId: input.id, action: "stop", resultCode: ReasonCode.OK });
+    return okResult({ exit_code: this.registry.get(input.id)?.exit_code ?? null }, "Stop requested");
+  }
+
+  async delete(input: { id: string; clientId?: string }): Promise<ToolResult> {
+    const row = this.registry.get(input.id);
+    if (!row) return failResult(ReasonCode.NOT_FOUND, "Unknown terminal");
+    await this.shutdownWorker(input.id);
+    this.registry.markDeleted(input.id);
+    try {
+      fs.rmSync(path.join(logsRoot(), input.id), { recursive: true, force: true });
+    } catch {
+      // ignore
+    }
+    this.registry.audit({ clientId: input.clientId, terminalId: input.id, action: "delete", resultCode: ReasonCode.OK });
+    return okResult({}, "Terminal deleted");
+  }
+
+  acquireLease(input: { id: string; generation: number; clientId?: string; ttlMs?: number }): ToolResult {
+    const row = this.registry.get(input.id);
+    if (!row || row.status === TerminalStatus.DELETED) return failResult(ReasonCode.NOT_FOUND, "Unknown terminal");
+    if (input.generation !== row.generation) return failResult(ReasonCode.GENERATION_MISMATCH, "Lease targeted an old generation");
+    const clientId = input.clientId || "anon";
+    const current = this.leases.get(input.id);
+    if (current && current.until > Date.now() && current.clientId !== clientId) {
+      return failResult(ReasonCode.CONTROL_CONFLICT, `Write lease held by ${current.clientId}`, {
+        holder: current.clientId,
+        until: current.until
+      });
+    }
+    const ttl = Math.max(1000, Math.min(60_000, input.ttlMs ?? DEFAULT_LEASE_MS));
+    const lease = { clientId, until: Date.now() + ttl };
+    this.leases.set(input.id, lease);
+    this.registry.audit({ clientId, terminalId: input.id, action: "lease", resultCode: ReasonCode.OK });
+    return okResult({ holder: clientId, until: lease.until, ttl_ms: ttl }, "Lease acquired");
+  }
+
+  releaseLease(input: { id: string; clientId?: string }): ToolResult {
+    const current = this.leases.get(input.id);
+    if (current && input.clientId && current.clientId !== input.clientId && current.until > Date.now()) {
+      return failResult(ReasonCode.CONTROL_CONFLICT, "Cannot release another client's lease");
+    }
+    this.leases.delete(input.id);
+    return okResult({}, "Lease released");
+  }
+
+  async wait(input: {
+    id?: string;
+    name?: string;
+    cursor?: string;
+    projectRoot: string;
+    pattern?: string;
+    regex?: boolean;
+    timeoutMs?: number;
+    exit?: boolean;
+  }): Promise<ToolResult<Record<string, unknown>>> {
+    const resolved = input.cursor
+      ? decodeCursor(input.cursor)
+      : input.id
+        ? { terminalId: input.id, generation: this.registry.get(input.id)?.generation ?? 1, nextSeq: (this.registry.get(input.id)?.latest_seq ?? 0) + 1 }
+        : null;
+    if (!resolved) {
+      const found = this.resolve({ id: input.id, name: input.name, projectRoot: input.projectRoot });
+      if (!found.ok || !found.id) return found;
+      if (isNativeTerminalId(found.id)) {
+        const native = findNativeTerminal({ id: found.id, refresh: true });
+        if (!native) return failResult(ReasonCode.NOT_FOUND, "Codex native terminal is no longer running");
+        return this.wait({
+          ...input,
+          id: native.id,
+          cursor: encodeCursor({ terminalId: native.id, generation: 1, nextSeq: 1 })
+        });
+      }
+      const row = this.registry.get(found.id)!;
+      return this.wait({ ...input, id: row.id, cursor: encodeCursor({ terminalId: row.id, generation: row.generation, nextSeq: row.latest_seq + 1 }) });
+    }
+    if (isNativeTerminalId(resolved.terminalId)) {
+      return this.waitNative(resolved.terminalId, input, resolved.nextSeq);
+    }
+    const row = this.registry.get(resolved.terminalId);
+    if (!row) return failResult(ReasonCode.NOT_FOUND, "Unknown terminal");
+    const timeout = Math.max(200, Math.min(MAX_WAIT_MS, input.timeoutMs ?? 5000));
+    let matcher: ((text: string) => boolean) | null = null;
+    if (input.pattern) {
+      if (input.regex) {
+        try {
+          const re = compileUserRegex(input.pattern);
+          matcher = (text) => re.test(text);
+        } catch (error) {
+          return failResult(ReasonCode.INVALID_NAME, error instanceof Error ? error.message : "Invalid regular expression");
+        }
+      } else {
+        matcher = (text) => text.includes(input.pattern!);
+      }
+    }
+    const overlap = Math.max(256, input.pattern ? Math.min(4096, input.pattern.length * 4) : 256);
+    let tail = "";
+    let fromSeq = resolved.nextSeq;
+    const feed = (text: string): boolean => {
+      if (!text) return false;
+      const combined = tail + text;
+      if (!matcher || matcher(combined)) return true;
+      tail = combined.slice(-overlap);
+      return false;
+    };
+
+    const first = await this.read({
+      cursor: encodeCursor({ terminalId: row.id, generation: row.generation, nextSeq: fromSeq }),
+      maxBytes: 64 * 1024,
+      maxLines: 2000,
+      format: "ansi"
+    });
+    if (!first.ok && first.code === ReasonCode.GENERATION_MISMATCH) {
+      return failResult(ReasonCode.GENERATION_MISMATCH, "Terminal generation changed while waiting", {
+        next_cursor: first.next_cursor
+      });
+    }
+    if (!first.ok && first.code === ReasonCode.OUTPUT_GAP) {
+      const next = decodeCursor(String(first.next_cursor || first.oldest_available_cursor || ""));
+      if (next) fromSeq = next.nextSeq;
+    } else if (first.ok) {
+      const next = decodeCursor(String(first.next_cursor || ""));
+      if (next) fromSeq = next.nextSeq;
+      if (typeof first.content === "string" && first.content.length && feed(first.content)) {
+        return okResult({
+          matched: true,
+          reason: matcher ? "pattern" : "output",
+          content: stripAnsi(first.content).slice(0, 4000),
+          next_cursor: first.next_cursor
+        });
+      }
+    }
+    if (input.exit && this.registry.get(row.id)?.status === TerminalStatus.EXITED) {
+      return okResult({
+        matched: true,
+        reason: "exit",
+        exit_code: this.registry.get(row.id)?.exit_code ?? null,
+        next_cursor: encodeCursor({ terminalId: row.id, generation: row.generation, nextSeq: fromSeq })
+      });
+    }
+
+    if (!this.live.has(row.id)) await this.reconnect(row);
+    if (!this.live.has(row.id)) {
+      return this.waitByPolling(row, fromSeq, matcher, input.exit, timeout, feed);
+    }
+
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = (result: ToolResult<Record<string, unknown>>) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        this.removeListener(row.id, listener);
+        resolve(result);
+      };
+      const listener: AttachListener = (event) => {
+        if (event.type === "exit" && input.exit) {
+          finish(
+            okResult({
+              matched: true,
+              reason: "exit",
+              exit_code: event.exitCode ?? null,
+              next_cursor: encodeCursor({ terminalId: row.id, generation: row.generation, nextSeq: fromSeq })
+            })
+          );
+          return;
+        }
+        if (event.type === "output" && typeof event.data === "string") {
+          if (event.seq) fromSeq = Math.max(fromSeq, event.seq + 1);
+          if (feed(event.data)) {
+            finish(
+              okResult({
+                matched: true,
+                reason: matcher ? "pattern" : "output",
+                content: stripAnsi(event.data).slice(0, 4000),
+                next_cursor: encodeCursor({ terminalId: row.id, generation: row.generation, nextSeq: fromSeq })
+              })
+            );
+          }
+        }
+      };
+      this.addListener(row.id, listener);
+      const timer = setTimeout(() => {
+        finish(
+          failResult(ReasonCode.WAIT_TIMEOUT, "Timed out waiting for terminal event", {
+            next_cursor: encodeCursor({ terminalId: row.id, generation: row.generation, nextSeq: fromSeq })
+          })
+        );
+      }, timeout);
+      void this.read({
+        cursor: encodeCursor({ terminalId: row.id, generation: row.generation, nextSeq: fromSeq }),
+        maxBytes: 64 * 1024,
+        maxLines: 2000,
+        format: "ansi"
+      }).then((gap) => {
+        if (done || !gap.ok || typeof gap.content !== "string" || !gap.content.length) return;
+        const next = decodeCursor(String(gap.next_cursor || ""));
+        if (next) fromSeq = next.nextSeq;
+        if (feed(gap.content)) {
+          finish(
+            okResult({
+              matched: true,
+              reason: matcher ? "pattern" : "output",
+              content: stripAnsi(gap.content).slice(0, 4000),
+              next_cursor: gap.next_cursor
+            })
+          );
+        }
+      });
+    });
+  }
+
+  search(input: { id?: string; name?: string; projectRoot: string; query: string; regex?: boolean; maxHits?: number }): ToolResult<{ hits?: unknown[]; count?: number }> {
+    const resolved = this.resolve({ id: input.id, name: input.name, projectRoot: input.projectRoot });
+    if (!resolved.ok || !resolved.id) return resolved;
+    if (isNativeTerminalId(resolved.id)) {
+      const native = findNativeTerminal({ id: resolved.id, refresh: true });
+      if (!native) return failResult(ReasonCode.NOT_FOUND, "Codex native terminal is no longer running");
+      const lines = native.screen;
+      const hits: Array<{ line: number; text: string }> = [];
+      const maxHits = input.maxHits ?? 20;
+      let matcher: (text: string) => boolean = (text) => text.includes(input.query);
+      if (input.regex) {
+        try {
+          const re = compileUserRegex(input.query);
+          matcher = (text) => re.test(text);
+        } catch (error) {
+          return failResult(ReasonCode.INVALID_NAME, error instanceof Error ? error.message : "Invalid regular expression");
+        }
+      }
+      for (let i = 0; i < lines.length && hits.length < maxHits; i += 1) {
+        if (matcher(lines[i]!)) hits.push({ line: i + 1, text: lines[i]! });
+      }
+      return okResult({ hits, count: hits.length, source: "codex_native" }, hits.length ? "Matches found" : "No matches");
+    }
+    const row = this.registry.get(resolved.id)!;
+    const store = OutputStore.open(row.id, row.generation);
+    if (!store) return failResult(ReasonCode.NOT_FOUND, "No retained output to search");
+    let matcher: ((text: string) => boolean) | undefined;
+    if (input.regex) {
+      try {
+        const re = compileUserRegex(input.query);
+        matcher = (text) => re.test(text);
+      } catch (error) {
+        return failResult(ReasonCode.INVALID_NAME, error instanceof Error ? error.message : "Invalid regular expression");
+      }
+    }
+    const hits = store.search({ query: input.query, regex: input.regex, maxHits: input.maxHits, matcher });
+    return okResult({ hits, count: hits.length }, hits.length ? "Matches found" : "No matches");
+  }
+
+  prepareClaim(input: {
+    name: string;
+    projectRoot: string;
+    cwd?: string;
+    command?: string;
+    cols?: number;
+    rows?: number;
+    clientId?: string;
+  }): ToolResult<Record<string, unknown>> {
+    if (!NAME_PATTERN.test(input.name)) {
+      return failResult(ReasonCode.INVALID_NAME, "Terminal name must be alphanumeric with . _ -");
+    }
+    const project = normalizePath(input.projectRoot);
+    if (!isPathAllowed(project.display, this.config.security.allowed_roots)) {
+      return failResult(ReasonCode.PATH_NOT_ALLOWED, "project_root is outside allowed_roots");
+    }
+    const existing = this.registry.findByName(project.key, input.name);
+    if (existing && (existing.status === TerminalStatus.RUNNING || existing.status === TerminalStatus.DETACHED) && this.live.has(existing.id)) {
+      return failResult(ReasonCode.NAME_IN_USE, "A managed terminal with this name is already running. Use inspect instead.", {
+        terminal: this.toSummary(existing, true),
+        history_recoverable: false
+      });
+    }
+    this.sweepClaims();
+    for (const [token, claim] of this.claims) {
+      if (claim.projectRoot === project.display && claim.name === input.name) this.claims.delete(token);
+    }
+    while (this.claims.size >= MAX_PENDING_CLAIMS) {
+      const oldest = [...this.claims.entries()].sort((a, b) => a[1].createdAt - b[1].createdAt)[0];
+      if (!oldest) break;
+      this.claims.delete(oldest[0]);
+    }
+    const token = randomBytes(24).toString("hex");
+    const now = Date.now();
+    const claim: PendingClaim = {
+      token,
+      name: input.name,
+      projectRoot: project.display,
+      cwd: input.cwd ? normalizePath(input.cwd).display : undefined,
+      command: input.command,
+      cols: input.cols,
+      rows: input.rows,
+      createdAt: now,
+      expiresAt: now + CLAIM_TTL_MS,
+      clientId: input.clientId
+    };
+    this.claims.set(token, claim);
+    const command = claimPasteCommand(token);
+    this.registry.audit({
+      clientId: input.clientId,
+      action: "claim_prepare",
+      argumentDigest: digest(`${input.name}:${project.key}`),
+      resultCode: ReasonCode.OK
+    });
+    return okResult(
+      {
+        name: input.name,
+        token,
+        expires_at: claim.expiresAt,
+        expires_in_ms: CLAIM_TTL_MS,
+        command,
+        history_recoverable: false,
+        recoveries: [
+          {
+            action: "paste_and_run",
+            tool: "terminal_claim_prepare",
+            history_recoverable: false as const,
+            suggested_command: command,
+            suggested_name: input.name
+          }
+        ]
+      },
+      "Paste the command into the visible native terminal. Output from before that point will not be imported."
+    );
+  }
+
+  async completeClaim(input: {
+    token: string;
+    cwd?: string;
+    cols?: number;
+    rows?: number;
+    clientId?: string;
+  }): Promise<ToolResult<Record<string, unknown>>> {
+    this.sweepClaims();
+    const pending = this.claims.get(input.token);
+    if (!pending) {
+      return failResult(ReasonCode.CLAIM_INVALID, "Unknown claim token. Call terminal_claim_prepare again.");
+    }
+    if (pending.consumed) {
+      return failResult(ReasonCode.CLAIM_CONSUMED, "This claim token was already used.");
+    }
+    if (pending.expiresAt <= Date.now()) {
+      this.claims.delete(input.token);
+      return failResult(ReasonCode.CLAIM_EXPIRED, "Claim token expired. Call terminal_claim_prepare again.");
+    }
+    if (pending.inFlight) {
+      return failResult(ReasonCode.CLAIM_CONSUMED, "This claim token is already being completed.");
+    }
+    pending.inFlight = true;
+    try {
+      const created = await this.create({
+        name: pending.name,
+        projectRoot: pending.projectRoot,
+        cwd: input.cwd || pending.cwd,
+        command: pending.command,
+        cols: input.cols ?? pending.cols,
+        rows: input.rows ?? pending.rows,
+        clientId: input.clientId || pending.clientId
+      });
+      this.registry.audit({
+        clientId: input.clientId || pending.clientId,
+        terminalId: created.terminal?.id,
+        action: "claim_complete",
+        argumentDigest: digest(pending.name),
+        resultCode: created.code
+      });
+      if (!created.ok) {
+        return {
+          ...created,
+          history_recoverable: false
+        };
+      }
+      pending.consumed = true;
+      return {
+        ...created,
+        claimed: true,
+        history_recoverable: false,
+        message: "Nested shell claimed. Output from before this point was not imported."
+      };
+    } finally {
+      pending.inFlight = false;
+    }
+  }
+
+  snapshot(): {
+    terminals: Array<TerminalSummary & { worker_pid: number | null; lease: { holder: string; until: number } | null }>;
+    workers: Array<{ id: string; worker_pid: number; ok: boolean }>;
+  } {
+    return {
+      terminals: this.registry.listAll().map((row) => ({
+        ...this.toSummary(row, this.live.has(row.id)),
+        worker_pid: row.worker_pid,
+        lease: this.leaseInfo(row.id)
+      })),
+      workers: this.workerHealth()
+    };
+  }
+
+  disconnectAll(): void {
+    this.flushSeqUpdates();
+    for (const id of [...this.live.keys()]) this.forgetLive(id);
+  }
+
+  async killAllWorkers(): Promise<void> {
+    for (const id of [...this.live.keys()]) await this.shutdownWorker(id);
+    for (const row of this.registry.listActive()) await this.shutdownWorker(row.id);
+  }
+
+  workerHealth(): Array<{ id: string; worker_pid: number; ok: boolean }> {
+    return [...this.live.values()].map((live) => ({
+      id: live.id,
+      worker_pid: live.workerPid,
+      ok: processExists(live.workerPid)
+    }));
+  }
+
+  hasLive(id: string): boolean {
+    return this.live.has(id);
+  }
+
+  liveIds(): string[] {
+    return [...this.live.keys()];
+  }
+
+  async disposeAll(): Promise<void> {
+    clearInterval(this.heartbeat);
+    this.flushSeqUpdates();
+    await this.killAllWorkers();
+  }
+
+  sweepLogs(): { deletedSegments: number; deletedDirs: number; bytes: number } {
+    this.registry.pruneAudit();
+    return sweepRetention({
+      maxDiskBytes: this.config.retention.max_disk_mb_total * 1024 * 1024,
+      maxAgeMs: this.config.retention.max_age_days * 24 * 60 * 60 * 1000,
+      protectDirs: this.liveIds().map((id) => {
+        const row = this.registry.get(id);
+        return row ? logDirFor(id, row.generation) : "";
+      }).filter(Boolean)
+    });
+  }
+
+  private async createUnlocked(
+    input: {
+      name: string;
+      projectRoot: string;
+      cwd?: string;
+      command?: string;
+      cols?: number;
+      rows?: string | number;
+      clientId?: string;
+    },
+    project = normalizePath(input.projectRoot)
+  ): Promise<ToolResult<{ terminal?: TerminalSummary; reused?: boolean }>> {
+    if (!NAME_PATTERN.test(input.name)) {
+      return failResult(ReasonCode.INVALID_NAME, "Terminal name must be alphanumeric with . _ -");
+    }
+    if (!isPathAllowed(project.display, this.config.security.allowed_roots)) {
+      return failResult(ReasonCode.PATH_NOT_ALLOWED, "project_root is outside allowed_roots");
+    }
+    const cwd = normalizePath(input.cwd || project.display);
+    const git = detectGitRoots(cwd.display);
+    const existing = this.registry.findByName(project.key, input.name);
+    if (existing && (existing.status === TerminalStatus.RUNNING || existing.status === TerminalStatus.DETACHED)) {
+      if (!this.live.has(existing.id)) await this.reconnect(existing);
+      const live = this.live.get(existing.id);
+      if (live) {
+        return okResult(
+          { terminal: this.toSummary(existing, true), reused: true },
+          "Reusing running terminal with the same name"
+        );
+      }
+    }
+    if (existing && existing.status !== TerminalStatus.DELETED) {
+      await this.shutdownWorker(existing.id);
+      return this.respawn(existing, cwd.display, input);
+    }
+
+    const cols = Number(input.cols ?? this.config.terminal.default_cols);
+    const rows = Number(input.rows ?? this.config.terminal.default_rows);
+    const id = randomUUID();
+    const spawnedPid = spawnWorkerProcess({ id, generation: 1, cwd: cwd.display, cols, rows, command: input.command });
+    let meta;
+    try {
+      meta = await waitForWorker(id);
+    } catch (error) {
+      await this.shutdownWorker(id);
+      killProcessIfAlive(spawnedPid);
+      return failResult(ReasonCode.WORKER_UNREACHABLE, error instanceof Error ? error.message : "Worker failed to start");
+    }
+    const now = Date.now();
+    const row = {
+      id,
+      project_root: project.display,
+      project_root_key: project.key,
+      worktree_root: git.worktreeRoot,
+      git_common_dir: git.gitCommonDir,
+      name: input.name,
+      shell: "powershell",
+      cwd: cwd.display,
+      status: TerminalStatus.RUNNING,
+      generation: 1,
+      pid: meta.ptyPid,
+      pid_started_at: meta.ptyStartedAt,
+      worker_pid: meta.pid,
+      created_at: now,
+      last_output_at: null,
+      exit_code: null,
+      latest_seq: 0,
+      oldest_seq: 1
+    };
+    try {
+      this.registry.insert(row, input.command ?? null);
+    } catch {
+      await this.shutdownWorker(id);
+      killProcessIfAlive(spawnedPid);
+      const again = this.registry.findByName(project.key, input.name);
+      if (again) {
+        if (!this.live.has(again.id)) await this.reconnect(again);
+        const live = this.live.get(again.id);
+        if (live) {
+          return okResult({ terminal: this.toSummary(again, true), reused: true }, "Reusing running terminal with the same name");
+        }
+      }
+      return failResult(ReasonCode.NAME_IN_USE, "A managed terminal with this name already exists");
+    }
+    await this.adoptWorker(row, meta.pipe, meta.pid, meta.encoding, meta.shellKind);
+    this.registry.audit({ clientId: input.clientId, terminalId: id, action: "create", resultCode: ReasonCode.OK });
+    return okResult({ terminal: this.toSummary(row, true), reused: false }, "Terminal created");
+  }
+
+  private async waitByPolling(
+    row: TerminalRow,
+    fromSeq: number,
+    matcher: ((text: string) => boolean) | null,
+    exit: boolean | undefined,
+    timeout: number,
+    feed: (text: string) => boolean
+  ): Promise<ToolResult<Record<string, unknown>>> {
+    const deadline = Date.now() + timeout;
+    let seq = fromSeq;
+    while (Date.now() < deadline) {
+      const latest = this.registry.get(row.id);
+      if (exit && latest?.status === TerminalStatus.EXITED) {
+        return okResult({
+          matched: true,
+          reason: "exit",
+          exit_code: latest.exit_code,
+          next_cursor: encodeCursor({ terminalId: row.id, generation: row.generation, nextSeq: seq })
+        });
+      }
+      const read = await this.read({
+        cursor: encodeCursor({ terminalId: row.id, generation: row.generation, nextSeq: seq }),
+        maxBytes: 64 * 1024,
+        maxLines: 2000,
+        format: "ansi"
+      });
+      if (read.ok && typeof read.content === "string" && read.content.length) {
+        const next = decodeCursor(String(read.next_cursor || ""));
+        if (next) seq = next.nextSeq;
+        if (feed(read.content)) {
+          return okResult({
+            matched: true,
+            reason: matcher ? "pattern" : "output",
+            content: stripAnsi(read.content).slice(0, 4000),
+            next_cursor: read.next_cursor
+          });
+        }
+      }
+      await sleep(400);
+    }
+    return failResult(ReasonCode.WAIT_TIMEOUT, "Timed out waiting for terminal event", {
+      next_cursor: encodeCursor({ terminalId: row.id, generation: row.generation, nextSeq: seq })
+    });
+  }
+
+  private formatRead(
+    row: TerminalRow,
+    format: OutputFormat,
+    slice: { events: Array<{ seq: number; ts: number; bytes: Buffer }>; nextSeq: number; truncated: boolean; gap: boolean; oldestSeq: number; latestSeq: number }
+  ): ToolResult<Record<string, unknown>> {
+    if (slice.gap) {
+      return failResult(ReasonCode.OUTPUT_GAP, "Requested cursor is older than retained output", {
+        oldest_available_cursor: encodeCursor({ terminalId: row.id, generation: row.generation, nextSeq: slice.oldestSeq }),
+        next_cursor: encodeCursor({ terminalId: row.id, generation: row.generation, nextSeq: slice.oldestSeq }),
+        generation: row.generation,
+        oldest_seq: slice.oldestSeq,
+        latest_seq: slice.latestSeq
+      });
+    }
+    const raw = Buffer.concat(slice.events.map((event) => event.bytes)).toString("utf8");
+    let content = raw;
+    if (format === "plain") content = stripAnsi(raw);
+    if (format === "screen") {
+      const snap = readScreenCheckpoint(row.id, row.generation);
+      content = snap ? snap.visible.join("\n") : stripAnsi(raw);
+    }
+    if (format === "events") {
+      content = JSON.stringify(slice.events.map((event) => ({ seq: event.seq, ts: event.ts, text: event.bytes.toString("utf8") })));
+    }
+    return okResult({
+      content,
+      format,
+      truncated: slice.truncated,
+      next_cursor: encodeCursor({ terminalId: row.id, generation: row.generation, nextSeq: slice.nextSeq }),
+      generation: row.generation,
+      latest_seq: slice.latestSeq,
+      oldest_seq: slice.oldestSeq
+    });
+  }
+
+  private async writeLive(id: string, text: string, submit: boolean): Promise<void> {
+    let live = this.live.get(id);
+    if (!live) throw new Error("worker is not attached");
+    try {
+      await live.worker.request("send", { text, submit });
+    } catch {
+      this.forgetLive(id);
+      const row = this.registry.get(id);
+      if (row && (await this.reconnect(row))) {
+        live = this.live.get(id);
+        if (live) {
+          await live.worker.request("send", { text, submit });
+          return;
+        }
+      }
+      await this.handleWorkerGone(id, { lost: true });
+      throw new Error("Worker write failed");
+    }
+  }
+
+  private assertWrite(
+    id: string,
+    generation: number,
+    clientId?: string,
+    options?: { skipLease?: boolean }
+  ): ToolResult {
+    const row = this.registry.get(id);
+    if (!row || row.status === TerminalStatus.DELETED) return failResult(ReasonCode.NOT_FOUND, "Unknown terminal");
+    if (generation !== row.generation) return failResult(ReasonCode.GENERATION_MISMATCH, "Write targeted an old generation");
+    if (!this.live.has(id)) return failResult(ReasonCode.WORKER_UNREACHABLE, "Cannot write: worker is not attached");
+    if (options?.skipLease) return okResult({});
+    const client = clientId || "anon";
+    const current = this.leases.get(id);
+    if (current && current.until > Date.now() && current.clientId !== client) {
+      return failResult(ReasonCode.CONTROL_CONFLICT, `Write lease held by ${current.clientId} until ${new Date(current.until).toISOString()}`, {
+        holder: current.clientId,
+        until: current.until
+      });
+    }
+    this.leases.set(id, { clientId: client, until: Date.now() + DEFAULT_LEASE_MS });
+    return okResult({});
+  }
+
+  private sweepClaims(): void {
+    const now = Date.now();
+    for (const [token, claim] of this.claims) {
+      if (claim.expiresAt <= now) this.claims.delete(token);
+    }
+  }
+
+  private leaseInfo(id: string): { holder: string; until: number } | null {
+    const lease = this.leases.get(id);
+    if (!lease || lease.until <= Date.now()) return null;
+    return { holder: lease.clientId, until: lease.until };
+  }
+
+  private async respawn(
+    existing: TerminalRow,
+    cwd: string,
+    input: { command?: string; cols?: number; rows?: string | number; clientId?: string }
+  ): Promise<ToolResult<{ terminal?: TerminalSummary; reused?: boolean }>> {
+    const cols = Number(input.cols ?? this.config.terminal.default_cols);
+    const rows = Number(input.rows ?? this.config.terminal.default_rows);
+    const generation = existing.generation + 1;
+    const spawnedPid = spawnWorkerProcess({ id: existing.id, generation, cwd, cols, rows, command: input.command });
+    let meta;
+    try {
+      meta = await waitForWorker(existing.id);
+    } catch (error) {
+      await this.shutdownWorker(existing.id);
+      killProcessIfAlive(spawnedPid);
+      return failResult(ReasonCode.WORKER_UNREACHABLE, error instanceof Error ? error.message : "Worker failed to start");
+    }
+    this.registry.update(existing.id, {
+      status: TerminalStatus.RUNNING,
+      generation,
+      pid: meta.ptyPid,
+      pid_started_at: meta.ptyStartedAt,
+      worker_pid: meta.pid,
+      cwd,
+      exit_code: null,
+      latest_seq: 0,
+      oldest_seq: 1
+    });
+    this.registry.insertGeneration(existing.id, generation, input.command ?? null);
+    const row = this.registry.get(existing.id)!;
+    await this.adoptWorker(row, meta.pipe, meta.pid, meta.encoding, meta.shellKind);
+    this.registry.audit({ clientId: input.clientId, terminalId: existing.id, action: "respawn", resultCode: ReasonCode.OK });
+    return okResult({ terminal: this.toSummary(row, true), reused: false }, "Terminal recreated with a new generation");
+  }
+
+  private async reconnect(row: TerminalRow): Promise<boolean> {
+    const meta = readWorkerMeta(row.id);
+    if (!meta || meta.generation !== row.generation || !processExists(meta.pid)) return false;
+    try {
+      await this.adoptWorker(row, meta.pipe, meta.pid, meta.encoding, meta.shellKind);
+      this.registry.update(row.id, { status: TerminalStatus.RUNNING, worker_pid: meta.pid, pid: meta.ptyPid });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private async adoptWorker(row: TerminalRow, pipe: string, workerPid: number, encoding: string, shellKind: string): Promise<void> {
+    const worker = new WorkerClient(pipe);
+    await worker.connect();
+    await worker.request("ping");
+    worker.onNotification = (note) => {
+      if (note.method === "terminal.output") {
+        const seq = Number(note.params?.seq ?? 0);
+        for (const listener of this.attachListeners.get(row.id) ?? []) {
+          listener({ type: "output", data: String(note.params?.data ?? ""), seq });
+        }
+        this.noteOutput(row.id, seq);
+      }
+      if (note.method === "terminal.exit") {
+        this.flushSeq(row.id);
+        this.registry.markExited(row.id, row.generation, Number(note.params?.exit_code ?? 0));
+        for (const listener of this.attachListeners.get(row.id) ?? []) {
+          listener({ type: "exit", exitCode: Number(note.params?.exit_code ?? 0) });
+        }
+        this.forgetLive(row.id);
+      }
+    };
+    worker.onClose = () => {
+      if (this.live.get(row.id)?.worker === worker) {
+        void this.handleWorkerGone(row.id, { lost: true });
+      }
+    };
+    await worker.request("subscribe");
+    this.live.set(row.id, {
+      id: row.id,
+      generation: row.generation,
+      worker,
+      workerPid,
+      attachCount: 0,
+      encoding,
+      shellKind
+    });
+  }
+
+  private noteOutput(id: string, seq: number): void {
+    const current = this.pendingSeq.get(id);
+    if (current) {
+      current.seq = Math.max(current.seq, seq);
+      return;
+    }
+    const entry = {
+      seq,
+      timer: setTimeout(() => {
+        this.flushSeq(id);
+      }, SEQ_FLUSH_MS)
+    };
+    entry.timer.unref();
+    this.pendingSeq.set(id, entry);
+  }
+
+  private flushSeq(id: string): void {
+    const pending = this.pendingSeq.get(id);
+    if (!pending) return;
+    clearTimeout(pending.timer);
+    this.pendingSeq.delete(id);
+    this.registry.update(id, { last_output_at: Date.now(), latest_seq: pending.seq });
+  }
+
+  private flushSeqUpdates(): void {
+    for (const id of [...this.pendingSeq.keys()]) this.flushSeq(id);
+  }
+
+  private addListener(id: string, listener: AttachListener): void {
+    let set = this.attachListeners.get(id);
+    if (!set) {
+      set = new Set();
+      this.attachListeners.set(id, set);
+    }
+    set.add(listener);
+  }
+
+  private removeListener(id: string, listener: AttachListener): void {
+    const set = this.attachListeners.get(id);
+    if (!set) return;
+    set.delete(listener);
+    if (set.size === 0) this.attachListeners.delete(id);
+  }
+
+  private forgetLive(id: string): void {
+    const live = this.live.get(id);
+    if (live) {
+      live.worker.onClose = null;
+      live.worker.onNotification = null;
+      live.worker.close();
+    }
+    this.live.delete(id);
+    this.flushSeq(id);
+  }
+
+  private async handleWorkerGone(id: string, options?: { lost?: boolean }): Promise<void> {
+    const row = this.registry.get(id);
+    this.forgetLive(id);
+    if (row?.pid) killProcessTree(row.pid);
+    const meta = readWorkerMeta(id);
+    if (meta?.pid) killProcessTree(meta.pid);
+    removeWorkerMeta(id);
+    if (options?.lost && row && row.status !== TerminalStatus.EXITED && row.status !== TerminalStatus.DELETED) {
+      this.registry.markLost(id);
+    }
+  }
+
+  private async shutdownWorker(id: string): Promise<void> {
+    const live = this.live.get(id);
+    const meta = readWorkerMeta(id);
+    const row = this.registry.get(id);
+    try {
+      if (live) await live.worker.request("shutdown", {}, 2000);
+    } catch {
+      // ignore
+    }
+    const pid = live?.workerPid ?? meta?.pid;
+    if (pid) killProcessTree(pid);
+    if (row?.pid) killProcessTree(row.pid);
+    if (meta?.ptyPid) killProcessTree(meta.ptyPid);
+    this.forgetLive(id);
+    removeWorkerMeta(id);
+  }
+
+  private async beat(): Promise<void> {
+    for (const live of [...this.live.values()]) {
+      if (!processExists(live.workerPid)) {
+        await this.handleWorkerGone(live.id, { lost: true });
+        continue;
+      }
+      try {
+        await live.worker.request("ping", {}, 1500);
+      } catch {
+        await this.handleWorkerGone(live.id, { lost: true });
+      }
+    }
+  }
+
+  private sweepOrphans(): void {
+    const known = new Set(this.registry.listActive().map((row) => row.id));
+    for (const meta of listWorkerMetas()) {
+      if (known.has(meta.id)) continue;
+      killProcessTree(meta.pid);
+      if (meta.ptyPid) killProcessTree(meta.ptyPid);
+      removeWorkerMeta(meta.id);
+    }
+  }
+
+  private resolve(input: { id?: string; name?: string; projectRoot: string }): ToolResult<{ id?: string; terminals?: TerminalSummary[] }> {
+    if (input.id) {
+      if (isNativeTerminalId(input.id)) {
+        const native = findNativeTerminal({ id: input.id });
+        if (!native) return failResult(ReasonCode.NOT_FOUND, "Unknown native terminal id");
+        return okResult({ id: native.id });
+      }
+      const row = this.registry.get(input.id);
+      if (!row || row.status === TerminalStatus.DELETED) {
+        return failResult(ReasonCode.NOT_FOUND, "Unknown terminal id");
+      }
+      return okResult({ id: row.id });
+    }
+    const project = normalizePath(input.projectRoot);
+    const natives = listNativeTerminals(project.display);
+    if (input.name) {
+      const row = this.registry.findByName(project.key, input.name);
+      if (row) return okResult({ id: row.id });
+      const native = findNativeTerminal({ name: input.name, projectRoot: project.display });
+      if (native) return okResult({ id: native.id });
+      return failResult(
+        ReasonCode.NO_MANAGED_TERMINAL,
+        "当前项目没有这个名称的 TermBridge 或 Codex 原生终端。短任务请继续用 Codex 内置 exec/shell。",
+        { native_terminals: natives.map(nativeToSummary) },
+        unmanagedRecoveries(undefined, input.name),
+        { project_root: project.display, project_root_key: project.key, source: "termbridge_registry" }
+      );
+    }
+    const rows = this.registry.listByProject(project.key);
+    if (rows.length === 1 && natives.length === 0) return okResult({ id: rows[0]!.id });
+    if (rows.length === 0 && natives.length === 1) return okResult({ id: natives[0]!.id });
+    if (rows.length + natives.length > 1) {
+      return failResult(ReasonCode.MULTIPLE_TERMINALS, "Multiple terminals exist; pass id or name", {
+        terminals: rows.map((row) => this.toSummary(row, this.live.has(row.id))),
+        native_terminals: natives.map(nativeToSummary)
+      });
+    }
+    if (rows.length === 1) return okResult({ id: rows[0]!.id });
+    return failResult(
+      ReasonCode.NO_MANAGED_TERMINAL,
+      "当前项目没有 TermBridge 受管终端，也没有可读取的 Codex 原生标签。短任务请继续用 Codex 内置 exec/shell。",
+      { terminals: [], native_terminals: [] },
+      unmanagedRecoveries(),
+      { project_root: project.display, project_root_key: project.key, source: "termbridge_registry" }
+    );
+  }
+
+  private async waitNative(
+    id: string,
+    input: { pattern?: string; regex?: boolean; timeoutMs?: number },
+    fromSeq = 1
+  ): Promise<ToolResult<Record<string, unknown>>> {
+    const timeout = Math.max(200, Math.min(MAX_WAIT_MS, input.timeoutMs ?? 5000));
+    let matcher: ((text: string) => boolean) | null = null;
+    if (input.pattern) {
+      if (input.regex) {
+        try {
+          const re = compileUserRegex(input.pattern);
+          matcher = (text) => re.test(text);
+        } catch (error) {
+          return failResult(ReasonCode.INVALID_NAME, error instanceof Error ? error.message : "Invalid regular expression");
+        }
+      } else {
+        matcher = (text) => text.includes(input.pattern!);
+      }
+    }
+    const deadline = Date.now() + timeout;
+    let last = "";
+    while (Date.now() <= deadline) {
+      const native = findNativeTerminal({ id, refresh: true });
+      if (!native) return failResult(ReasonCode.NOT_FOUND, "Codex native terminal is no longer running");
+      last = native.screen_text;
+      const seq = screenSeq(last);
+      const changed = seq !== fromSeq;
+      if ((matcher && matcher(last)) || (!matcher && changed)) {
+        return okResult({
+          matched: true,
+          reason: matcher ? "pattern" : "output",
+          content: last.slice(-4000),
+          next_cursor: encodeCursor({ terminalId: native.id, generation: 1, nextSeq: seq }),
+          source: "codex_native"
+        });
+      }
+      await sleep(200);
+    }
+    return failResult(ReasonCode.WAIT_TIMEOUT, "Timed out waiting for native terminal output", {
+      content: last.slice(-4000),
+      source: "codex_native"
+    });
+  }
+
+  private inspectNative(native: NativeTerminal): ToolResult<Record<string, unknown>> {
+    const seq = screenSeq(native.screen_text);
+    const recent = native.screen_text.trimEnd();
+    return okResult({
+      terminal: nativeToSummary(native),
+      screen: nativeScreen(native),
+      recent_output: recent,
+      recent_output_plain: recent,
+      generation: 1,
+      latest_seq: seq,
+      oldest_seq: 1,
+      next_cursor: encodeCursor({ terminalId: native.id, generation: 1, nextSeq: seq }),
+      encoding: "utf-16",
+      shell: native.shell,
+      source: "codex_native",
+      history_recoverable: false,
+      last_command: native.child_name,
+      message: "Live Codex native tab. This is the current screen, not imported scrollback."
+    });
+  }
+
+  private readNative(native: NativeTerminal, format: OutputFormat, fromSeq: number): ToolResult<Record<string, unknown>> {
+    const seq = screenSeq(native.screen_text);
+    const unchanged = fromSeq === seq;
+    let content = unchanged ? "" : native.screen_text;
+    if (format === "screen") content = native.screen.join("\n");
+    if (format === "events") {
+      content = unchanged
+        ? "[]"
+        : JSON.stringify([{ seq, ts: Date.now(), text: native.screen_text }]);
+    }
+    return okResult({
+      content,
+      format,
+      truncated: false,
+      next_cursor: encodeCursor({ terminalId: native.id, generation: 1, nextSeq: seq }),
+      generation: 1,
+      latest_seq: seq,
+      oldest_seq: 1,
+      source: "codex_native"
+    }, unchanged ? "No new output" : "ok");
+  }
+
+  private toSummary(row: TerminalRow, reachable: boolean): TerminalSummary {
+    return {
+      id: row.id,
+      name: row.name,
+      project_root: row.project_root,
+      worktree_root: row.worktree_root,
+      git_common_dir: row.git_common_dir,
+      status: row.status,
+      generation: row.generation,
+      pid: row.pid,
+      worker_pid: row.worker_pid,
+      cwd: row.cwd,
+      last_output_at: row.last_output_at,
+      latest_seq: row.latest_seq,
+      reachable
+    };
+  }
+}
+
+function recreateRecovery(command?: string | null, name?: string) {
+  return {
+    action: "create",
+    tool: "terminal_create",
+    history_recoverable: false as const,
+    suggested_command: command || undefined,
+    suggested_name: name
+  };
+}
+
+function claimRecovery(name?: string) {
+  return {
+    action: "claim",
+    tool: "terminal_claim_prepare",
+    history_recoverable: false as const,
+    suggested_name: name
+  };
+}
+
+function unmanagedRecoveries(command?: string | null, name?: string) {
+  return [
+    recreateRecovery(command, name),
+    claimRecovery(name),
+    { action: "use_builtin", tool: "exec", history_recoverable: false as const }
+  ];
+}
+
+function digest(text: string): string {
+  return createHash("sha256").update(text, "utf8").digest("hex").slice(0, 16);
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}

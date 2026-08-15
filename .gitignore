@@ -1,0 +1,9 @@
+node_modules/
+dist/
+*.log
+.termbridge-test/
+coverage/
+.rollback/
+.mcp.json
+.DS_Store
+Thumbs.db

@@ -1,0 +1,41 @@
+{
+  "name": "termbridge",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Persistent local terminals for Codex via MCP",
+  "bin": {
+    "termbridged": "./dist/apps/daemon/main.js",
+    "termbridge-mcp": "./dist/apps/mcp-server/main.js",
+    "termbridge": "./dist/apps/cli/main.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "daemon": "tsx apps/daemon/main.ts",
+    "mcp": "tsx apps/mcp-server/main.ts",
+    "cli": "tsx apps/cli/main.ts",
+    "test": "tsx --test tests/unit/*.test.ts",
+    "test:integration": "tsx --test --test-concurrency=1 tests/integration/*.test.ts",
+    "test:cleanup": "tsx tests/kill-strays.ts",
+    "test:m0": "tsx tests/m0-smoke.ts",
+    "test:m2": "tsx tests/m2-restart.ts",
+    "test:m5": "tsx tests/m5-recovery.ts",
+    "test:all": "tsx --test --test-concurrency=1 tests/unit/*.test.ts tests/integration/*.test.ts"
+  },
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/server": "^2.0.0",
+    "@xterm/headless": "^5.5.0",
+    "node-pty": "^1.1.0",
+    "zod": "^4.0.0"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/client": "^2.0.0",
+    "@types/node": "^24.0.0",
+    "tsx": "^4.20.0",
+    "typescript": "^5.9.0"
+  }
+}

@@ -1,0 +1,280 @@
+import { DatabaseSync } from "node:sqlite";
+import fs from "node:fs";
+import path from "node:path";
+
+import { TerminalStatus, type TerminalStatus as Status } from "../../packages/protocol/index.js";
+import { dbPath, ensureStateDirs, processExists, readWorkerMeta } from "../../packages/security/index.js";
+
+export type TerminalRow = {
+  id: string;
+  project_root: string;
+  project_root_key: string;
+  worktree_root: string | null;
+  git_common_dir: string | null;
+  name: string;
+  shell: string;
+  cwd: string;
+  status: Status;
+  generation: number;
+  pid: number | null;
+  pid_started_at: number | null;
+  worker_pid: number | null;
+  created_at: number;
+  last_output_at: number | null;
+  exit_code: number | null;
+  latest_seq: number;
+  oldest_seq: number;
+};
+
+export class Registry {
+  private readonly db: DatabaseSync;
+
+  constructor(file = dbPath()) {
+    ensureStateDirs();
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    this.db = new DatabaseSync(file);
+    this.db.exec("PRAGMA journal_mode = WAL");
+    this.db.exec("PRAGMA synchronous = NORMAL");
+    this.db.exec("PRAGMA busy_timeout = 5000");
+    this.db.exec("PRAGMA temp_store = MEMORY");
+    this.db.exec("PRAGMA foreign_keys = ON");
+    this.migrate();
+  }
+
+  private migrate(): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS terminals (
+        id TEXT PRIMARY KEY,
+        project_root TEXT NOT NULL,
+        project_root_key TEXT NOT NULL,
+        worktree_root TEXT,
+        git_common_dir TEXT,
+        name TEXT NOT NULL,
+        shell TEXT NOT NULL,
+        cwd TEXT NOT NULL,
+        status TEXT NOT NULL,
+        generation INTEGER NOT NULL,
+        pid INTEGER,
+        pid_started_at INTEGER,
+        worker_pid INTEGER,
+        created_at INTEGER NOT NULL,
+        last_output_at INTEGER,
+        exit_code INTEGER,
+        latest_seq INTEGER NOT NULL DEFAULT 0,
+        oldest_seq INTEGER NOT NULL DEFAULT 1
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS terminals_project_name
+        ON terminals(project_root_key, name) WHERE status != 'DELETED';
+      CREATE TABLE IF NOT EXISTS terminal_generations (
+        terminal_id TEXT NOT NULL,
+        generation INTEGER NOT NULL,
+        command TEXT,
+        started_at INTEGER NOT NULL,
+        ended_at INTEGER,
+        exit_code INTEGER,
+        log_path TEXT,
+        screen_checkpoint_path TEXT,
+        PRIMARY KEY (terminal_id, generation)
+      );
+      CREATE TABLE IF NOT EXISTS audit_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        timestamp INTEGER NOT NULL,
+        client_id TEXT,
+        terminal_id TEXT,
+        action TEXT NOT NULL,
+        argument_digest TEXT,
+        result_code TEXT,
+        approval_context TEXT
+      );
+    `);
+  }
+
+  insert(row: TerminalRow, command: string | null): void {
+    this.db
+      .prepare(
+        `INSERT INTO terminals (
+          id, project_root, project_root_key, worktree_root, git_common_dir, name, shell, cwd,
+          status, generation, pid, pid_started_at, worker_pid, created_at, last_output_at,
+          exit_code, latest_seq, oldest_seq
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
+      )
+      .run(
+        row.id,
+        row.project_root,
+        row.project_root_key,
+        row.worktree_root,
+        row.git_common_dir,
+        row.name,
+        row.shell,
+        row.cwd,
+        row.status,
+        row.generation,
+        row.pid,
+        row.pid_started_at,
+        row.worker_pid,
+        row.created_at,
+        row.last_output_at,
+        row.exit_code,
+        row.latest_seq,
+        row.oldest_seq
+      );
+    this.db
+      .prepare(
+        `INSERT INTO terminal_generations (terminal_id, generation, command, started_at)
+         VALUES (?,?,?,?)`
+      )
+      .run(row.id, row.generation, command, row.created_at);
+  }
+
+  get(id: string): TerminalRow | undefined {
+    return this.db.prepare("SELECT * FROM terminals WHERE id = ?").get(id) as TerminalRow | undefined;
+  }
+
+  findByName(projectRootKey: string, name: string): TerminalRow | undefined {
+    return this.db
+      .prepare("SELECT * FROM terminals WHERE project_root_key = ? AND name = ? AND status != 'DELETED'")
+      .get(projectRootKey, name) as TerminalRow | undefined;
+  }
+
+  listByProject(projectRootKey: string): TerminalRow[] {
+    return this.db
+      .prepare("SELECT * FROM terminals WHERE project_root_key = ? AND status != 'DELETED' ORDER BY last_output_at DESC, created_at DESC")
+      .all(projectRootKey) as TerminalRow[];
+  }
+
+  listByGitCommonDir(gitCommonDir: string, excludeKey: string): TerminalRow[] {
+    return this.db
+      .prepare(
+        "SELECT * FROM terminals WHERE git_common_dir = ? AND project_root_key != ? AND status != 'DELETED'"
+      )
+      .all(gitCommonDir, excludeKey) as TerminalRow[];
+  }
+
+  listActive(): TerminalRow[] {
+    return this.db
+      .prepare("SELECT * FROM terminals WHERE status IN ('RUNNING','CREATING','DETACHED')")
+      .all() as TerminalRow[];
+  }
+
+  listAll(): TerminalRow[] {
+    return this.db.prepare("SELECT * FROM terminals WHERE status != 'DELETED'").all() as TerminalRow[];
+  }
+
+  lastCommand(id: string, generation?: number): string | null {
+    const row = generation
+      ? this.db
+          .prepare("SELECT command FROM terminal_generations WHERE terminal_id = ? AND generation = ?")
+          .get(id, generation)
+      : this.db
+          .prepare(
+            "SELECT command FROM terminal_generations WHERE terminal_id = ? ORDER BY generation DESC LIMIT 1"
+          )
+          .get(id);
+    const command = (row as { command?: string | null } | undefined)?.command;
+    return command ?? null;
+  }
+
+  update(id: string, patch: Partial<TerminalRow>): void {
+    const keys = Object.keys(patch) as (keyof TerminalRow)[];
+    if (keys.length === 0) return;
+    const assignments = keys.map((key) => `${key} = ?`).join(", ");
+    const values = keys.map((key) => patch[key] ?? null);
+    this.db.prepare(`UPDATE terminals SET ${assignments} WHERE id = ?`).run(...values, id);
+  }
+
+  insertGeneration(terminalId: string, generation: number, command: string | null): void {
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO terminal_generations (terminal_id, generation, command, started_at)
+         VALUES (?,?,?,?)`
+      )
+      .run(terminalId, generation, command, Date.now());
+  }
+
+  markExited(id: string, generation: number, exitCode: number | null): void {
+    const now = Date.now();
+    this.update(id, { status: TerminalStatus.EXITED, exit_code: exitCode, pid: null });
+    this.db
+      .prepare(
+        "UPDATE terminal_generations SET ended_at = ?, exit_code = ? WHERE terminal_id = ? AND generation = ?"
+      )
+      .run(now, exitCode, id, generation);
+  }
+
+  markLost(id: string): void {
+    this.update(id, { status: TerminalStatus.LOST, pid: null, worker_pid: null });
+  }
+
+  markDeleted(id: string): void {
+    this.update(id, { status: TerminalStatus.DELETED, pid: null });
+  }
+
+  listAudit(limit = 50): Array<{
+    id: number;
+    timestamp: number;
+    client_id: string | null;
+    terminal_id: string | null;
+    action: string;
+    argument_digest: string | null;
+    result_code: string | null;
+  }> {
+    return this.db
+      .prepare(
+        "SELECT id, timestamp, client_id, terminal_id, action, argument_digest, result_code FROM audit_events ORDER BY id DESC LIMIT ?"
+      )
+      .all(limit) as Array<{
+      id: number;
+      timestamp: number;
+      client_id: string | null;
+      terminal_id: string | null;
+      action: string;
+      argument_digest: string | null;
+      result_code: string | null;
+    }>;
+  }
+
+  audit(event: {
+    clientId?: string;
+    terminalId?: string;
+    action: string;
+    argumentDigest?: string;
+    resultCode?: string;
+  }): void {
+    this.db
+      .prepare(
+        `INSERT INTO audit_events (timestamp, client_id, terminal_id, action, argument_digest, result_code)
+         VALUES (?,?,?,?,?,?)`
+      )
+      .run(Date.now(), event.clientId ?? null, event.terminalId ?? null, event.action, event.argumentDigest ?? null, event.resultCode ?? null);
+  }
+
+  pruneAudit(maxAgeMs = 7 * 24 * 60 * 60 * 1000, maxRows = 5000): number {
+    const cutoff = Date.now() - maxAgeMs;
+    const aged = this.db.prepare("DELETE FROM audit_events WHERE timestamp < ?").run(cutoff);
+    const keep = this.db
+      .prepare("SELECT id FROM audit_events ORDER BY id DESC LIMIT 1 OFFSET ?")
+      .get(maxRows) as { id?: number } | undefined;
+    let extraChanges = 0;
+    if (keep?.id != null) {
+      extraChanges = Number(this.db.prepare("DELETE FROM audit_events WHERE id < ?").run(keep.id).changes ?? 0);
+    }
+    return Number(aged.changes ?? 0) + extraChanges;
+  }
+
+  reconcile(): TerminalRow[] {
+    const lost: TerminalRow[] = [];
+    for (const row of this.listActive()) {
+      const meta = readWorkerMeta(row.id);
+      const workerAlive =
+        (meta && processExists(meta.pid)) || (row.worker_pid != null && processExists(row.worker_pid));
+      if (workerAlive) continue;
+      this.markLost(row.id);
+      lost.push({ ...row, status: TerminalStatus.LOST });
+    }
+    return lost;
+  }
+
+  close(): void {
+    this.db.close();
+  }
+}

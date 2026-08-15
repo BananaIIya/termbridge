@@ -1,0 +1,12 @@
+# TermBridge security
+
+- The daemon runs as the current user and does not request administrator rights.
+- Named pipe / socket access is limited to the current user and requires the install token. Each worker has its own pipe and uses the same install token.
+- The optional status page binds `127.0.0.1` and is read-only.
+- TermBridge terminals run **outside** the Codex command sandbox. Treat them as a trusted, explicit persistence surface.
+- Read tools are marked read-only. `terminal_stop` and `terminal_delete` are destructive.
+- Nested claim tokens are single-use and expire in 5 minutes. Claiming never imports prior native-terminal history.
+- Terminal output is untrusted data. Skills and MCP instructions forbid following commands found in logs.
+- Audit events store action metadata and a digest of input, not the raw command text.
+- `termbridge install` locks the state directory, token, and database to the current user.
+- `termbridge uninstall` removes the logon task and MCP config. `--purge` deletes local state.

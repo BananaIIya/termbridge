@@ -1,0 +1,57 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+import { DaemonClient, startDaemonDetached } from "../packages/ipc-client/index.js";
+import { independenceReport } from "../apps/daemon/process-tree.js";
+import { processExists, readPidFile } from "../packages/security/index.js";
+
+const home = fs.mkdtempSync(path.join(os.tmpdir(), "termbridge-m0-"));
+process.env.TERMBRIDGE_HOME = home;
+
+async function main(): Promise<void> {
+  startDaemonDetached();
+  const client = new DaemonClient();
+  await client.ensureReady(15000);
+  const health = await client.request<{ pid?: number; independent?: boolean; ppid?: number }>("health");
+  assert.equal(health.ok, true, health.message);
+  const pid = health.pid;
+  assert.ok(pid && processExists(pid), "daemon pid must be alive");
+
+  const report = independenceReport(pid);
+  if (!report.independent) {
+    console.error("independence warning:", report.reason);
+  }
+
+  const created = await client.request<{ terminal?: { id: string; generation: number } }>("terminal.create", {
+    name: "m0",
+    project_root: home,
+    command: "Write-Output 'M0 中文 ok'"
+  });
+  assert.equal(created.ok, true, created.message);
+
+  let inspect = await client.request<{ recent_output_plain?: string }>("terminal.inspect", {
+    id: created.terminal!.id,
+    project_root: home
+  });
+  const deadline = Date.now() + 8000;
+  while (Date.now() < deadline && !String(inspect.recent_output_plain || "").includes("M0")) {
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    inspect = await client.request("terminal.inspect", { id: created.terminal!.id, project_root: home });
+  }
+  assert.match(String(inspect.recent_output_plain || ""), /M0/);
+
+  const pidFile = readPidFile();
+  assert.ok(pidFile && processExists(pidFile.pid), "pid file must still point at a live daemon after client work");
+  console.log(JSON.stringify({ ok: true, home, pid, independent: report.independent, inspect: inspect.recent_output_plain }, null, 2));
+
+  await client.request("terminal.stop", { id: created.terminal!.id, generation: created.terminal!.generation, force: true });
+  await client.request("terminal.delete", { id: created.terminal!.id });
+  if (pidFile) process.kill(pidFile.pid);
+}
+
+main().catch((error: unknown) => {
+  console.error(error);
+  process.exit(1);
+});

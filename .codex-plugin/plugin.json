@@ -1,0 +1,27 @@
+{
+  "name": "termbridge",
+  "version": "0.1.0",
+  "description": "Persistent local terminals for Codex via MCP",
+  "license": "MIT",
+  "keywords": [
+    "terminal",
+    "mcp",
+    "powershell"
+  ],
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "TermBridge",
+    "shortDescription": "Cross-chat persistent terminals",
+    "longDescription": "Keeps PowerShell sessions alive across Codex chats. The plugin bundles the TermBridge skill and a local STDIO MCP server. Terminals run outside the Codex sandbox.",
+    "category": "Productivity",
+    "capabilities": [
+      "Read",
+      "Write"
+    ],
+    "defaultPrompt": [
+      "Use TermBridge to start and monitor a long-running simulation.",
+      "Check the TermBridge terminal named simulation."
+    ]
+  }
+}
