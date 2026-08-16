@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 import { repoRootFromHere } from "../../packages/ipc-client/index.js";
-import { processExists, readWorkerMeta, type WorkerMeta } from "../../packages/security/index.js";
+import { ensureStateDirs, processExists, readWorkerMeta, workerLogPath, type WorkerMeta } from "../../packages/security/index.js";
 import { killProcessTree } from "../../packages/windows-process/index.js";
 import { WorkerClient } from "./worker-client.js";
 
@@ -33,9 +33,19 @@ export function killProcessIfAlive(pid?: number): void {
 
 export function spawnWorkerProcess(input: SpawnWorkerInput): number | undefined {
   const entry = workerEntry();
+  ensureStateDirs();
+  let stdio: "ignore" | Array<"ignore" | number> = "ignore";
+  let logFd: number | null = null;
+  try {
+    logFd = fs.openSync(workerLogPath(input.id), "a");
+    stdio = ["ignore", logFd, logFd];
+  } catch {
+    stdio = "ignore";
+    logFd = null;
+  }
   const child = spawn(process.execPath, launchArgs(entry), {
     detached: true,
-    stdio: "ignore",
+    stdio,
     windowsHide: true,
     cwd: repoRootFromHere(),
     env: {
@@ -48,6 +58,13 @@ export function spawnWorkerProcess(input: SpawnWorkerInput): number | undefined 
       TERMBRIDGE_COMMAND: input.command ?? ""
     }
   });
+  if (logFd != null) {
+    try {
+      fs.closeSync(logFd);
+    } catch {
+      // child keeps its own handle
+    }
+  }
   child.unref();
   return child.pid;
 }

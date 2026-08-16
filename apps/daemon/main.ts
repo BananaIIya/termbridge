@@ -15,10 +15,29 @@ import { IpcServer } from "./ipc.js";
 import { Registry } from "./registry.js";
 import { SessionManager } from "./sessions.js";
 
+const MAX_DAEMON_LOG_BYTES = 2 * 1024 * 1024;
+
+function rotateDaemonLog(file: string): void {
+  try {
+    if (!fs.existsSync(file) || fs.statSync(file).size < MAX_DAEMON_LOG_BYTES) return;
+    const rotated = `${file}.1`;
+    try {
+      fs.rmSync(rotated, { force: true });
+    } catch {
+      // ignore
+    }
+    fs.renameSync(file, rotated);
+  } catch {
+    // ignore
+  }
+}
+
 function log(message: string): void {
   const line = `${new Date().toISOString()} ${message}\n`;
   try {
-    fs.appendFileSync(daemonLogPath(), line);
+    const file = daemonLogPath();
+    rotateDaemonLog(file);
+    fs.appendFileSync(file, line);
   } catch {
     // ignore
   }

@@ -79,6 +79,14 @@ test("search scans later disk segments", () => {
   store.close();
 });
 
+test("search caps maxHits even when the client asks for millions", () => {
+  const store = new OutputStore({ terminalId: "t-hits", generation: 1, maxMemoryBytes: 64 * 1024 });
+  for (let i = 0; i < 120; i += 1) store.append(Buffer.from(`needle-${i}\n`));
+  const hits = store.search({ query: "needle", maxHits: 5_000_000 });
+  assert.equal(hits.length, 100);
+  store.close();
+});
+
 test("reopened store can read persisted events", () => {
   const first = new OutputStore({ terminalId: "t-reopen", generation: 2, maxMemoryBytes: 1024 });
   first.append(Buffer.from("hello-disk"));

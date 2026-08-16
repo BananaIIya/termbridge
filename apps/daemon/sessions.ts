@@ -4,13 +4,19 @@ import path from "node:path";
 
 import { logDirFor, OutputStore, sweepRetention } from "../../packages/output-store/index.js";
 import {
+  clampReadBytes,
+  clampReadLines,
+  clampSearchHits,
   compileUserRegex,
   decodeCursor,
+  DEFAULT_READ_BYTES,
+  DEFAULT_READ_LINES,
   encodeCursor,
   failResult,
   NAME_PATTERN,
   okResult,
   ReasonCode,
+  recordHeartbeatResult,
   stripAnsi,
   TerminalStatus,
   type OutputFormat,
@@ -34,14 +40,25 @@ import {
 import { claimPasteCommand } from "../../packages/ipc-client/index.js";
 import {
   findNativeTerminal,
+  findNativeTerminalAsync,
+  INSPECT_SCROLLBACK_LINES,
   isNativeTerminalId,
-  listNativeTerminals,
+  listNativeTerminalsAsync,
+  nativeHistoryLines,
+  nativeRecentText,
   nativeScreen,
   nativeToSummary,
+  retainNativeHistory,
+  retainNativeHistoryAsync,
   screenSeq,
   writeNativeTerminal,
   type NativeTerminal
 } from "../../packages/native-console/index.js";
+import {
+  findTranscriptForNative,
+  formatTranscript,
+  TRANSCRIPT_MAX_CHARS
+} from "../../packages/session-transcript/index.js";
 import { killProcessTree } from "../../packages/windows-process/index.js";
 import { WorkerClient } from "./worker-client.js";
 import { killProcessIfAlive, spawnWorkerProcess, waitForWorker } from "./worker-spawn.js";
@@ -57,6 +74,7 @@ type LiveSession = {
   attachCount: number;
   encoding: string;
   shellKind: string;
+  heartbeatMisses: number;
 };
 
 type Lease = {
@@ -79,14 +97,13 @@ type PendingClaim = {
   inFlight?: boolean;
 };
 
-const DEFAULT_READ_BYTES = 32 * 1024;
-const DEFAULT_READ_LINES = 200;
 const DEFAULT_LEASE_MS = 15_000;
 const MAX_WAIT_MS = 30_000;
 const CLAIM_TTL_MS = 5 * 60 * 1000;
 const MAX_PENDING_CLAIMS = 16;
 const HEARTBEAT_MS = 3000;
 const SEQ_FLUSH_MS = 200;
+const NATIVE_RETAIN_MS = 10_000;
 
 export class SessionManager {
   private readonly live = new Map<string, LiveSession>();
@@ -97,11 +114,18 @@ export class SessionManager {
   private readonly pendingSeq = new Map<string, { seq: number; timer: NodeJS.Timeout }>();
   private readonly config: TermBridgeConfig;
   private readonly heartbeat: NodeJS.Timeout;
+  private readonly nativeRetain: NodeJS.Timeout;
+  private beating = false;
 
   constructor(private readonly registry: Registry) {
     this.config = loadConfig();
     this.heartbeat = setInterval(() => void this.beat(), HEARTBEAT_MS);
     this.heartbeat.unref();
+    void retainNativeHistoryAsync();
+    this.nativeRetain = setInterval(() => {
+      void retainNativeHistoryAsync();
+    }, NATIVE_RETAIN_MS);
+    this.nativeRetain.unref();
   }
 
   async recover(): Promise<number> {
@@ -142,15 +166,15 @@ export class SessionManager {
     return run;
   }
 
-  list(projectRoot: string): ToolResult<{
+  async list(projectRoot: string): Promise<ToolResult<{
     terminals: TerminalSummary[];
     native_terminals: TerminalSummary[];
     other_worktrees: TerminalSummary[];
-  }> {
+  }>> {
     const project = normalizePath(projectRoot);
     const git = detectGitRoots(project.display);
     const rows = this.registry.listByProject(project.key);
-    const natives = listNativeTerminals(project.display);
+    const natives = await listNativeTerminalsAsync(project.display);
     const others = git.gitCommonDir
       ? this.registry.listByGitCommonDir(git.gitCommonDir, project.key)
       : [];
@@ -176,11 +200,11 @@ export class SessionManager {
     projectRoot: string;
     retried?: boolean;
   }): Promise<ToolResult<Record<string, unknown>>> {
-    const resolved = this.resolve(input);
+    const resolved = await this.resolve(input);
     if (!resolved.ok) return resolved;
     if (!resolved.id) return failResult(ReasonCode.NOT_FOUND, "Unknown terminal");
     if (isNativeTerminalId(resolved.id)) {
-      const native = findNativeTerminal({ id: resolved.id, refresh: true });
+      const native = await findNativeTerminalAsync({ id: resolved.id, refresh: true });
       if (!native) return failResult(ReasonCode.NOT_FOUND, "Codex native terminal is no longer running");
       return this.inspectNative(native);
     }
@@ -280,7 +304,7 @@ export class SessionManager {
       return failResult(ReasonCode.INVALID_CURSOR, "Cursor must look like tb1:<id>:<generation>:<seq>");
     }
     if (isNativeTerminalId(parsed.terminalId)) {
-      const native = findNativeTerminal({ id: parsed.terminalId, refresh: true });
+      const native = await findNativeTerminalAsync({ id: parsed.terminalId, refresh: true });
       if (!native) return failResult(ReasonCode.NOT_FOUND, "Codex native terminal is no longer running");
       return this.readNative(native, input.format ?? "plain", parsed.nextSeq);
     }
@@ -294,8 +318,8 @@ export class SessionManager {
         next_cursor: encodeCursor({ terminalId: row.id, generation: row.generation, nextSeq: row.latest_seq + 1 })
       });
     }
-    const maxBytes = input.maxBytes ?? DEFAULT_READ_BYTES;
-    const maxLines = input.maxLines ?? DEFAULT_READ_LINES;
+    const maxBytes = clampReadBytes(input.maxBytes ?? DEFAULT_READ_BYTES);
+    const maxLines = clampReadLines(input.maxLines ?? DEFAULT_READ_LINES);
     const live = this.live.get(row.id);
     if (live) {
       try {
@@ -465,6 +489,7 @@ export class SessionManager {
     const row = this.registry.get(input.id);
     if (!row) return failResult(ReasonCode.NOT_FOUND, "Unknown terminal");
     await this.shutdownWorker(input.id);
+    this.forgetTerminalState(input.id);
     this.registry.markDeleted(input.id);
     try {
       fs.rmSync(path.join(logsRoot(), input.id), { recursive: true, force: true });
@@ -519,10 +544,10 @@ export class SessionManager {
         ? { terminalId: input.id, generation: this.registry.get(input.id)?.generation ?? 1, nextSeq: (this.registry.get(input.id)?.latest_seq ?? 0) + 1 }
         : null;
     if (!resolved) {
-      const found = this.resolve({ id: input.id, name: input.name, projectRoot: input.projectRoot });
+      const found = await this.resolve({ id: input.id, name: input.name, projectRoot: input.projectRoot });
       if (!found.ok || !found.id) return found;
       if (isNativeTerminalId(found.id)) {
-        const native = findNativeTerminal({ id: found.id, refresh: true });
+        const native = await findNativeTerminalAsync({ id: found.id, refresh: true });
         if (!native) return failResult(ReasonCode.NOT_FOUND, "Codex native terminal is no longer running");
         return this.wait({
           ...input,
@@ -669,15 +694,23 @@ export class SessionManager {
     });
   }
 
-  search(input: { id?: string; name?: string; projectRoot: string; query: string; regex?: boolean; maxHits?: number }): ToolResult<{ hits?: unknown[]; count?: number }> {
-    const resolved = this.resolve({ id: input.id, name: input.name, projectRoot: input.projectRoot });
+  async search(input: { id?: string; name?: string; projectRoot: string; query: string; regex?: boolean; maxHits?: number }): Promise<ToolResult<{ hits?: unknown[]; count?: number }>> {
+    const resolved = await this.resolve({ id: input.id, name: input.name, projectRoot: input.projectRoot });
     if (!resolved.ok || !resolved.id) return resolved;
     if (isNativeTerminalId(resolved.id)) {
-      const native = findNativeTerminal({ id: resolved.id, refresh: true });
+      const native = await findNativeTerminalAsync({ id: resolved.id, refresh: true });
       if (!native) return failResult(ReasonCode.NOT_FOUND, "Codex native terminal is no longer running");
-      const lines = native.screen;
+      const transcript = findTranscriptForNative({
+        name: native.name,
+        childName: native.child_name,
+        cwd: native.cwd,
+        screenText: native.screen_text
+      });
+      const lines = transcript
+        ? formatTranscript(transcript).split(/\r?\n/)
+        : nativeHistoryLines(native);
       const hits: Array<{ line: number; text: string }> = [];
-      const maxHits = input.maxHits ?? 20;
+      const maxHits = clampSearchHits(input.maxHits);
       let matcher: (text: string) => boolean = (text) => text.includes(input.query);
       if (input.regex) {
         try {
@@ -690,7 +723,10 @@ export class SessionManager {
       for (let i = 0; i < lines.length && hits.length < maxHits; i += 1) {
         if (matcher(lines[i]!)) hits.push({ line: i + 1, text: lines[i]! });
       }
-      return okResult({ hits, count: hits.length, source: "codex_native" }, hits.length ? "Matches found" : "No matches");
+      return okResult(
+        { hits, count: hits.length, source: "codex_native", transcript: Boolean(transcript) },
+        hits.length ? "Matches found" : "No matches"
+      );
     }
     const row = this.registry.get(resolved.id)!;
     const store = OutputStore.open(row.id, row.generation);
@@ -704,7 +740,7 @@ export class SessionManager {
         return failResult(ReasonCode.INVALID_NAME, error instanceof Error ? error.message : "Invalid regular expression");
       }
     }
-    const hits = store.search({ query: input.query, regex: input.regex, maxHits: input.maxHits, matcher });
+    const hits = store.search({ query: input.query, regex: input.regex, maxHits: clampSearchHits(input.maxHits), matcher });
     return okResult({ hits, count: hits.length }, hits.length ? "Matches found" : "No matches");
   }
 
@@ -884,6 +920,7 @@ export class SessionManager {
 
   async disposeAll(): Promise<void> {
     clearInterval(this.heartbeat);
+    clearInterval(this.nativeRetain);
     this.flushSeqUpdates();
     await this.killAllWorkers();
   }
@@ -999,6 +1036,7 @@ export class SessionManager {
   ): Promise<ToolResult<Record<string, unknown>>> {
     const deadline = Date.now() + timeout;
     let seq = fromSeq;
+    const store = OutputStore.open(row.id, row.generation);
     while (Date.now() < deadline) {
       const latest = this.registry.get(row.id);
       if (exit && latest?.status === TerminalStatus.EXITED) {
@@ -1009,22 +1047,27 @@ export class SessionManager {
           next_cursor: encodeCursor({ terminalId: row.id, generation: row.generation, nextSeq: seq })
         });
       }
-      const read = await this.read({
-        cursor: encodeCursor({ terminalId: row.id, generation: row.generation, nextSeq: seq }),
-        maxBytes: 64 * 1024,
-        maxLines: 2000,
-        format: "ansi"
-      });
-      if (read.ok && typeof read.content === "string" && read.content.length) {
-        const next = decodeCursor(String(read.next_cursor || ""));
-        if (next) seq = next.nextSeq;
-        if (feed(read.content)) {
-          return okResult({
-            matched: true,
-            reason: matcher ? "pattern" : "output",
-            content: stripAnsi(read.content).slice(0, 4000),
-            next_cursor: read.next_cursor
-          });
+      if (store) {
+        const read = this.formatRead(
+          row,
+          "ansi",
+          store.read({
+            fromSeq: seq,
+            maxBytes: clampReadBytes(64 * 1024),
+            maxLines: clampReadLines(2000)
+          })
+        );
+        if (read.ok && typeof read.content === "string" && read.content.length) {
+          const next = decodeCursor(String(read.next_cursor || ""));
+          if (next) seq = next.nextSeq;
+          if (feed(read.content)) {
+            return okResult({
+              matched: true,
+              reason: matcher ? "pattern" : "output",
+              content: stripAnsi(read.content).slice(0, 4000),
+              next_cursor: read.next_cursor
+            });
+          }
         }
       }
       await sleep(400);
@@ -1206,7 +1249,8 @@ export class SessionManager {
       workerPid,
       attachCount: 0,
       encoding,
-      shellKind
+      shellKind,
+      heartbeatMisses: 0
     });
   }
 
@@ -1265,6 +1309,19 @@ export class SessionManager {
     this.flushSeq(id);
   }
 
+  private forgetTerminalState(id: string): void {
+    this.leases.delete(id);
+    this.flushSeq(id);
+    for (const listener of this.attachListeners.get(id) ?? []) {
+      try {
+        listener({ type: "exit", exitCode: null });
+      } catch {
+        // ignore
+      }
+    }
+    this.attachListeners.delete(id);
+  }
+
   private async handleWorkerGone(id: string, options?: { lost?: boolean }): Promise<void> {
     const row = this.registry.get(id);
     this.forgetLive(id);
@@ -1295,16 +1352,27 @@ export class SessionManager {
   }
 
   private async beat(): Promise<void> {
-    for (const live of [...this.live.values()]) {
-      if (!processExists(live.workerPid)) {
-        await this.handleWorkerGone(live.id, { lost: true });
-        continue;
+    if (this.beating) return;
+    this.beating = true;
+    try {
+      for (const live of [...this.live.values()]) {
+        if (!processExists(live.workerPid)) {
+          await this.handleWorkerGone(live.id, { lost: true });
+          continue;
+        }
+        try {
+          await live.worker.request("ping", {}, 1500);
+          live.heartbeatMisses = 0;
+        } catch {
+          const result = recordHeartbeatResult(live.heartbeatMisses, false);
+          live.heartbeatMisses = result.misses;
+          if (result.declareLost) {
+            await this.handleWorkerGone(live.id, { lost: true });
+          }
+        }
       }
-      try {
-        await live.worker.request("ping", {}, 1500);
-      } catch {
-        await this.handleWorkerGone(live.id, { lost: true });
-      }
+    } finally {
+      this.beating = false;
     }
   }
 
@@ -1318,10 +1386,10 @@ export class SessionManager {
     }
   }
 
-  private resolve(input: { id?: string; name?: string; projectRoot: string }): ToolResult<{ id?: string; terminals?: TerminalSummary[] }> {
+  private async resolve(input: { id?: string; name?: string; projectRoot: string }): Promise<ToolResult<{ id?: string; terminals?: TerminalSummary[] }>> {
     if (input.id) {
       if (isNativeTerminalId(input.id)) {
-        const native = findNativeTerminal({ id: input.id });
+        const native = await findNativeTerminalAsync({ id: input.id });
         if (!native) return failResult(ReasonCode.NOT_FOUND, "Unknown native terminal id");
         return okResult({ id: native.id });
       }
@@ -1332,11 +1400,11 @@ export class SessionManager {
       return okResult({ id: row.id });
     }
     const project = normalizePath(input.projectRoot);
-    const natives = listNativeTerminals(project.display);
+    const natives = await listNativeTerminalsAsync(project.display);
     if (input.name) {
       const row = this.registry.findByName(project.key, input.name);
       if (row) return okResult({ id: row.id });
-      const native = findNativeTerminal({ name: input.name, projectRoot: project.display });
+      const native = await findNativeTerminalAsync({ name: input.name, projectRoot: project.display });
       if (native) return okResult({ id: native.id });
       return failResult(
         ReasonCode.NO_MANAGED_TERMINAL,
@@ -1386,9 +1454,14 @@ export class SessionManager {
     }
     const deadline = Date.now() + timeout;
     let last = "";
+    let first = true;
     while (Date.now() <= deadline) {
-      const native = findNativeTerminal({ id, refresh: true });
+      const native = first
+        ? await findNativeTerminalAsync({ id, refresh: true })
+        : findNativeTerminal({ id });
+      first = false;
       if (!native) return failResult(ReasonCode.NOT_FOUND, "Codex native terminal is no longer running");
+      retainNativeHistory();
       last = native.screen_text;
       const seq = screenSeq(last);
       const changed = seq !== fromSeq;
@@ -1411,7 +1484,16 @@ export class SessionManager {
 
   private inspectNative(native: NativeTerminal): ToolResult<Record<string, unknown>> {
     const seq = screenSeq(native.screen_text);
-    const recent = native.screen_text.trimEnd();
+    const transcript = findTranscriptForNative({
+      name: native.name,
+      childName: native.child_name,
+      cwd: native.cwd,
+      screenText: native.screen_text
+    });
+    const transcriptText = transcript ? formatTranscript(transcript, TRANSCRIPT_MAX_CHARS) : "";
+    const recent = transcriptText || nativeRecentText(native);
+    const scrollbackLines = native.scrollback.length;
+    const truncated = native.scrollback_truncated || scrollbackLines > INSPECT_SCROLLBACK_LINES;
     return okResult({
       terminal: nativeToSummary(native),
       screen: nativeScreen(native),
@@ -1424,21 +1506,40 @@ export class SessionManager {
       encoding: "utf-16",
       shell: native.shell,
       source: "codex_native",
-      history_recoverable: false,
+      history_recoverable: Boolean(transcript) || scrollbackLines > 0,
+      scrollback_lines: scrollbackLines,
+      scrollback_truncated: truncated,
       last_command: native.child_name,
-      message: "Live Codex native tab. This is the current screen, not imported scrollback."
+      transcript: transcript
+        ? {
+            source: transcript.source,
+            session_id: transcript.session_id,
+            title: transcript.title,
+            cwd: transcript.cwd,
+            updated_at: transcript.updated_at,
+            turn_count: transcript.turn_count,
+            truncated: transcript.truncated,
+            path: transcript.path
+          }
+        : null,
+      message: transcript
+        ? `Live Codex native tab. Conversation history is from the ${transcript.source} session file (${transcript.turn_count} turn(s)${transcript.truncated ? ", truncated" : ""}).`
+        : scrollbackLines
+          ? `Live Codex native tab. Off-screen history is in screen.scrollback and recent_output (${scrollbackLines} line(s)${truncated ? ", truncated" : ""}).`
+          : "Live Codex native tab. Only the current screen is available; the console buffer has no extra scrollback yet."
     });
   }
 
   private readNative(native: NativeTerminal, format: OutputFormat, fromSeq: number): ToolResult<Record<string, unknown>> {
     const seq = screenSeq(native.screen_text);
     const unchanged = fromSeq === seq;
-    let content = unchanged ? "" : native.screen_text;
-    if (format === "screen") content = native.screen.join("\n");
+    const full = nativeRecentText(native);
+    let content = unchanged ? "" : full;
+    if (format === "screen") content = nativeHistoryLines(native).slice(-INSPECT_SCROLLBACK_LINES - native.screen.length).join("\n");
     if (format === "events") {
       content = unchanged
         ? "[]"
-        : JSON.stringify([{ seq, ts: Date.now(), text: native.screen_text }]);
+        : JSON.stringify([{ seq, ts: Date.now(), text: full }]);
     }
     return okResult({
       content,

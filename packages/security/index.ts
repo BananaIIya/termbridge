@@ -1,8 +1,11 @@
-import { execFileSync, type ExecFileSyncOptions } from "node:child_process";
+import { execFile, execFileSync, type ExecFileSyncOptions } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
 
 export function execFileHidden(file: string, args: readonly string[] = [], options: ExecFileSyncOptions = {}): string {
   return execFileSync(file, args, {
@@ -11,6 +14,19 @@ export function execFileHidden(file: string, args: readonly string[] = [], optio
     windowsHide: true,
     stdio: options.stdio ?? ["ignore", "pipe", "ignore"]
   });
+}
+
+export async function execFileHiddenAsync(
+  file: string,
+  args: readonly string[] = [],
+  options: { timeout?: number } = {}
+): Promise<string> {
+  const { stdout } = await execFileAsync(file, [...args], {
+    encoding: "utf8" as const,
+    windowsHide: true,
+    timeout: options.timeout
+  });
+  return stdout;
 }
 
 export type NormalizedPath = {
@@ -166,6 +182,10 @@ export function workersDir(): string {
   return path.join(stateRoot(), "state", "workers");
 }
 
+export function workerLogPath(id: string): string {
+  return path.join(workersDir(), `${id}.log`);
+}
+
 export function workerMetaPath(id: string): string {
   return path.join(workersDir(), `${id}.json`);
 }
@@ -247,25 +267,37 @@ export const DEFAULT_CONFIG: TermBridgeConfig = {
   terminal: { default_cols: 120, default_rows: 40 }
 };
 
+const CONFIG_CACHE_MS = 2000;
+let configCache: { at: number; value: TermBridgeConfig } | null = null;
+
 export function loadConfig(): TermBridgeConfig {
+  const now = Date.now();
+  if (configCache && now - configCache.at < CONFIG_CACHE_MS) return configCache.value;
   const file = configPath();
-  if (!fs.existsSync(file)) return structuredClone(DEFAULT_CONFIG);
-  try {
-    const raw = JSON.parse(fs.readFileSync(file, "utf8")) as Partial<TermBridgeConfig>;
-    return {
-      daemon: { ...DEFAULT_CONFIG.daemon, ...raw.daemon },
-      retention: { ...DEFAULT_CONFIG.retention, ...raw.retention },
-      security: { ...DEFAULT_CONFIG.security, ...raw.security },
-      terminal: { ...DEFAULT_CONFIG.terminal, ...raw.terminal }
-    };
-  } catch {
-    return structuredClone(DEFAULT_CONFIG);
+  let value: TermBridgeConfig;
+  if (!fs.existsSync(file)) {
+    value = structuredClone(DEFAULT_CONFIG);
+  } else {
+    try {
+      const raw = JSON.parse(fs.readFileSync(file, "utf8")) as Partial<TermBridgeConfig>;
+      value = {
+        daemon: { ...DEFAULT_CONFIG.daemon, ...raw.daemon },
+        retention: { ...DEFAULT_CONFIG.retention, ...raw.retention },
+        security: { ...DEFAULT_CONFIG.security, ...raw.security },
+        terminal: { ...DEFAULT_CONFIG.terminal, ...raw.terminal }
+      };
+    } catch {
+      value = structuredClone(DEFAULT_CONFIG);
+    }
   }
+  configCache = { at: now, value };
+  return value;
 }
 
 export function saveConfig(config: TermBridgeConfig): void {
   ensureStateDirs();
   fs.writeFileSync(configPath(), `${JSON.stringify(config, null, 2)}\n`, { encoding: "utf8" });
+  configCache = { at: Date.now(), value: structuredClone(config) };
 }
 
 export function ensureStateDirs(): void {

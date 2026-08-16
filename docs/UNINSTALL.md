@@ -7,8 +7,8 @@ npx tsx apps/cli/main.ts uninstall
 This removes:
 
 - the `TermBridgeDaemon` logon task
-- the `[mcp_servers.termbridge]` block from `~/.codex/config.toml`
-- `~/.codex/skills/termbridge`
+- the `[mcp_servers.termbridge]` block from `~/.codex/config.toml` and `~/.grok/config.toml`
+- `~/.codex/skills/termbridge` and `~/.grok/skills/termbridge`
 - `%LOCALAPPDATA%\TermBridge\bin` shims
 
 It keeps logs, the SQLite registry, and the auth token so you can reinstall without losing session history.

@@ -2,6 +2,41 @@ export const PROTOCOL_VERSION = 1;
 export const CURSOR_PREFIX = "tb1";
 export const PRODUCT_VERSION = "0.1.0";
 
+export const DEFAULT_READ_BYTES = 32 * 1024;
+export const DEFAULT_READ_LINES = 200;
+export const MAX_READ_BYTES = 1024 * 1024;
+export const MAX_READ_LINES = 5000;
+export const MAX_SEARCH_HITS = 100;
+export const HEARTBEAT_MISS_LIMIT = 3;
+
+export function clampPositiveInt(value: unknown, fallback: number, max: number, min = 1): number {
+  const n = typeof value === "number" ? value : Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, Math.floor(n)));
+}
+
+export function clampReadBytes(value: unknown, fallback = DEFAULT_READ_BYTES): number {
+  return clampPositiveInt(value, fallback, MAX_READ_BYTES);
+}
+
+export function clampReadLines(value: unknown, fallback = DEFAULT_READ_LINES): number {
+  return clampPositiveInt(value, fallback, MAX_READ_LINES);
+}
+
+export function clampSearchHits(value: unknown, fallback = 20): number {
+  return clampPositiveInt(value, fallback, MAX_SEARCH_HITS);
+}
+
+export function recordHeartbeatResult(
+  misses: number,
+  ok: boolean,
+  limit = HEARTBEAT_MISS_LIMIT
+): { misses: number; declareLost: boolean } {
+  if (ok) return { misses: 0, declareLost: false };
+  const next = Math.max(0, misses) + 1;
+  return { misses: next, declareLost: next >= limit };
+}
+
 export const ReasonCode = {
   OK: "OK",
   NO_OUTPUT_YET: "NO_OUTPUT_YET",
@@ -154,6 +189,45 @@ export function encodeFrame(value: unknown): Buffer {
   const header = Buffer.alloc(4);
   header.writeUInt32BE(json.length, 0);
   return Buffer.concat([header, json]);
+}
+
+export type WritableFrameTarget = {
+  destroyed: boolean;
+  writableLength: number;
+  write(chunk: Buffer, cb?: () => void): boolean;
+  once(event: "drain", listener: () => void): unknown;
+  destroy(): void;
+};
+
+const backpressurePaused = new WeakSet<WritableFrameTarget>();
+const backpressureSkipped = new WeakMap<WritableFrameTarget, number>();
+
+export function writeFrameWithBackpressure(
+  socket: WritableFrameTarget,
+  frame: Buffer,
+  limits?: { maxSkipped?: number; maxBuffered?: number }
+): boolean {
+  if (socket.destroyed) return false;
+  const maxSkipped = limits?.maxSkipped ?? 200;
+  const maxBuffered = limits?.maxBuffered ?? 1024 * 1024;
+  if (backpressurePaused.has(socket)) {
+    const skipped = (backpressureSkipped.get(socket) ?? 0) + 1;
+    backpressureSkipped.set(socket, skipped);
+    if (skipped >= maxSkipped || socket.writableLength > maxBuffered) {
+      socket.destroy();
+      return false;
+    }
+    return false;
+  }
+  const ok = socket.write(frame);
+  if (!ok) {
+    backpressurePaused.add(socket);
+    socket.once("drain", () => {
+      backpressurePaused.delete(socket);
+      backpressureSkipped.delete(socket);
+    });
+  }
+  return true;
 }
 
 export class FrameParser {

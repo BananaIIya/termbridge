@@ -2,13 +2,19 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { independenceReport, processAncestry } from "../../apps/daemon/process-tree.js";
-import { execFileHidden } from "../../packages/security/index.js";
+import { execFileHidden, execFileHiddenAsync } from "../../packages/security/index.js";
 import { processStartTime, resolvePowerShell } from "../../packages/terminal-core/index.js";
 
 test("execFileHidden can run a console app without inheriting a visible window", () => {
   if (process.platform !== "win32") return;
   const out = execFileHidden("powershell.exe", ["-NoProfile", "-Command", "Write-Output 'hidden-ok'"]).trim();
   assert.equal(out, "hidden-ok");
+});
+
+test("execFileHiddenAsync does not block the event loop API", async () => {
+  if (process.platform !== "win32") return;
+  const out = (await execFileHiddenAsync("powershell.exe", ["-NoProfile", "-Command", "Write-Output 'hidden-async'"])).trim();
+  assert.equal(out, "hidden-async");
 });
 
 test("process ancestry is collected in one pass and includes the queried pid", () => {

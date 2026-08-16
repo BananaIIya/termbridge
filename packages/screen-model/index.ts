@@ -2,6 +2,9 @@ import { createRequire } from "node:module";
 
 import type { ScreenSnapshot } from "../protocol/index.js";
 
+export const XTERM_SCROLLBACK = 5000;
+export const SNAPSHOT_SCROLLBACK_LINES = 500;
+
 const require = createRequire(import.meta.url);
 
 type HeadlessTerminal = {
@@ -56,8 +59,8 @@ export class ScreenModel {
       this.fallback[this.fallback.length - 1] += chunk;
       this.fallback.push("");
     }
-    if (this.fallback.length > this.rows + 200) {
-      this.fallback = this.fallback.slice(-(this.rows + 200));
+    if (this.fallback.length > this.rows + SNAPSHOT_SCROLLBACK_LINES) {
+      this.fallback = this.fallback.slice(-(this.rows + SNAPSHOT_SCROLLBACK_LINES));
     }
   }
 
@@ -88,7 +91,7 @@ export class ScreenModel {
       cursor: { x: 0, y: Math.max(0, visible.length - 1) },
       alt_screen: false,
       visible,
-      scrollback: this.fallback.slice(0, Math.max(0, this.fallback.length - this.rows)).slice(-80),
+      scrollback: this.fallback.slice(0, Math.max(0, this.fallback.length - this.rows)).slice(-SNAPSHOT_SCROLLBACK_LINES),
       version: this.version
     };
   }
@@ -109,7 +112,7 @@ function createHeadless(cols: number, rows: number): HeadlessTerminal | null {
       cols,
       rows,
       allowProposedApi: true,
-      scrollback: 1000,
+      scrollback: XTERM_SCROLLBACK,
       disableStdin: true
     }) as unknown as HeadlessTerminal;
   } catch {
@@ -129,7 +132,7 @@ function snapshotHeadless(term: HeadlessTerminal, version: number): ScreenSnapsh
     visible.push(line ? line.translateToString(true) : "");
   }
   const scrollback: string[] = [];
-  const scrollLimit = Math.min(buf.baseY, 80);
+  const scrollLimit = Math.min(buf.baseY, SNAPSHOT_SCROLLBACK_LINES);
   const start = Math.max(0, buf.baseY - scrollLimit);
   for (let i = start; i < buf.baseY; i += 1) {
     const line = buf.getLine(i);

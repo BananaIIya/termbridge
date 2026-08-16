@@ -2,7 +2,7 @@
 
 给 Codex 用的本机终端桥。两件事：
 
-- 读、写 Codex 界面里已经打开的 PowerShell 标签（当前屏幕）
+- 读、写 Codex 界面里已经打开的 PowerShell 标签（当前屏幕和仍留在控制台缓冲区里的滚动区）
 - 另外再开一类**受管终端**，聊天关掉、桌面端关掉，进程和日志还在
 
 TermBridge **不替代** Codex 当前聊天里的 exec/shell。短命令继续走内置工具。
@@ -16,7 +16,7 @@ TermBridge **不替代** Codex 当前聊天里的 exec/shell。短命令继续�
 | 名称 | 你在哪看到 | 谁创建 | 插件能做什么 | 聊天换了还在吗 |
 |---|---|---|---|---|
 | **内置 exec/shell** | 当前聊天的命令执行 | Codex 为这条消息拉起 | 不用插件。短命令继续用它 | 通常只属于这一次聊天 |
-| **Codex 原生标签** | Codex 底部能点开的终端页，里面可能跑着 `grok`、`kimi` | 你或 Codex 在界面里开的交互式 PowerShell | 读**当前屏幕**，可以往里打字。没有完整滚动历史，也不是独立 Worker | 标签还在就能读当前屏。不是跨聊天的持久会话 |
+| **Codex 原生标签** | Codex 底部能点开的终端页，里面可能跑着 `grok`、`kimi` | 你或 Codex 在界面里开的交互式 PowerShell | 读当前屏幕；kimi/grok 还能读它们自己的会话文件。可以往里打字。不是独立 Worker | 标签还在就能读当前屏。kimi/grok 的对话历史在本机会话目录里，换聊天也能读 |
 | **TermBridge 受管终端** | 不占 Codex 底部标签；用 `inspect` / `attach` / 本地状态页看 | `terminal_create`，或把认领命令贴进某个原生标签 | 增量日志、游标、等待、搜索、attach。关聊天、关桌面都还在 | 是。同一台机器、同一个项目路径就能接着用 |
 
 返回值里怎么区分：
@@ -26,7 +26,7 @@ TermBridge **不替代** Codex 当前聊天里的 exec/shell。短命令继续�
 
 `NO_MANAGED_TERMINAL` 的意思是：**当前项目既没有受管终端，也没有匹配到原生标签**。不是「界面里没有终端」，也不是「Codex 内置 exec 不能用了」。这时短命令继续用内置 exec。
 
-原生标签怎样才算「匹配当前项目」：它是 Codex 桌面拉起的**交互式** PowerShell（不是一次性 exec），并且项目路径出现在该进程的工作目录或当前屏幕文字里。
+原生标签怎样才算「匹配当前项目」：它是 Codex 桌面拉起的**交互式** PowerShell（不是一次性 exec），并且项目路径出现在该进程的工作目录或当前屏幕/滚动区文字里。
 
 ## 什么时候用哪一个
 
@@ -99,7 +99,7 @@ npx tsx apps/cli/main.ts inspect --name kimi --project .
 npx tsx apps/cli/main.ts inspect --name grok --project .
 ```
 
-同名有多个时是 `grok`、`grok-2`。返回里会有 `source: "codex_native"` 和当前屏幕。这是快照，不是把标签里往上翻的历史整段导入。
+同名有多个时是 `grok`、`grok-2`。返回里会有 `source: "codex_native"`、当前屏幕，以及 `screen.scrollback` / `recent_output` 里仍能读到的滚动区。这是控制台缓冲区和后续快照留下的历史，不是把标签从启动起的全部日志整段导入。
 
 往原生标签里打字（`generation` 必须是 `1`）：
 
@@ -154,7 +154,7 @@ npx tsx apps/cli/main.ts wait --name simulation --pattern "ready" --timeout 8000
 npx tsx apps/cli/main.ts search --name simulation --query "Error"
 ```
 
-`wait` 最多 30 秒。超时返回 `WAIT_TIMEOUT`，不是空字符串。原生标签也可以 `wait` / `search`，搜的是当前屏幕，不是完整历史日志。
+`wait` 最多 30 秒。超时返回 `WAIT_TIMEOUT`，不是空字符串。原生标签也可以 `wait` / `search`，搜的是当前屏幕加上仍保留的滚动区，不是受管终端那种完整事件日志。
 
 ### 5. 换聊天之后怎么接着看
 
@@ -168,7 +168,7 @@ npx tsx apps/cli/main.ts inspect --name simulation --project .
 
 项目路径会做 Windows 规范化（盘符大小写、斜杠、`\\?\`）。Git worktree 会分开列，其它 worktree 的受管终端在 `other_worktrees` 里。
 
-**原生标签**换聊天后，只要那个标签还开着、并且仍匹配项目路径，新聊天也能 `inspect` 到当前屏幕。它不会变成受管终端，也不会补上你没看到的旧滚动区。
+**原生标签**换聊天后，只要那个标签还开着、并且仍匹配项目路径，新聊天也能 `inspect` 到当前屏幕和仍留在控制台缓冲区里的滚动区。它不会变成受管终端。已经从控制台缓冲区里丢掉、且 TermBridge 从未见过的更早输出，补不回来。
 
 ### 6. 自己贴上去看（attach，仅受管终端）
 

@@ -18,31 +18,22 @@ import { DAEMON_TASK_NAME, execFileHidden, pipeNameForUser, processExists, readO
 import { startDetachedProcess } from "../windows-process/index.js";
 
 export class DaemonClient {
+  private readonly session: IpcSession;
+
   constructor(
-    private readonly token = readOrCreateToken(),
-    private readonly pipe = pipeNameForUser(),
-    private readonly clientId = `cli-${randomUUID()}`
-  ) {}
+    token = readOrCreateToken(),
+    pipe = pipeNameForUser(),
+    clientId = `cli-${randomUUID()}`
+  ) {
+    this.session = new IpcSession(token, pipe, clientId);
+  }
 
   async request<T extends object = Record<string, unknown>>(
     method: string,
     params: Record<string, unknown> = {},
     timeoutMs = 20000
   ): Promise<ToolResult<T>> {
-    const payload: JsonRpcRequest = {
-      jsonrpc: "2.0",
-      id: Date.now(),
-      method,
-      params,
-      auth: this.token,
-      client_id: this.clientId
-    };
-    const raw = await this.roundTrip(payload, timeoutMs);
-    if ("error" in raw) {
-      const code = (raw.error.data as { code?: string } | undefined)?.code;
-      return failResult((code as typeof ReasonCode.AUTH_FAILED) || ReasonCode.DAEMON_UNAVAILABLE, raw.error.message) as ToolResult<T>;
-    }
-    return raw.result as ToolResult<T>;
+    return this.session.request<T>(method, params, timeoutMs);
   }
 
   async ensureReady(timeoutMs = 8000): Promise<void> {
@@ -50,10 +41,12 @@ export class DaemonClient {
     let lastError: unknown;
     while (Date.now() < deadline) {
       try {
-        await this.request("ping", {}, 1000);
+        await this.session.connect(Math.max(100, Math.min(1000, deadline - Date.now())));
+        await this.session.request("ping", {}, 1000);
         return;
       } catch (error) {
         lastError = error;
+        this.session.close();
         await sleep(150);
       }
     }
@@ -64,47 +57,8 @@ export class DaemonClient {
     await ensureDaemonRunning(this);
   }
 
-  private roundTrip(payload: JsonRpcRequest, timeoutMs: number): Promise<JsonRpcResponse> {
-    return new Promise((resolve, reject) => {
-      const socket = net.connect(this.pipe);
-      const parser = new FrameParser();
-      let settled = false;
-      const finish = (fn: () => void) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        fn();
-      };
-      const timer = setTimeout(() => {
-        finish(() => {
-          socket.destroy();
-          reject(new Error("IPC timeout"));
-        });
-      }, timeoutMs);
-      socket.on("connect", () => {
-        socket.write(encodeFrame(payload));
-      });
-      socket.on("data", (chunk) => {
-        try {
-          const messages = parser.push(chunk);
-          const first = messages[0] as JsonRpcResponse | undefined;
-          if (first) {
-            finish(() => {
-              socket.end();
-              resolve(first);
-            });
-          }
-        } catch (error) {
-          finish(() => {
-            socket.destroy();
-            reject(error);
-          });
-        }
-      });
-      socket.on("error", (error) => {
-        finish(() => reject(error));
-      });
-    });
+  close(): void {
+    this.session.close();
   }
 }
 
@@ -150,6 +104,7 @@ export class IpcSession {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        socket.unref();
         this.socket = socket;
         resolve();
       });

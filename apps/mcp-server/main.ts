@@ -4,7 +4,14 @@ import { serveStdio } from "@modelcontextprotocol/server/stdio";
 import * as z from "zod/v4";
 
 import { ensureDaemonRunning, IpcSession } from "../../packages/ipc-client/index.js";
-import { assertInstructionsBudget, MCP_INSTRUCTIONS, PRODUCT_VERSION } from "../../packages/protocol/index.js";
+import {
+  assertInstructionsBudget,
+  MAX_READ_BYTES,
+  MAX_READ_LINES,
+  MAX_SEARCH_HITS,
+  MCP_INSTRUCTIONS,
+  PRODUCT_VERSION
+} from "../../packages/protocol/index.js";
 
 assertInstructionsBudget();
 
@@ -46,7 +53,7 @@ function createServer(): McpServer {
     {
       title: "Inspect TermBridge terminal",
       description:
-        "First tool for checking a terminal. Reads TermBridge sessions and visible Codex native tabs. Keep using built-in exec/shell for this chat.",
+        "First tool for checking a terminal. Reads TermBridge sessions and visible Codex native tabs, including off-screen console scrollback when available. Keep using built-in exec/shell for this chat.",
       inputSchema: z.object({
         id: optionalId,
         name: z.string().optional().describe("Terminal name in the current project"),
@@ -93,8 +100,8 @@ function createServer(): McpServer {
       description: "Read incremental output using a cursor returned by terminal_inspect or a previous terminal_read.",
       inputSchema: z.object({
         cursor: z.string().describe("Cursor from inspect/read, tb1:<id>:<generation>:<seq>"),
-        max_bytes: z.number().int().optional(),
-        max_lines: z.number().int().optional(),
+        max_bytes: z.number().int().min(1).max(MAX_READ_BYTES).optional(),
+        max_lines: z.number().int().min(1).max(MAX_READ_LINES).optional(),
         format: z.enum(["plain", "ansi", "screen", "events"]).optional()
       }),
       annotations: { readOnlyHint: true, openWorldHint: false }
@@ -182,14 +189,14 @@ function createServer(): McpServer {
     "terminal_search",
     {
       title: "Search TermBridge output",
-      description: "Search retained output for a substring or regex.",
+      description: "Search retained output for a substring or regex. For native tabs this includes console scrollback, not just the visible screen.",
       inputSchema: z.object({
         id: optionalId,
         name: z.string().optional(),
         project_root: projectRoot,
         query: z.string().describe("Substring or regex"),
         regex: z.boolean().optional(),
-        max_hits: z.number().int().optional()
+        max_hits: z.number().int().min(1).max(MAX_SEARCH_HITS).optional()
       }),
       annotations: { readOnlyHint: true, openWorldHint: false }
     },

@@ -8,6 +8,7 @@ import {
   PRODUCT_VERSION,
   ReasonCode,
   RpcErrorCode,
+  writeFrameWithBackpressure,
   type JsonRpcNotification,
   type JsonRpcRequest,
   type JsonRpcResponse
@@ -232,7 +233,7 @@ export class IpcServer {
             event.type === "exit"
               ? { jsonrpc: "2.0", method: "terminal.exit", params: { id, exit_code: event.exitCode ?? null } }
               : { jsonrpc: "2.0", method: "terminal.output", params: { id, data: event.data, seq: event.seq } };
-          if (!socket.destroyed) socket.write(encodeFrame(note));
+          writeFrameWithBackpressure(socket, encodeFrame(note));
         };
         const result = await this.sessions.attach({
           id,

@@ -14,7 +14,7 @@ import {
 } from "../../packages/security/index.js";
 import { resolvePowerShell } from "../../packages/terminal-core/index.js";
 import { isProcessInJob } from "../../packages/windows-process/index.js";
-import { listNativeTerminals } from "../../packages/native-console/index.js";
+import { listNativeTerminalsAsync } from "../../packages/native-console/index.js";
 import { independenceReport } from "./process-tree.js";
 import type { Registry } from "./registry.js";
 import type { SessionManager } from "./sessions.js";
@@ -26,17 +26,17 @@ export type DoctorFinding = {
   message: string;
 };
 
-export function buildDoctor(
+export async function buildDoctor(
   projectRoot: string,
   registry: Registry,
   sessions: SessionManager,
   ipcListening: boolean
-): ToolResult<Record<string, unknown>> {
+): Promise<ToolResult<Record<string, unknown>>> {
   const project = normalizePath(projectRoot);
   const git = detectGitRoots(project.display);
   const independent = independenceReport(process.pid);
   const inJob = isProcessInJob(process.pid);
-  const listed = sessions.list(project.display);
+  const listed = await sessions.list(project.display);
   const logs = diskUsageBytes();
   const config = loadConfig();
   let shell: { executable: string; kind: string; encoding: string } | { error: string };
@@ -90,7 +90,7 @@ export function buildDoctor(
     code: "error" in shell ? ReasonCode.UNSUPPORTED_SHELL : ReasonCode.OK,
     message: "error" in shell ? shell.error : `PowerShell startup protocol is ${shell.encoding}`
   });
-  const natives = listNativeTerminals(project.display);
+  const natives = await listNativeTerminalsAsync(project.display);
   if (!listed.ok && listed.code === ReasonCode.NO_MANAGED_TERMINAL) {
     findings.push({
       id: "managed_terminals",

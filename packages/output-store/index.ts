@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 
+import { MAX_SEARCH_HITS } from "../protocol/index.js";
 import { logsRoot } from "../security/index.js";
 
 export type OutputEvent = {
@@ -67,6 +68,7 @@ export class OutputStore {
   private readonly writable: boolean;
   private index: StoreIndex;
   private currentFile: string | null = null;
+  private currentFd: number | null = null;
   private format: "bin" | "jsonl" = "bin";
   private closed = false;
   private indexDirty = false;
@@ -149,7 +151,7 @@ export class OutputStore {
     ts: number;
     text: string;
   }> {
-    const maxHits = Math.max(1, Math.min(100, input.maxHits ?? 20));
+    const maxHits = Math.max(1, Math.min(MAX_SEARCH_HITS, input.maxHits ?? 20));
     const start = input.fromSeq ?? this.oldestSeq;
     const matcher = input.matcher ?? defaultMatcher(input.query, input.regex);
     const hits: Array<{ seq: number; ts: number; text: string }> = [];
@@ -169,7 +171,7 @@ export class OutputStore {
     }
     for (const segment of this.index.segments) {
       if (segment.lastSeq < start) continue;
-      for (const event of readSegmentFile(path.join(this.logDir, segment.file))) {
+      for (const event of iterateSegmentFile(path.join(this.logDir, segment.file))) {
         if (visit(event)) return hits;
       }
     }
@@ -218,6 +220,7 @@ export class OutputStore {
 
   close(): void {
     this.closed = true;
+    this.closeFd();
     this.persistIndex(true);
     this.currentFile = null;
   }
@@ -244,10 +247,13 @@ export class OutputStore {
   private pushMemory(event: OutputEvent): void {
     this.events.push(event);
     this.memBytes += event.bytes.length;
-    while (this.memBytes > this.maxMemBytes && this.events.length > 1) {
-      const dropped = this.events.shift();
-      if (!dropped) break;
-      this.memBytes -= dropped.bytes.length;
+    if (this.memBytes > this.maxMemBytes && this.events.length > 1) {
+      let dropTo = 0;
+      while (dropTo < this.events.length - 1 && this.memBytes > this.maxMemBytes) {
+        this.memBytes -= this.events[dropTo]!.bytes.length;
+        dropTo += 1;
+      }
+      if (dropTo > 0) this.events.splice(0, dropTo);
     }
   }
 
@@ -276,7 +282,7 @@ export class OutputStore {
     let truncated = false;
     for (const segment of this.index.segments) {
       if (segment.lastSeq < start) continue;
-      for (const event of readSegmentFile(path.join(this.logDir, segment.file))) {
+      for (const event of iterateSegmentFile(path.join(this.logDir, segment.file))) {
         if (event.seq < start) continue;
         const added = takeEvent(collected, event, bytes, lines, options);
         if (added === "stop") {
@@ -296,6 +302,7 @@ export class OutputStore {
     const last = this.index.segments[this.index.segments.length - 1];
     if (last && last.bytes >= this.maxSegmentBytes) this.openNewSegment();
     const target = this.currentFile!;
+    const fd = this.ensureFd(target);
     let written = 0;
     if (this.format === "bin") {
       const rec = Buffer.allocUnsafe(16 + event.bytes.length);
@@ -303,7 +310,7 @@ export class OutputStore {
       rec.writeBigUInt64LE(BigInt(event.ts), 4);
       rec.writeUInt32LE(event.bytes.length, 12);
       event.bytes.copy(rec, 16);
-      fs.appendFileSync(target, rec);
+      fs.writeSync(fd, rec);
       written = rec.length;
     } else {
       const line = `${JSON.stringify({
@@ -312,8 +319,7 @@ export class OutputStore {
         len: event.bytes.length,
         b64: event.bytes.toString("base64")
       } satisfies DiskRecord)}\n`;
-      fs.appendFileSync(target, line);
-      written = Buffer.byteLength(line);
+      written = fs.writeSync(fd, line);
     }
     const current = this.index.segments[this.index.segments.length - 1]!;
     if (current.firstSeq === 0) current.firstSeq = event.seq;
@@ -327,7 +333,25 @@ export class OutputStore {
     this.persistIndex(false);
   }
 
+  private ensureFd(target: string): number {
+    if (this.currentFd != null && this.currentFile === target) return this.currentFd;
+    this.closeFd();
+    this.currentFd = fs.openSync(target, "a");
+    return this.currentFd;
+  }
+
+  private closeFd(): void {
+    if (this.currentFd == null) return;
+    try {
+      fs.closeSync(this.currentFd);
+    } catch {
+      // ignore
+    }
+    this.currentFd = null;
+  }
+
   private openNewSegment(): void {
+    this.closeFd();
     const file = this.nextSegmentPath();
     this.currentFile = file;
     this.format = "bin";
@@ -577,25 +601,44 @@ function detectFormat(file: string): "bin" | "jsonl" {
   }
 }
 
-function readSegmentFile(file: string): OutputEvent[] {
-  if (!fs.existsSync(file)) return [];
-  const buf = fs.readFileSync(file);
-  if (buf.length >= 4 && buf.subarray(0, 4).equals(BIN_MAGIC)) return readBinarySegment(buf);
-  return readJsonlSegment(buf.toString("utf8"));
+function* iterateSegmentFile(file: string): Generator<OutputEvent> {
+  if (!fs.existsSync(file)) return;
+  const fd = fs.openSync(file, "r");
+  try {
+    const magic = Buffer.alloc(4);
+    const n = fs.readSync(fd, magic, 0, 4, 0);
+    if (n >= 4 && magic.equals(BIN_MAGIC)) {
+      yield* iterateBinaryFd(fd);
+      return;
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+  yield* readJsonlSegment(fs.readFileSync(file, "utf8"));
 }
 
-function readBinarySegment(buf: Buffer): OutputEvent[] {
-  const events: OutputEvent[] = [];
+function* iterateBinaryFd(fd: number): Generator<OutputEvent> {
+  const head = Buffer.alloc(16);
   let offset = 4;
-  while (offset + 16 <= buf.length) {
-    const seq = buf.readUInt32LE(offset);
-    const ts = Number(buf.readBigUInt64LE(offset + 4));
-    const len = buf.readUInt32LE(offset + 12);
-    if (offset + 16 + len > buf.length) break;
-    events.push({ seq, ts, bytes: Buffer.from(buf.subarray(offset + 16, offset + 16 + len)) });
+  while (true) {
+    const n = fs.readSync(fd, head, 0, 16, offset);
+    if (n < 16) return;
+    const seq = head.readUInt32LE(0);
+    const ts = Number(head.readBigUInt64LE(4));
+    const len = head.readUInt32LE(12);
+    if (len < 0 || len > 32 * 1024 * 1024) return;
+    const bytes = Buffer.alloc(len);
+    if (len > 0) {
+      const got = fs.readSync(fd, bytes, 0, len, offset + 16);
+      if (got < len) return;
+    }
+    yield { seq, ts, bytes };
     offset += 16 + len;
   }
-  return events;
+}
+
+function readSegmentFile(file: string): OutputEvent[] {
+  return [...iterateSegmentFile(file)];
 }
 
 function readJsonlSegment(text: string): OutputEvent[] {

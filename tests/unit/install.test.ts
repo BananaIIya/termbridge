@@ -3,6 +3,8 @@ import path from "node:path";
 import { test } from "node:test";
 
 import {
+  grokMcpConfigBlock,
+  grokSkillMarkdown,
   localMarketplace,
   pluginManifest,
   stripTomlPrefix,
@@ -33,6 +35,14 @@ test("upsertTomlBlock replaces an existing TermBridge block", () => {
   const next = upsertTomlBlock("[mcp_servers.termbridge]\ncommand = \"old\"\n", "mcp_servers.termbridge", "[mcp_servers.termbridge]\ncommand = \"new\"\n");
   assert.match(next, /command = "new"/);
   assert.doesNotMatch(next, /old/);
+});
+
+test("grok MCP block is a stdio server without Codex approval keys", () => {
+  const block = grokMcpConfigBlock("C:\\\\Program Files\\\\nodejs\\\\node.exe", '"D:\\\\codex_terminal_plugin\\\\dist\\\\apps\\\\mcp-server\\\\main.js"');
+  assert.match(block, /\[mcp_servers\.termbridge\]/);
+  assert.match(block, /command = /);
+  assert.doesNotMatch(block, /default_tools_approval_mode/);
+  assert.match(grokSkillMarkdown(), /termbridge__terminal_inspect/);
 });
 
 test("plugin layout and marketplace paths are valid", () => {

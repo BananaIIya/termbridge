@@ -3,12 +3,16 @@ import net from "node:net";
 
 import { OutputStore } from "../../packages/output-store/index.js";
 import {
+  clampReadBytes,
+  clampReadLines,
+  clampSearchHits,
   compileUserRegex,
   encodeFrame,
   FrameParser,
   ReasonCode,
   RpcErrorCode,
   stripAnsi,
+  writeFrameWithBackpressure,
   type JsonRpcNotification,
   type JsonRpcRequest,
   type JsonRpcResponse
@@ -77,6 +81,8 @@ function looksLikePrompt(text: string): boolean {
   return /(?:^|\n)PS [^\n]*>\s*$/m.test(tail) || /(?:^|\n)[A-Za-z]:\\[^\n]*>\s*$/m.test(tail);
 }
 
+let persistBroken = false;
+
 function flushOutput(): void {
   if (flushTimer) {
     clearTimeout(flushTimer);
@@ -92,17 +98,28 @@ function flushOutput(): void {
     if (store.latestSeq % 20 === 0) {
       void screen.snapshotReady().then((snap) => writeScreenCheckpoint(id, generation, snap));
     }
-    const note: JsonRpcNotification = {
-      jsonrpc: "2.0",
-      method: "terminal.output",
-      params: { id, data, seq: store.latestSeq }
-    };
-    const frame = encodeFrame(note);
-    for (const socket of subscribers) {
-      if (!socket.destroyed) socket.write(frame);
+  } catch (error) {
+    if (!persistBroken) {
+      persistBroken = true;
+      try {
+        process.stderr.write(
+          `worker persist failed: ${error instanceof Error ? error.stack || error.message : String(error)}\n`
+        );
+      } catch {
+        // ignore
+      }
     }
-  } catch {
-    // ignore
+  }
+  const note: JsonRpcNotification = {
+    jsonrpc: "2.0",
+    method: "terminal.output",
+    params: { id, data, seq: store.latestSeq }
+  };
+  const frame = encodeFrame(note);
+  for (const socket of [...subscribers]) {
+    if (!writeFrameWithBackpressure(socket, frame)) {
+      if (socket.destroyed) subscribers.delete(socket);
+    }
   }
 }
 
@@ -217,8 +234,8 @@ async function reply(req: JsonRpcRequest): Promise<unknown> {
       const fromSeq = Number(params.from_seq ?? params.fromSeq ?? 1);
       const slice = store.read({
         fromSeq,
-        maxBytes: Number(params.max_bytes ?? 32 * 1024),
-        maxLines: Number(params.max_lines ?? 200)
+        maxBytes: clampReadBytes(params.max_bytes ?? 32 * 1024),
+        maxLines: clampReadLines(params.max_lines ?? 200)
       });
       return { ok: true, ...slice, events: slice.events.map((event) => ({ seq: event.seq, ts: event.ts, b64: event.bytes.toString("base64") })) };
     }
@@ -246,7 +263,7 @@ async function reply(req: JsonRpcRequest): Promise<unknown> {
           query: String(params.query ?? ""),
           regex: Boolean(params.regex),
           fromSeq: params.from_seq !== undefined ? Number(params.from_seq) : undefined,
-          maxHits: params.max_hits !== undefined ? Number(params.max_hits) : undefined,
+          maxHits: clampSearchHits(params.max_hits),
           matcher
         })
       };

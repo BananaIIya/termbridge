@@ -36,6 +36,8 @@ async function main(): Promise<void> {
       await client.ensureReady(10000);
     } catch (error) {
       process.stderr.write(`daemon start warning: ${error instanceof Error ? error.message : String(error)}\n`);
+    } finally {
+      client.close();
     }
     process.stdout.write(`${JSON.stringify({ ok: true, ...result }, null, 2)}\n`);
     process.stdout.write("\nAdd this to AGENTS.md if you want project-local routing:\n\n");
@@ -67,9 +69,13 @@ async function main(): Promise<void> {
     }
     startDaemonDetached();
     const client = new DaemonClient();
-    await client.ensureReady(10000);
-    const health = await client.request("health");
-    process.stdout.write(`${JSON.stringify(health, null, 2)}\n`);
+    try {
+      await client.ensureReady(10000);
+      const health = await client.request("health");
+      process.stdout.write(`${JSON.stringify(health, null, 2)}\n`);
+    } finally {
+      client.close();
+    }
     return;
   }
   if (cmd === "daemon" && sub === "stop") {
@@ -84,6 +90,14 @@ async function main(): Promise<void> {
   }
 
   const client = new DaemonClient();
+  try {
+    await runClientCommand(client, cmd, sub);
+  } finally {
+    client.close();
+  }
+}
+
+async function runClientCommand(client: DaemonClient, cmd: string, sub?: string): Promise<void> {
   await client.ensureDaemon();
   const project = arg("--project", process.cwd())!;
 

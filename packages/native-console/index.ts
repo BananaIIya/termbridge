@@ -1,10 +1,14 @@
 import fs from "node:fs";
 import path from "node:path";
 
-import { execFileHidden, normalizePath, processExists, stateRoot } from "../security/index.js";
+import { execFileHidden, execFileHiddenAsync, normalizePath, processExists, stateRoot } from "../security/index.js";
+import { looksLikeTuiFrame } from "../session-transcript/index.js";
 import { TerminalStatus, type ScreenSnapshot, type TerminalSummary } from "../protocol/index.js";
 
 export const NATIVE_ID_PREFIX = "native-";
+export const NATIVE_HISTORY_CAP = 4000;
+export const INSPECT_SCROLLBACK_LINES = 800;
+export const NATIVE_RECENT_CHARS = 48 * 1024;
 
 export type NativeTerminal = {
   id: string;
@@ -19,11 +23,20 @@ export type NativeTerminal = {
   rows: number;
   cursor: { x: number; y: number };
   screen: string[];
+  scrollback: string[];
   screen_text: string;
+  buffer_lines: number;
+  scrollback_truncated: boolean;
 };
 
-const CACHE_MS = 1200;
+type HistoryEntry = { lines: string[]; updatedAt: number };
+
+const histories = new Map<number, HistoryEntry>();
+
+const CACHE_MS = 4000;
+const REFRESH_MIN_INTERVAL_MS = 400;
 let cache: { at: number; value: NativeTerminal[] } | null = null;
+let refreshInFlight: Promise<NativeTerminal[]> | null = null;
 
 export function isNativeTerminalId(id: string): boolean {
   return /^native-\d+$/.test(id);
@@ -106,8 +119,121 @@ export function nativeScreen(native: NativeTerminal): ScreenSnapshot {
     cursor: native.cursor,
     alt_screen: true,
     visible: native.screen,
-    scrollback: [],
+    scrollback: native.scrollback.slice(-INSPECT_SCROLLBACK_LINES),
     version: screenSeq(native.screen_text)
+  };
+}
+
+export function nativeRecentText(native: NativeTerminal, maxChars = NATIVE_RECENT_CHARS): string {
+  const text = native.screen_text.trimEnd();
+  if (text.length <= maxChars) return text;
+  return text.slice(text.length - maxChars);
+}
+
+export function nativeHistoryLines(native: NativeTerminal): string[] {
+  return native.scrollback.concat(native.screen);
+}
+
+export function resetNativeHistory(): void {
+  histories.clear();
+}
+
+export function retainNativeHistory(): number {
+  if (!nativeDiscoveryEnabled()) return 0;
+  scheduleNativeRefresh();
+  return cache?.value.length ?? 0;
+}
+
+export async function retainNativeHistoryAsync(): Promise<number> {
+  if (!nativeDiscoveryEnabled()) return 0;
+  return (await snapshotNativesReady(true)).length;
+}
+
+export function splitConsoleBuffer(
+  buffer: string[],
+  windowTop: number,
+  windowRows: number
+): { visible: string[]; scrollback: string[]; below: string[] } {
+  const top = Math.max(0, Math.min(buffer.length, Math.floor(windowTop)));
+  const height = Math.max(1, Math.floor(windowRows) || 1);
+  const bottom = Math.max(top, Math.min(buffer.length, top + height));
+  return {
+    scrollback: buffer.slice(0, top),
+    visible: buffer.slice(top, bottom),
+    below: buffer.slice(bottom)
+  };
+}
+
+export function longestSuffixPrefixOverlap(left: string[], right: string[]): number {
+  const n = Math.min(left.length, right.length);
+  if (n === 0) return 0;
+  const leftH = left.map(hashLine);
+  const rightH = right.map(hashLine);
+  outer: for (let k = n; k > 0; k -= 1) {
+    const start = left.length - k;
+    for (let i = 0; i < k; i += 1) {
+      if (leftH[start + i] !== rightH[i]) continue outer;
+    }
+    for (let i = 0; i < k; i += 1) {
+      if (left[start + i] !== right[i]) continue outer;
+    }
+    return k;
+  }
+  return 0;
+}
+
+export function mergeNativeHistory(previous: string[], incoming: string[]): string[] {
+  if (!incoming.length) return capLines(previous, NATIVE_HISTORY_CAP);
+  if (!previous.length) return capLines(incoming, NATIVE_HISTORY_CAP);
+  if (looksLikeTuiFrame(incoming) && (looksLikeTuiFrame(previous) || previous.length <= incoming.length + 8)) {
+    if (incoming.length <= previous.length && indexOfLines(previous, incoming) >= 0) return previous;
+    return incoming;
+  }
+  if (incoming.length <= previous.length && indexOfLines(previous, incoming) >= 0) {
+    return previous;
+  }
+
+  const maxSkip = Math.min(8, Math.max(0, incoming.length - 1));
+  let bestK = 0;
+  let bestSkip = 0;
+  for (let skip = 0; skip <= maxSkip; skip += 1) {
+    const k = longestSuffixPrefixOverlap(previous, incoming.slice(skip));
+    if (k > bestK) {
+      bestK = k;
+      bestSkip = skip;
+    }
+  }
+
+  if (bestK === 0) {
+    const tailLen = Math.min(5, incoming.length, previous.length);
+    if (tailLen && previous.slice(-tailLen).join("\n") === incoming.slice(-tailLen).join("\n")) {
+      return capLines(previous.slice(0, Math.max(0, previous.length - incoming.length)).concat(incoming), NATIVE_HISTORY_CAP);
+    }
+    return capLines(previous.concat(incoming), NATIVE_HISTORY_CAP);
+  }
+
+  const keep = Math.max(0, previous.length - bestK - bestSkip);
+  return capLines(previous.slice(0, keep).concat(incoming), NATIVE_HISTORY_CAP);
+}
+
+export function applyNativeCapture(input: {
+  pid: number;
+  buffer: string[];
+  windowTop: number;
+  rows: number;
+}): { screen: string[]; scrollback: string[]; screen_text: string; buffer_lines: number; scrollback_truncated: boolean } {
+  const buffer = input.buffer.map((line) => String(line ?? ""));
+  const split = splitConsoleBuffer(buffer, input.windowTop, input.rows);
+  const visible = split.visible.length ? split.visible : buffer.slice(-Math.max(1, input.rows));
+  const history = rememberHistory(input.pid, buffer);
+  const histTop = Math.max(0, history.length - buffer.length + Math.max(0, Math.floor(input.windowTop)));
+  const scrollback = history.slice(0, Math.min(histTop, Math.max(0, history.length - visible.length)));
+  return {
+    screen: visible,
+    scrollback,
+    screen_text: history.join("\n"),
+    buffer_lines: history.length,
+    scrollback_truncated: history.length >= NATIVE_HISTORY_CAP
   };
 }
 
@@ -126,6 +252,15 @@ export function listNativeTerminals(projectRoot?: string, options?: { refresh?: 
   return withUniqueNames(scoped);
 }
 
+export async function listNativeTerminalsAsync(
+  projectRoot?: string,
+  options?: { refresh?: boolean }
+): Promise<NativeTerminal[]> {
+  const all = await snapshotNativesReady(options?.refresh);
+  const scoped = projectRoot ? all.filter((item) => matchesNativeProject(item, projectRoot)) : all;
+  return withUniqueNames(scoped);
+}
+
 export function findNativeTerminal(input: {
   id?: string;
   name?: string;
@@ -137,6 +272,24 @@ export function findNativeTerminal(input: {
     return all.find((item) => item.id === input.id) ?? null;
   }
   const scoped = listNativeTerminals(input.projectRoot, { refresh: input.refresh });
+  if (input.name) {
+    const wanted = input.name.toLowerCase();
+    return scoped.find((item) => item.name.toLowerCase() === wanted) ?? null;
+  }
+  return scoped.length === 1 ? scoped[0]! : null;
+}
+
+export async function findNativeTerminalAsync(input: {
+  id?: string;
+  name?: string;
+  projectRoot?: string;
+  refresh?: boolean;
+}): Promise<NativeTerminal | null> {
+  if (input.id) {
+    const all = await snapshotNativesReady(input.refresh);
+    return all.find((item) => item.id === input.id) ?? null;
+  }
+  const scoped = await listNativeTerminalsAsync(input.projectRoot, { refresh: input.refresh });
   if (input.name) {
     const wanted = input.name.toLowerCase();
     return scoped.find((item) => item.name.toLowerCase() === wanted) ?? null;
@@ -162,6 +315,67 @@ export function invalidateNativeCache(): void {
   cache = null;
 }
 
+function snapshotFresh(refresh: boolean, now: number): boolean {
+  if (!cache) return false;
+  return now - cache.at < (refresh ? REFRESH_MIN_INTERVAL_MS : CACHE_MS);
+}
+
+function snapshotNatives(refresh = false): NativeTerminal[] {
+  if (!nativeDiscoveryEnabled()) return [];
+  if (snapshotFresh(refresh, Date.now())) return cache!.value;
+  scheduleNativeRefresh();
+  return cache?.value ?? [];
+}
+
+async function snapshotNativesReady(refresh = false): Promise<NativeTerminal[]> {
+  if (!nativeDiscoveryEnabled()) return [];
+  if (snapshotFresh(refresh, Date.now())) return cache!.value;
+  if (refreshInFlight && (refresh || !cache)) return refreshInFlight;
+  if (cache && !refresh) {
+    scheduleNativeRefresh();
+    return cache.value;
+  }
+  return runNativeRefresh();
+}
+
+function scheduleNativeRefresh(): void {
+  if (!nativeDiscoveryEnabled() || refreshInFlight) return;
+  void runNativeRefresh();
+}
+
+async function runNativeRefresh(): Promise<NativeTerminal[]> {
+  if (refreshInFlight) return refreshInFlight;
+  refreshInFlight = (async () => {
+    const raw = await runHelperAsync(["-Action", "snapshot"]);
+    return applySnapshotRaw(raw);
+  })()
+    .catch(() => cache?.value ?? [])
+    .finally(() => {
+      refreshInFlight = null;
+    });
+  return refreshInFlight;
+}
+
+function applySnapshotRaw(raw: string): NativeTerminal[] {
+  let rows: NativeTerminal[] = [];
+  let snapshotOk = false;
+  try {
+    const parsed = JSON.parse(raw) as Array<
+      Partial<NativeTerminal> & { pid?: number; screen?: string[]; buffer?: string[]; window_top?: number }
+    >;
+    if (Array.isArray(parsed)) {
+      snapshotOk = true;
+      rows = parsed.map(normalizeRow).filter((item): item is NativeTerminal => Boolean(item));
+    }
+  } catch {
+    rows = [];
+  }
+  if (!snapshotOk) return cache?.value ?? [];
+  forgetMissing(new Set(rows.map((row) => row.pid)));
+  cache = { at: Date.now(), value: rows };
+  return rows;
+}
+
 function nativeDiscoveryEnabled(): boolean {
   if (process.env.TERMBRIDGE_DISABLE_NATIVE === "1") return false;
   if (process.env.NODE_TEST_CONTEXT) return false;
@@ -169,30 +383,17 @@ function nativeDiscoveryEnabled(): boolean {
   return process.platform === "win32";
 }
 
-function snapshotNatives(refresh = false): NativeTerminal[] {
-  if (!nativeDiscoveryEnabled()) return [];
-  if (!refresh && cache && Date.now() - cache.at < CACHE_MS) return cache.value;
-  const raw = runHelper(["-Action", "snapshot"]);
-  let rows: NativeTerminal[] = [];
-  try {
-    const parsed = JSON.parse(raw) as Array<Partial<NativeTerminal> & { pid?: number; screen?: string[] }>;
-    if (Array.isArray(parsed)) {
-      rows = parsed
-        .map(normalizeRow)
-        .filter((item): item is NativeTerminal => Boolean(item));
-    }
-  } catch {
-    rows = [];
-  }
-  cache = { at: Date.now(), value: rows };
-  return rows;
-}
-
-function normalizeRow(row: Partial<NativeTerminal> & { pid?: number; screen?: string[] }): NativeTerminal | null {
+function normalizeRow(
+  row: Partial<NativeTerminal> & { pid?: number; screen?: string[]; buffer?: string[]; window_top?: number }
+): NativeTerminal | null {
   const pid = Number(row.pid);
   if (!Number.isInteger(pid) || pid <= 0) return null;
-  const screen = Array.isArray(row.screen) ? row.screen.map((line) => String(line ?? "")) : [];
-  const screenText = screen.join("\n");
+  const visibleFallback = asStringArray(row.screen);
+  const buffer = asStringArray(row.buffer);
+  const used = buffer.length ? buffer : visibleFallback;
+  const windowTop = Number.isFinite(Number(row.window_top)) ? Number(row.window_top) : 0;
+  const rows = Number(row.rows) || visibleFallback.length || 0;
+  const captured = applyNativeCapture({ pid, buffer: used, windowTop, rows });
   return {
     id: nativeIdFromPid(pid),
     pid,
@@ -203,11 +404,62 @@ function normalizeRow(row: Partial<NativeTerminal> & { pid?: number; screen?: st
     command: row.command || "",
     child_name: row.child_name ?? null,
     cols: Number(row.cols) || 0,
-    rows: Number(row.rows) || 0,
+    rows,
     cursor: row.cursor ?? { x: 0, y: 0 },
-    screen,
-    screen_text: screenText
+    screen: captured.screen.length ? captured.screen : visibleFallback,
+    scrollback: captured.scrollback,
+    screen_text: captured.screen_text || visibleFallback.join("\n"),
+    buffer_lines: captured.buffer_lines,
+    scrollback_truncated: captured.scrollback_truncated
   };
+}
+
+function asStringArray(value: unknown): string[] {
+  if (Array.isArray(value)) return value.map((line) => String(line ?? ""));
+  if (typeof value === "string") return [value];
+  return [];
+}
+
+function rememberHistory(pid: number, buffer: string[]): string[] {
+  const prev = histories.get(pid)?.lines ?? [];
+  const merged = mergeNativeHistory(prev, buffer);
+  histories.set(pid, { lines: merged, updatedAt: Date.now() });
+  return merged;
+}
+
+function forgetMissing(livePids: Set<number>): void {
+  const now = Date.now();
+  for (const [pid, entry] of histories) {
+    if (livePids.has(pid)) continue;
+    if (now - entry.updatedAt > 60_000) histories.delete(pid);
+  }
+}
+
+function capLines(lines: string[], max: number): string[] {
+  if (lines.length <= max) return lines;
+  return lines.slice(lines.length - max);
+}
+
+function hashLine(line: string): number {
+  return screenSeq(line);
+}
+
+function indexOfLines(haystack: string[], needle: string[]): number {
+  if (!needle.length || needle.length > haystack.length) return -1;
+  const first = needle[0]!;
+  const lastStart = haystack.length - needle.length;
+  for (let i = 0; i <= lastStart; i += 1) {
+    if (haystack[i] !== first) continue;
+    let ok = true;
+    for (let j = 1; j < needle.length; j += 1) {
+      if (haystack[i + j] !== needle[j]) {
+        ok = false;
+        break;
+      }
+    }
+    if (ok) return i;
+  }
+  return -1;
 }
 
 function withUniqueNames(rows: NativeTerminal[]): NativeTerminal[] {
@@ -225,14 +477,26 @@ function sanitizeName(input: string): string {
   return stem || "powershell";
 }
 
+function helperArgs(args: string[]): string[] {
+  return ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", helperPath(), ...args];
+}
+
 function runHelper(args: string[]): string {
   if (process.platform !== "win32") return "[]";
-  const file = helperPath();
   try {
-    return execFileHidden("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", file, ...args], {
+    return execFileHidden("powershell.exe", helperArgs(args), {
       timeout: 12_000,
       windowsHide: true
     }).trim();
+  } catch {
+    return "[]";
+  }
+}
+
+async function runHelperAsync(args: string[]): Promise<string> {
+  if (process.platform !== "win32") return "[]";
+  try {
+    return (await execFileHiddenAsync("powershell.exe", helperArgs(args), { timeout: 12_000 })).trim();
   } catch {
     return "[]";
   }
@@ -243,8 +507,8 @@ function helperPath(): string {
   fs.mkdirSync(dir, { recursive: true });
   const file = path.join(dir, "termbridge-native-console.ps1");
   try {
-    if (!fs.existsSync(file) || fs.readFileSync(file, "utf8") !== HELPER_SCRIPT) {
-      fs.writeFileSync(file, HELPER_SCRIPT, "utf8");
+    if (!fs.existsSync(file) || fs.readFileSync(file, "utf8") !== NATIVE_HELPER_SCRIPT) {
+      fs.writeFileSync(file, NATIVE_HELPER_SCRIPT, "utf8");
     }
   } catch {
     // best effort
@@ -252,7 +516,7 @@ function helperPath(): string {
   return file;
 }
 
-const HELPER_SCRIPT = `
+export const NATIVE_HELPER_SCRIPT = `
 param(
   [ValidateSet('snapshot','write')][string]$Action = 'snapshot',
   [int]$TargetPid = 0,
@@ -322,6 +586,20 @@ function Get-ProcessCwd([int]$ProcId) {
   } catch { return $null } finally { [void][TbNative]::CloseHandle($h) }
 }
 
+function Read-BufferLine($Cells, [int]$Cols, [int]$Y) {
+  $sb = New-Object System.Text.StringBuilder
+  for ($x = 0; $x -lt $Cols; $x++) {
+    $ch = $Cells[($Y * $Cols) + $x].UnicodeChar
+    if ([int][char]$ch -eq 0) { $ch = ' ' }
+    [void]$sb.Append($ch)
+    if ([TbNative]::IsWide($ch) -and ($x + 1) -lt $Cols) {
+      $next = $Cells[($Y * $Cols) + $x + 1].UnicodeChar
+      if ($next -eq $ch -or [int][char]$next -eq 0 -or $next -eq ' ') { $x++ }
+    }
+  }
+  return $sb.ToString().TrimEnd()
+}
+
 function Read-ConsoleScreen([int]$ProcId) {
   [void][TbNative]::FreeConsole()
   if (-not [TbNative]::AttachConsole($ProcId)) { return $null }
@@ -331,39 +609,61 @@ function Read-ConsoleScreen([int]$ProcId) {
     try {
       $info = New-Object TbNative+INFO
       if (-not [TbNative]::GetConsoleScreenBufferInfo($h, [ref]$info)) { return $null }
-      $cols = [Math]::Max(1, [int]($info.srWindow.Right - $info.srWindow.Left + 1))
-      $rows = [Math]::Max(1, [int]($info.srWindow.Bottom - $info.srWindow.Top + 1))
-      $buffer = New-Object TbNative+CHAR_INFO[] ($cols * $rows)
-      $size = New-Object TbNative+COORD
-      $size.X = [int16]$cols
-      $size.Y = [int16]$rows
-      $coord = New-Object TbNative+COORD
-      $region = New-Object TbNative+SMALL_RECT
-      $region.Left = $info.srWindow.Left
-      $region.Top = $info.srWindow.Top
-      $region.Right = $info.srWindow.Right
-      $region.Bottom = $info.srWindow.Bottom
-      if (-not [TbNative]::ReadConsoleOutput($h, $buffer, $size, $coord, [ref]$region)) { return $null }
-      $lines = New-Object System.Collections.Generic.List[string]
-      for ($y = 0; $y -lt $rows; $y++) {
-        $sb = New-Object System.Text.StringBuilder
-        for ($x = 0; $x -lt $cols; $x++) {
-          $ch = $buffer[($y * $cols) + $x].UnicodeChar
-          if ([int][char]$ch -eq 0) { $ch = ' ' }
-          [void]$sb.Append($ch)
-          if ([TbNative]::IsWide($ch) -and ($x + 1) -lt $cols) {
-            $next = $buffer[($y * $cols) + $x + 1].UnicodeChar
-            if ($next -eq $ch -or [int][char]$next -eq 0 -or $next -eq ' ') { $x++ }
-          }
+      $bufCols = [Math]::Max(1, [int]$info.dwSize.X)
+      $bufRows = [Math]::Max(1, [int]$info.dwSize.Y)
+      $winTop = [int]$info.srWindow.Top
+      $winBottom = [int]$info.srWindow.Bottom
+      $winCols = [Math]::Max(1, [int]($info.srWindow.Right - $info.srWindow.Left + 1))
+      $winRows = [Math]::Max(1, $winBottom - $winTop + 1)
+      $cursorX = [int]$info.dwCursorPosition.X
+      $cursorY = [int]$info.dwCursorPosition.Y
+      $lastUsed = [Math]::Min($bufRows - 1, [Math]::Max($cursorY, $winBottom))
+      $maxKeep = 4000
+      $first = 0
+      $truncated = $false
+      if (($lastUsed - $first + 1) -gt $maxKeep) {
+        $first = $lastUsed - $maxKeep + 1
+        $truncated = $true
+      }
+      $chunkRows = [Math]::Max(1, [Math]::Min(80, [Math]::Floor(16000 / $bufCols)))
+      $all = New-Object System.Collections.Generic.List[string]
+      for ($row = $first; $row -le $lastUsed; $row += $chunkRows) {
+        $end = [Math]::Min($lastUsed, $row + $chunkRows - 1)
+        $hgt = $end - $row + 1
+        $cells = New-Object TbNative+CHAR_INFO[] ($bufCols * $hgt)
+        $size = New-Object TbNative+COORD
+        $size.X = [int16]$bufCols
+        $size.Y = [int16]$hgt
+        $coord = New-Object TbNative+COORD
+        $region = New-Object TbNative+SMALL_RECT
+        $region.Left = [int16]0
+        $region.Top = [int16]$row
+        $region.Right = [int16]($bufCols - 1)
+        $region.Bottom = [int16]$end
+        if (-not [TbNative]::ReadConsoleOutput($h, $cells, $size, $coord, [ref]$region)) { continue }
+        for ($y = 0; $y -lt $hgt; $y++) {
+          $all.Add((Read-BufferLine $cells $bufCols $y))
         }
-        $lines.Add($sb.ToString().TrimEnd())
+      }
+      $relTop = [Math]::Max(0, $winTop - $first)
+      $relCursorY = $cursorY - $winTop
+      if ($relCursorY -lt 0) { $relCursorY = 0 }
+      if ($relCursorY -ge $winRows) { $relCursorY = $winRows - 1 }
+      $visible = New-Object System.Collections.Generic.List[string]
+      $visEnd = [Math]::Min($all.Count - 1, $relTop + $winRows - 1)
+      if ($all.Count -gt 0 -and $relTop -le $visEnd) {
+        for ($i = $relTop; $i -le $visEnd; $i++) { $visible.Add($all[$i]) }
       }
       return @{
-        cols = $cols
-        rows = $rows
-        cursor_x = [int]$info.dwCursorPosition.X
-        cursor_y = [int]$info.dwCursorPosition.Y
-        screen = $lines
+        cols = $winCols
+        rows = $winRows
+        cursor_x = $cursorX
+        cursor_y = $relCursorY
+        window_top = $relTop
+        buffer_rows = $bufRows
+        truncated = $truncated
+        buffer = @($all)
+        screen = @($visible)
       }
     } finally { [void][TbNative]::CloseHandle($h) }
   } finally { [void][TbNative]::FreeConsole() }
@@ -447,6 +747,10 @@ foreach ($shell in $shells) {
     cols = if ($screen) { $screen.cols } else { 0 }
     rows = if ($screen) { $screen.rows } else { 0 }
     cursor = @{ x = $(if ($screen) { $screen.cursor_x } else { 0 }); y = $(if ($screen) { $screen.cursor_y } else { 0 }) }
+    window_top = if ($screen) { $screen.window_top } else { 0 }
+    buffer_rows = if ($screen) { $screen.buffer_rows } else { 0 }
+    truncated = if ($screen) { [bool]$screen.truncated } else { $false }
+    buffer = if ($screen) { @($screen.buffer) } else { @() }
     screen = if ($screen) { @($screen.screen) } else { @() }
   }
 }

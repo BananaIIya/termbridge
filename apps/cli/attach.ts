@@ -117,7 +117,7 @@ export async function runAttach(options: AttachOptions): Promise<number> {
     } catch {
       // ignore
     }
-    void session.request("terminal.detach", { id }).finally(() => {
+    void session.request("terminal.detach", { id }, 2000).finally(() => {
       session.close();
       process.exit(code);
     });

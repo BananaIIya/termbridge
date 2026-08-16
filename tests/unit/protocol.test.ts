@@ -3,13 +3,21 @@ import { test } from "node:test";
 
 import {
   assertInstructionsBudget,
+  clampReadBytes,
+  clampReadLines,
+  clampSearchHits,
   compileUserRegex,
   decodeCursor,
   encodeCursor,
   encodeFrame,
   FrameParser,
+  HEARTBEAT_MISS_LIMIT,
   isUnsafeRegex,
+  MAX_READ_BYTES,
+  MAX_READ_LINES,
+  MAX_SEARCH_HITS,
   MCP_INSTRUCTIONS,
+  recordHeartbeatResult,
   stripAnsi
 } from "../../packages/protocol/index.js";
 import { claimPasteCommand } from "../../packages/ipc-client/index.js";
@@ -69,4 +77,25 @@ test("claim paste command includes the token", () => {
   const command = claimPasteCommand("abc123token");
   assert.match(command, /claim --token/);
   assert.match(command, /abc123token/);
+});
+
+test("read and search limits are clamped", () => {
+  assert.equal(clampReadBytes(500 * 1024 * 1024), MAX_READ_BYTES);
+  assert.equal(clampReadBytes(-10), 1);
+  assert.equal(clampReadBytes("nope"), 32 * 1024);
+  assert.equal(clampReadLines(1_000_000), MAX_READ_LINES);
+  assert.equal(clampSearchHits(10_000), MAX_SEARCH_HITS);
+  assert.equal(clampSearchHits(undefined), 20);
+});
+
+test("heartbeat requires consecutive misses before lost", () => {
+  let misses = 0;
+  for (let i = 1; i < HEARTBEAT_MISS_LIMIT; i += 1) {
+    const result = recordHeartbeatResult(misses, false);
+    misses = result.misses;
+    assert.equal(result.declareLost, false);
+  }
+  const lost = recordHeartbeatResult(misses, false);
+  assert.equal(lost.declareLost, true);
+  assert.equal(recordHeartbeatResult(lost.misses, true).misses, 0);
 });

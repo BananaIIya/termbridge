@@ -16,3 +16,15 @@ test("screen snapshot keeps the latest overwritten progress line", async () => {
   assert.doesNotMatch(joined, /progress 10%/);
   screen.dispose();
 });
+
+test("screen snapshot keeps lines that scrolled out of the viewport", async () => {
+  const screen = new ScreenModel(20, 5);
+  for (let i = 1; i <= 20; i += 1) screen.write(`line-${i}\n`);
+  await screen.flush();
+  const snap = screen.snapshot();
+  assert.equal(snap.visible.length, 5);
+  assert.ok(snap.scrollback.length >= 15, `expected scrollback, got ${snap.scrollback.length}`);
+  assert.match(snap.scrollback.join("\n"), /line-1/);
+  assert.match(snap.visible.join("\n"), /line-20/);
+  screen.dispose();
+});
