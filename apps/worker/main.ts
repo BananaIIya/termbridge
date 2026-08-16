@@ -37,6 +37,7 @@ const rows = Number(process.env.TERMBRIDGE_ROWS || "40");
 const initialCommand = process.env.TERMBRIDGE_COMMAND || "";
 const token = readOrCreateToken();
 const config = loadConfig();
+const workerStartedAt = Date.now();
 
 if (!id) {
   process.stderr.write("TERMBRIDGE_WORKER_ID is required\n");
@@ -60,28 +61,70 @@ process.on("unhandledRejection", (error) => {
 
 const jobHolder = await startKillJobHolder(process.pid);
 
-const spawned = spawnManagedPty({ cwd, cols, rows });
+const spawned = spawnManagedPty({ cwd, cols, rows, initialCommand });
 const store = new OutputStore({
   terminalId: id,
   generation,
   maxMemoryBytes: config.retention.max_memory_mb_per_terminal * 1024 * 1024
 });
 const screen = new ScreenModel(cols, rows);
-const subscribers = new Set<net.Socket>();
+// Body subscribers get full terminal.output frames; every connected daemon socket
+// gets the tiny coalesced terminal.seq notifications either way.
+const bodySubscribers = new Set<net.Socket>();
+const clients = new Set<net.Socket>();
 let exited: { code: number | null } | null = null;
 let pending = "";
 let flushTimer: NodeJS.Timeout | null = null;
-let initialSent = !initialCommand;
-let initialTimer: NodeJS.Timeout | null = null;
 const FLUSH_MS = 50;
 const FLUSH_BYTES = 16 * 1024;
-
-function looksLikePrompt(text: string): boolean {
-  const tail = stripAnsi(text).slice(-120);
-  return /(?:^|\n)PS [^\n]*>\s*$/m.test(tail) || /(?:^|\n)[A-Za-z]:\\[^\n]*>\s*$/m.test(tail);
-}
+const MAX_PENDING_BYTES = 1024 * 1024;
+const SEQ_NOTE_MS = 200;
+const CHECKPOINT_MIN_MS = 500;
+let lastSeqNoteAt = 0;
+let checkpointRunning = false;
+let checkpointDirty = false;
+let checkpointNextDue = 0;
 
 let persistBroken = false;
+
+function scheduleCheckpoint(): void {
+  if (checkpointRunning) {
+    checkpointDirty = true;
+    return;
+  }
+  const now = Date.now();
+  if (now < checkpointNextDue) return;
+  checkpointNextDue = now + CHECKPOINT_MIN_MS;
+  checkpointRunning = true;
+  void screen
+    .snapshotReady()
+    .then((snap) => writeScreenCheckpoint(id, generation, snap))
+    .catch(() => {})
+    .finally(() => {
+      checkpointRunning = false;
+      if (checkpointDirty) {
+        checkpointDirty = false;
+        checkpointNextDue = 0;
+        scheduleCheckpoint();
+      }
+    });
+}
+
+function noteSeq(): void {
+  if (clients.size === 0) return;
+  const now = Date.now();
+  if (now - lastSeqNoteAt < SEQ_NOTE_MS) return;
+  lastSeqNoteAt = now;
+  const note: JsonRpcNotification = {
+    jsonrpc: "2.0",
+    method: "terminal.seq",
+    params: { id, generation, seq: store.latestSeq }
+  };
+  const frame = encodeFrame(note);
+  for (const socket of [...clients]) {
+    if (!writeFrameWithBackpressure(socket, frame) && socket.destroyed) clients.delete(socket);
+  }
+}
 
 function flushOutput(): void {
   if (flushTimer) {
@@ -93,34 +136,36 @@ function flushOutput(): void {
   pending = "";
   try {
     store.append(Buffer.from(data, "utf8"));
-    screen.write(data);
-    if (!initialSent && looksLikePrompt(data)) sendInitial();
-    if (store.latestSeq % 20 === 0) {
-      void screen.snapshotReady().then((snap) => writeScreenCheckpoint(id, generation, snap));
-    }
   } catch (error) {
-    if (!persistBroken) {
+    // Keep the bytes so the next flush retries instead of silently dropping output.
+    if (pending.length + data.length <= MAX_PENDING_BYTES) {
+      pending = data + pending;
+    } else if (!persistBroken) {
       persistBroken = true;
       try {
         process.stderr.write(
-          `worker persist failed: ${error instanceof Error ? error.stack || error.message : String(error)}\n`
+          `worker persist failed and pending buffer overflowed; dropping output: ${error instanceof Error ? error.message : String(error)}\n`
         );
       } catch {
         // ignore
       }
     }
+    return;
   }
+  screen.write(data);
+  scheduleCheckpoint();
   const note: JsonRpcNotification = {
     jsonrpc: "2.0",
     method: "terminal.output",
-    params: { id, data, seq: store.latestSeq }
+    params: { id, generation, data, seq: store.latestSeq }
   };
   const frame = encodeFrame(note);
-  for (const socket of [...subscribers]) {
+  for (const socket of [...bodySubscribers]) {
     if (!writeFrameWithBackpressure(socket, frame)) {
-      if (socket.destroyed) subscribers.delete(socket);
+      if (socket.destroyed) bodySubscribers.delete(socket);
     }
   }
+  noteSeq();
 }
 
 function queueOutput(data: string): void {
@@ -132,20 +177,6 @@ function queueOutput(data: string): void {
   if (!flushTimer) {
     flushTimer = setTimeout(flushOutput, FLUSH_MS);
     flushTimer.unref();
-  }
-}
-
-function sendInitial(): void {
-  if (initialSent || !initialCommand) return;
-  initialSent = true;
-  if (initialTimer) {
-    clearTimeout(initialTimer);
-    initialTimer = null;
-  }
-  try {
-    sendSubmit(spawned.pty, initialCommand);
-  } catch {
-    // ignore
   }
 }
 
@@ -165,11 +196,6 @@ spawned.pty.onExit(({ exitCode }) => {
   void finalizeExit(exitCode ?? null);
 });
 
-if (initialCommand) {
-  initialTimer = setTimeout(sendInitial, 3000);
-  initialTimer.unref();
-}
-
 async function finalizeExit(code: number | null): Promise<void> {
   if (exited) return;
   exited = { code };
@@ -183,11 +209,11 @@ async function finalizeExit(code: number | null): Promise<void> {
   const note: JsonRpcNotification = {
     jsonrpc: "2.0",
     method: "terminal.exit",
-    params: { id, exit_code: exited.code }
+    params: { id, generation, exit_code: exited.code }
   };
   const frame = encodeFrame(note);
   const pendingWrites: Promise<void>[] = [];
-  for (const socket of subscribers) {
+  for (const socket of clients) {
     if (socket.destroyed) continue;
     pendingWrites.push(
       new Promise((resolve) => {
@@ -212,7 +238,14 @@ async function reply(req: JsonRpcRequest): Promise<unknown> {
   const params = req.params ?? {};
   switch (req.method) {
     case "ping":
-      return { ok: true, pid: process.pid, ptyPid: spawned.pty.pid, exited };
+      return {
+        ok: true,
+        pid: process.pid,
+        worker_started_at: workerStartedAt,
+        generation,
+        ptyPid: spawned.pty.pid,
+        exited
+      };
     case "inspect":
       flushOutput();
       return {
@@ -227,6 +260,7 @@ async function reply(req: JsonRpcRequest): Promise<unknown> {
         screen: await screen.snapshotReady(),
         recent_output: store.recentText(8 * 1024),
         recent_output_plain: stripAnsi(store.recentText(8 * 1024)),
+        last_output_at: store.lastEventTs(),
         exited
       };
     case "read": {
@@ -290,6 +324,8 @@ async function reply(req: JsonRpcRequest): Promise<unknown> {
     }
     case "subscribe":
       return { ok: true };
+    case "unsubscribe":
+      return { ok: true };
     default:
       throw Object.assign(new Error(`unknown method ${req.method}`), { rpcCode: RpcErrorCode.METHOD_NOT_FOUND });
   }
@@ -297,8 +333,12 @@ async function reply(req: JsonRpcRequest): Promise<unknown> {
 
 const server = net.createServer((socket) => {
   const parser = new FrameParser();
+  clients.add(socket);
   socket.on("error", () => socket.destroy());
-  socket.on("close", () => subscribers.delete(socket));
+  socket.on("close", () => {
+    clients.delete(socket);
+    bodySubscribers.delete(socket);
+  });
   socket.on("data", (chunk) => {
     let messages: unknown[];
     try {
@@ -321,7 +361,8 @@ const server = net.createServer((socket) => {
         }
         continue;
       }
-      if (req.method === "subscribe") subscribers.add(socket);
+      if (req.method === "subscribe") bodySubscribers.add(socket);
+      if (req.method === "unsubscribe") bodySubscribers.delete(socket);
       if (req.id === undefined) {
         if (req.method === "send") applySend(req.params ?? {});
         continue;
@@ -350,13 +391,13 @@ server.on("error", (error) => {
   process.exit(1);
 });
 
-const pipe = workerPipeName(id);
+const pipe = workerPipeName(id, generation);
 server.listen(pipe, () => {
   writeWorkerMeta({
     id,
     generation,
     pid: process.pid,
-    startedAt: Date.now(),
+    startedAt: workerStartedAt,
     pipe,
     ptyPid: spawned.pty.pid,
     ptyStartedAt: processStartTime(spawned.pty.pid),

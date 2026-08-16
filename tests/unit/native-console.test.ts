@@ -143,4 +143,5 @@ test("helper reads the full console buffer in chunks", () => {
   assert.match(NATIVE_HELPER_SCRIPT, /chunkRows/);
   assert.match(NATIVE_HELPER_SCRIPT, /window_top/);
   assert.match(NATIVE_HELPER_SCRIPT, /ReadConsoleOutput/);
+  assert.doesNotMatch(NATIVE_HELPER_SCRIPT, /WriteConsoleInput|CONIN\$/);
 });

@@ -103,10 +103,6 @@ export function generateToken(): string {
   return randomBytes(32).toString("hex");
 }
 
-export function tokenDigest(token: string): string {
-  return createHash("sha256").update(token, "utf8").digest("hex");
-}
-
 let cachedSid: string | null = null;
 
 export function currentUserSid(): string {
@@ -190,8 +186,10 @@ export function workerMetaPath(id: string): string {
   return path.join(workersDir(), `${id}.json`);
 }
 
-export function workerPipeName(id: string): string {
-  const material = `${currentUserSid()}:${stateRoot()}:${id}`;
+export function workerPipeName(id: string, generation = 1): string {
+  // The generation is part of the pipe identity so a respawned worker can never be
+  // confused with a lingering worker from the previous generation.
+  const material = `${currentUserSid()}:${stateRoot()}:${id}:${generation}`;
   const hash = createHash("sha256").update(material, "utf8").digest("hex").slice(0, 16);
   if (process.platform === "win32") {
     return `\\\\.\\pipe\\termbridge-worker-${hash}`;
@@ -212,10 +210,34 @@ export type WorkerMeta = {
   shellKind: string;
 };
 
+// Crash-safe replacement for writeFileSync on metadata files (pid file, worker meta,
+// config, indexes): write a sibling temp file, fsync, then atomically rename it over
+// the target so a crash can never leave a truncated file behind.
+export function atomicWriteFileSync(file: string, data: string): void {
+  const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+  const fd = fs.openSync(tmp, "w");
+  try {
+    fs.writeSync(fd, data);
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+  try {
+    fs.renameSync(tmp, file);
+  } catch (error) {
+    try {
+      fs.rmSync(tmp, { force: true });
+    } catch {
+      // ignore
+    }
+    throw error;
+  }
+}
+
 export function writeWorkerMeta(meta: WorkerMeta): void {
   ensureStateDirs();
   fs.mkdirSync(workersDir(), { recursive: true });
-  fs.writeFileSync(workerMetaPath(meta.id), `${JSON.stringify(meta)}\n`);
+  atomicWriteFileSync(workerMetaPath(meta.id), `${JSON.stringify(meta)}\n`);
 }
 
 export function readWorkerMeta(id: string): WorkerMeta | null {
@@ -257,14 +279,16 @@ export type TermBridgeConfig = {
     max_age_days: number;
   };
   security: { allowed_roots: string[]; allowed_shells: string[] };
-  terminal: { default_cols: number; default_rows: number };
+  /** max_total bounds how many active terminals exist at once, so a runaway
+   *  MCP client cannot spawn unbounded nested shells. */
+  terminal: { default_cols: number; default_rows: number; max_total: number };
 };
 
 export const DEFAULT_CONFIG: TermBridgeConfig = {
   daemon: { autostart: true, start_mode: "logon_task", ipc: "auto" },
   retention: { max_memory_mb_per_terminal: 32, max_disk_mb_total: 200, max_age_days: 2 },
   security: { allowed_roots: [], allowed_shells: ["powershell"] },
-  terminal: { default_cols: 120, default_rows: 40 }
+  terminal: { default_cols: 120, default_rows: 40, max_total: 24 }
 };
 
 const CONFIG_CACHE_MS = 2000;
@@ -290,13 +314,15 @@ export function loadConfig(): TermBridgeConfig {
       value = structuredClone(DEFAULT_CONFIG);
     }
   }
+  const configuredMax = Number(value.terminal.max_total);
+  value.terminal.max_total = Number.isInteger(configuredMax) && configuredMax > 0 ? configuredMax : DEFAULT_CONFIG.terminal.max_total;
   configCache = { at: now, value };
   return value;
 }
 
 export function saveConfig(config: TermBridgeConfig): void {
   ensureStateDirs();
-  fs.writeFileSync(configPath(), `${JSON.stringify(config, null, 2)}\n`, { encoding: "utf8" });
+  atomicWriteFileSync(configPath(), `${JSON.stringify(config, null, 2)}\n`);
   configCache = { at: Date.now(), value: structuredClone(config) };
 }
 
@@ -349,7 +375,7 @@ export function lockDownStateTree(): void {
 
 export function writePidFile(info: { pid: number; startedAt: number; pipe: string }): void {
   ensureStateDirs();
-  fs.writeFileSync(pidPath(), `${JSON.stringify(info)}\n`, "utf8");
+  atomicWriteFileSync(pidPath(), `${JSON.stringify(info)}\n`);
 }
 
 export function readPidFile(): { pid: number; startedAt: number; pipe: string } | null {

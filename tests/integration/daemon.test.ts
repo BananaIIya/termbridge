@@ -59,6 +59,7 @@ test("create, send Chinese output, inspect and read", async () => {
   }
   assert.equal(inspect.ok, true, inspect.message);
   assert.match(String(inspect.recent_output_plain || ""), /你好|TermBridge/);
+  assert.ok((String(inspect.recent_output_plain || "").match(/Write-Output '/g)?.length ?? 0) <= 1);
   assert.ok(inspect.next_cursor);
 
   const read = await client.request<{ content?: string }>("terminal.read", {
@@ -87,4 +88,35 @@ test("missing terminal returns NO_MANAGED_TERMINAL", async () => {
   assert.equal(result.ok, false);
   assert.equal(result.code, ReasonCode.NO_MANAGED_TERMINAL);
   assert.equal(result.recoveries?.[0]?.tool, "terminal_create");
+});
+
+test("repeating a command does not leak PSReadLine prediction frames into plain output", async () => {
+  const client = new DaemonClient();
+  const command = "Write-Output 'prediction-probe'";
+  const created = await client.request<{ terminal?: { id: string; generation: number } }>("terminal.create", {
+    name: "prediction",
+    project_root: home
+  });
+  assert.equal(created.ok, true, created.message);
+  const id = created.terminal!.id;
+  const generation = created.terminal!.generation;
+
+  for (let i = 0; i < 2; i += 1) {
+    const sent = await client.request("terminal.send", { id, generation, text: command, submit: true });
+    assert.equal(sent.ok, true, sent.message);
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  }
+
+  let inspect = await client.request<{ recent_output_plain?: string }>("terminal.inspect", { id, project_root: home });
+  const deadline = Date.now() + 5000;
+  while (Date.now() < deadline && (String(inspect.recent_output_plain || "").match(/^prediction-probe\s*$/gm)?.length ?? 0) < 2) {
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    inspect = await client.request("terminal.inspect", { id, project_root: home });
+  }
+  const plain = String(inspect.recent_output_plain || "");
+  assert.equal(plain.match(/^prediction-probe\s*$/gm)?.length, 2, plain);
+  assert.equal(plain.split(command).length - 1, 2, plain);
+
+  await client.request("terminal.stop", { id, generation, force: true });
+  await client.request("terminal.delete", { id });
 });

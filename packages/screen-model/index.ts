@@ -4,6 +4,10 @@ import type { ScreenSnapshot } from "../protocol/index.js";
 
 export const XTERM_SCROLLBACK = 5000;
 export const SNAPSHOT_SCROLLBACK_LINES = 500;
+// Hard cap on PTY data waiting for the (single-threaded) xterm parser. The durable log
+// is the source of truth; the screen model drops oldest chunks beyond this bound
+// instead of growing an unbounded promise chain.
+const MAX_PENDING_WRITE_BYTES = 8 * 1024 * 1024;
 
 const require = createRequire(import.meta.url);
 
@@ -31,7 +35,11 @@ export class ScreenModel {
   version = 0;
   private term: HeadlessTerminal | null = null;
   private fallback: string[] = [];
-  private pending = Promise.resolve();
+  private pendingChunks: string[] = [];
+  private pendingBytes = 0;
+  private droppedBytes = 0;
+  private pumpScheduled = false;
+  private writeChain = Promise.resolve();
   cols: number;
   rows: number;
 
@@ -44,13 +52,14 @@ export class ScreenModel {
   write(data: string): void {
     this.version += 1;
     if (this.term) {
-      const term = this.term;
-      this.pending = this.pending.then(
-        () =>
-          new Promise<void>((resolve) => {
-            term.write(data, () => resolve());
-          })
-      );
+      this.pendingChunks.push(data);
+      this.pendingBytes += data.length;
+      while (this.pendingBytes > MAX_PENDING_WRITE_BYTES && this.pendingChunks.length > 1) {
+        const dropped = this.pendingChunks.shift()!;
+        this.pendingBytes -= dropped.length;
+        this.droppedBytes += dropped.length;
+      }
+      this.schedulePump();
       return;
     }
     const normalized = data.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
@@ -65,7 +74,37 @@ export class ScreenModel {
   }
 
   async flush(): Promise<void> {
-    await this.pending;
+    while (this.pendingChunks.length > 0 || this.pumpScheduled) {
+      this.schedulePump();
+      await this.writeChain;
+    }
+  }
+
+  stats(): { pendingChunks: number; pendingBytes: number; droppedBytes: number } {
+    return {
+      pendingChunks: this.pendingChunks.length,
+      pendingBytes: this.pendingBytes,
+      droppedBytes: this.droppedBytes
+    };
+  }
+
+  private schedulePump(): void {
+    if (this.pumpScheduled || !this.term) return;
+    this.pumpScheduled = true;
+    const term = this.term;
+    this.writeChain = this.writeChain
+      .then(async () => {
+        while (this.pendingChunks.length > 0) {
+          const merged = this.pendingChunks.join("");
+          this.pendingChunks = [];
+          this.pendingBytes = 0;
+          await new Promise<void>((resolve) => term.write(merged, () => resolve()));
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        this.pumpScheduled = false;
+      });
   }
 
   resize(cols: number, rows: number): void {

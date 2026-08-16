@@ -16,6 +16,7 @@ async function main(): Promise<void> {
   await client.ensureReady(15000);
   const health = await client.request<{ pid?: number; independent?: boolean; ppid?: number }>("health");
   assert.equal(health.ok, true, health.message);
+  assert.equal(health.independent, true, "daemon must break away from the Codex process tree");
   const pid = health.pid;
   assert.ok(pid && processExists(pid), "daemon pid must be alive");
 
@@ -41,6 +42,10 @@ async function main(): Promise<void> {
     inspect = await client.request("terminal.inspect", { id: created.terminal!.id, project_root: home });
   }
   assert.match(String(inspect.recent_output_plain || ""), /M0/);
+  assert.ok(
+    (String(inspect.recent_output_plain || "").match(/Write-Output '/g)?.length ?? 0) <= 1,
+    "initial commands must not leak PSReadLine redraw frames"
+  );
 
   const pidFile = readPidFile();
   assert.ok(pidFile && processExists(pidFile.pid), "pid file must still point at a live daemon after client work");

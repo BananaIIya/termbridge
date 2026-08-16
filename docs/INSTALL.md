@@ -61,7 +61,7 @@ npx tsx apps/cli/main.ts inspect --name simulation
 npx tsx apps/cli/main.ts wait --name simulation --pattern hello --timeout 8000
 ```
 
-`terminal_inspect` can read visible Codex native tabs in this project (`source: "codex_native"`). Keep using built-in exec/shell for the current chat. If a tab still cannot be matched, call `terminal_claim_prepare` and paste the returned command. That starts a nested managed shell from now on; it does not import earlier output.
+`terminal_inspect` can read visible Codex native tabs in this project (`source: "codex_native"`), but those tabs are read-only because Codex owns their ConPTY input pipe. Use `terminal_create` for a writable TermBridge-managed session. If a tab still cannot be matched, call `terminal_claim_prepare` and paste the returned command. That starts a nested managed shell from now on; it does not import earlier output.
 
 ## Trust boundary
 

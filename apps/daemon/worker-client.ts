@@ -5,8 +5,8 @@ import { readOrCreateToken } from "../../packages/security/index.js";
 
 export class WorkerClient {
   private socket: net.Socket | null = null;
-  private readonly parser = new FrameParser();
-  private pending = new Map<number, (value: JsonRpcResponse) => void>();
+  private connecting: { socket: net.Socket; promise: Promise<void> } | null = null;
+  private pending = new Map<number, { socket: net.Socket; resolve: (value: JsonRpcResponse) => void }>();
   private nextId = 1;
   onNotification: ((note: JsonRpcNotification) => void) | null = null;
   onClose: (() => void) | null = null;
@@ -18,8 +18,10 @@ export class WorkerClient {
 
   async connect(timeoutMs = 4000): Promise<void> {
     if (this.socket && !this.socket.destroyed) return;
-    await new Promise<void>((resolve, reject) => {
-      const socket = net.connect(this.pipe);
+    if (this.connecting) return this.connecting.promise;
+    const socket = net.connect(this.pipe);
+    const parser = new FrameParser();
+    const promise = new Promise<void>((resolve, reject) => {
       let settled = false;
       const timer = setTimeout(() => {
         if (settled) return;
@@ -29,6 +31,13 @@ export class WorkerClient {
       }, timeoutMs);
       socket.once("connect", () => {
         if (settled) return;
+        if (this.connecting?.socket !== socket) {
+          settled = true;
+          clearTimeout(timer);
+          socket.destroy();
+          reject(new Error("worker connect cancelled"));
+          return;
+        }
         settled = true;
         clearTimeout(timer);
         this.socket = socket;
@@ -37,16 +46,18 @@ export class WorkerClient {
       socket.on("data", (chunk) => {
         let messages: unknown[];
         try {
-          messages = this.parser.push(chunk);
+          messages = parser.push(chunk);
         } catch {
           socket.destroy();
           return;
         }
         for (const message of messages) {
           const rec = message as JsonRpcResponse & JsonRpcNotification;
-          if ("id" in rec && typeof rec.id === "number" && this.pending.has(rec.id)) {
-            this.pending.get(rec.id)!(rec);
-            this.pending.delete(rec.id);
+          const responseId = "id" in rec && typeof rec.id === "number" ? rec.id : null;
+          const pending = responseId !== null ? this.pending.get(responseId) : undefined;
+          if (pending?.socket === socket) {
+            pending.resolve(rec);
+            this.pending.delete(responseId!);
           } else if ("method" in rec && rec.method) {
             this.onNotification?.(rec);
           }
@@ -60,30 +71,54 @@ export class WorkerClient {
         }
       });
       socket.on("close", () => {
-        this.socket = null;
-        for (const resolvePending of this.pending.values()) {
-          resolvePending({ jsonrpc: "2.0", id: null, error: { code: -32000, message: "worker closed" } });
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          reject(new Error("worker closed during connect"));
         }
-        this.pending.clear();
-        this.onClose?.();
+        const wasCurrent = this.socket === socket;
+        if (wasCurrent) this.socket = null;
+        for (const [id, pending] of this.pending) {
+          if (pending.socket !== socket) continue;
+          pending.resolve({ jsonrpc: "2.0", id, error: { code: -32000, message: "worker closed" } });
+          this.pending.delete(id);
+        }
+        if (wasCurrent) this.onClose?.();
       });
     });
+    const attempt = { socket, promise };
+    this.connecting = attempt;
+    try {
+      await promise;
+    } finally {
+      if (this.connecting === attempt) this.connecting = null;
+    }
   }
 
   async request<T = Record<string, unknown>>(method: string, params: Record<string, unknown> = {}, timeoutMs = 20000): Promise<T> {
     if (!this.socket || this.socket.destroyed) await this.connect();
+    const socket = this.socket;
+    if (!socket || socket.destroyed) throw new Error("worker is not connected");
     const id = this.nextId++;
     const payload: JsonRpcRequest = { jsonrpc: "2.0", id, method, params, auth: this.token };
     const raw = await new Promise<JsonRpcResponse>((resolve, reject) => {
+      const entry = { socket, resolve };
       const timer = setTimeout(() => {
-        this.pending.delete(id);
+        if (this.pending.get(id) === entry) this.pending.delete(id);
         reject(new Error("worker RPC timeout"));
       }, timeoutMs);
-      this.pending.set(id, (value) => {
+      entry.resolve = (value) => {
         clearTimeout(timer);
         resolve(value);
-      });
-      this.socket!.write(encodeFrame(payload));
+      };
+      this.pending.set(id, entry);
+      try {
+        socket.write(encodeFrame(payload));
+      } catch (error) {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        reject(error);
+      }
     });
     if ("error" in raw) {
       throw new Error(raw.error.message);
@@ -99,7 +134,10 @@ export class WorkerClient {
   close(): void {
     this.onClose = null;
     this.onNotification = null;
-    this.socket?.end();
+    const connecting = this.connecting;
+    this.connecting = null;
+    connecting?.socket.destroy();
+    this.socket?.destroy();
     this.socket = null;
   }
 }

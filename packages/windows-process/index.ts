@@ -94,6 +94,59 @@ export function killProcessTree(pid?: number | null): void {
   }
 }
 
+// Windows reuses PIDs quickly, so a live PID is not proof it is still our process.
+// The process start time is the cheap identity check used before every kill.
+const START_TIME_CACHE_MS = 60_000;
+const START_TIME_TOLERANCE_MS = 10_000;
+const startTimeCache = new Map<number, { at: number; value: number | null }>();
+
+export function processStartTime(pid: number): number | null {
+  if (!Number.isInteger(pid) || pid <= 0) return null;
+  const cached = startTimeCache.get(pid);
+  if (cached && Date.now() - cached.at < START_TIME_CACHE_MS) return cached.value;
+  const value = readProcessStartTime(pid);
+  startTimeCache.set(pid, { at: Date.now(), value });
+  return value;
+}
+
+function readProcessStartTime(pid: number): number | null {
+  if (process.platform !== "win32") {
+    try {
+      const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+      return Number(stat.split(" ")[21]) || null;
+    } catch {
+      return null;
+    }
+  }
+  try {
+    const output = execFileHidden("powershell.exe", [
+      "-NoProfile",
+      "-Command",
+      `[DateTimeOffset]::new((Get-Process -Id ${Math.floor(pid)} -ErrorAction Stop).StartTime.ToUniversalTime()).ToUnixTimeMilliseconds()`
+    ]).trim();
+    const ms = Number(output);
+    return Number.isFinite(ms) ? ms : null;
+  } catch {
+    return null;
+  }
+}
+
+export function processMatchesStart(pid: number, startedAt: number | null | undefined): boolean {
+  if (!pid || !processExists(pid)) return false;
+  if (startedAt == null) return true;
+  const current = processStartTime(pid);
+  // A null read means we could not verify; never treat that as proof of a PID reuse.
+  if (current == null) return true;
+  return Math.abs(current - startedAt) <= START_TIME_TOLERANCE_MS;
+}
+
+export function killProcessTreeIfStarted(pid?: number | null, startedAt?: number | null): boolean {
+  if (!pid || !processExists(pid)) return false;
+  if (!processMatchesStart(pid, startedAt ?? null)) return false;
+  killProcessTree(pid);
+  return true;
+}
+
 const IN_JOB_CACHE_MS = 30_000;
 let inJobCache: { pid: number; at: number; value: boolean } | null = null;
 
@@ -141,6 +194,15 @@ export function startDetachedProcess(input: {
   cwd: string;
   env?: NodeJS.ProcessEnv;
 }): number | undefined {
+  if (process.platform === "win32" && canInheritCurrentEnvironment(input.env)) {
+    try {
+      const pid = startBreakawayProcess(input);
+      if (pid) return pid;
+    } catch {
+      // Fall back to Node's detached process behavior when the host Job Object
+      // does not allow breakaway or the native helper cannot start.
+    }
+  }
   const child = spawn(input.executable, input.args, {
     detached: true,
     stdio: "ignore",
@@ -148,9 +210,167 @@ export function startDetachedProcess(input: {
     cwd: input.cwd,
     env: (input.env as NodeJS.ProcessEnv) ?? process.env
   });
+  // spawn() reports failures (ENOENT, EPERM) asynchronously; without a listener the
+  // error event would crash the caller's process.
+  child.on("error", () => {});
   child.unref();
   return child.pid;
 }
+
+function startBreakawayProcess(input: {
+  executable: string;
+  args: string[];
+  cwd: string;
+  env?: NodeJS.ProcessEnv;
+}): number | undefined {
+  const script = breakawayScriptPath();
+  const commandLine = [input.executable, ...input.args].map(quoteWindowsArg).join(" ");
+  const output = execFileHidden("powershell.exe", [
+    "-NoProfile",
+    "-ExecutionPolicy",
+    "Bypass",
+    "-File",
+    script,
+    "-ApplicationName",
+    input.executable,
+    "-CommandLine",
+    commandLine,
+    "-WorkingDirectory",
+    input.cwd
+  ]).trim();
+  const pid = Number(output.split(/\r?\n/).pop() ?? "");
+  return Number.isInteger(pid) && pid > 0 ? pid : undefined;
+}
+
+function canInheritCurrentEnvironment(env?: NodeJS.ProcessEnv): boolean {
+  if (!env) return true;
+  const keys = new Set([...Object.keys(process.env), ...Object.keys(env)]);
+  for (const key of keys) {
+    if (env[key] !== process.env[key]) return false;
+  }
+  return true;
+}
+
+function breakawayScriptPath(): string {
+  const dir = path.join(stateRoot(), "bin");
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, "termbridge-breakaway.ps1");
+  try {
+    if (!fs.existsSync(file) || fs.readFileSync(file, "utf8") !== BREAKAWAY_SCRIPT) {
+      fs.writeFileSync(file, BREAKAWAY_SCRIPT, "utf8");
+    }
+  } catch {
+    // Let the caller fall back to Node's detached process path.
+  }
+  return file;
+}
+
+function quoteWindowsArg(value: string): string {
+  if (value.length > 0 && !/[\s"]/.test(value)) return value;
+  let result = '"';
+  let slashes = 0;
+  for (const char of value) {
+    if (char === "\\") {
+      slashes += 1;
+      continue;
+    }
+    if (char === '"') {
+      result += "\\".repeat(slashes * 2 + 1);
+      result += '"';
+      slashes = 0;
+      continue;
+    }
+    result += "\\".repeat(slashes);
+    result += char;
+    slashes = 0;
+  }
+  result += "\\".repeat(slashes * 2);
+  return `${result}"`;
+}
+
+const BREAKAWAY_SCRIPT = String.raw`
+param(
+  [Parameter(Mandatory=$true)][string]$ApplicationName,
+  [Parameter(Mandatory=$true)][string]$CommandLine,
+  [Parameter(Mandatory=$true)][string]$WorkingDirectory
+)
+$ErrorActionPreference = 'Stop'
+Add-Type @"
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class TbBreakaway {
+  [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)]
+  public struct STARTUPINFO {
+    public int cb;
+    public string lpReserved;
+    public string lpDesktop;
+    public string lpTitle;
+    public int dwX;
+    public int dwY;
+    public int dwXSize;
+    public int dwYSize;
+    public int dwXCountChars;
+    public int dwYCountChars;
+    public int dwFillAttribute;
+    public int dwFlags;
+    public short wShowWindow;
+    public short cbReserved2;
+    public IntPtr lpReserved2;
+    public IntPtr hStdInput;
+    public IntPtr hStdOutput;
+    public IntPtr hStdError;
+  }
+  [StructLayout(LayoutKind.Sequential)]
+  public struct PROCESS_INFORMATION {
+    public IntPtr hProcess;
+    public IntPtr hThread;
+    public int dwProcessId;
+    public int dwThreadId;
+  }
+  [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+  public static extern bool CreateProcess(
+    string lpApplicationName,
+    [In, Out] StringBuilder lpCommandLine,
+    IntPtr lpProcessAttributes,
+    IntPtr lpThreadAttributes,
+    bool bInheritHandles,
+    uint dwCreationFlags,
+    IntPtr lpEnvironment,
+    string lpCurrentDirectory,
+    ref STARTUPINFO lpStartupInfo,
+    out PROCESS_INFORMATION lpProcessInformation
+  );
+  [DllImport("kernel32.dll", SetLastError=true)]
+  public static extern bool CloseHandle(IntPtr hObject);
+}
+"@
+$startup = New-Object TbBreakaway+STARTUPINFO
+$startup.cb = [Runtime.InteropServices.Marshal]::SizeOf($startup)
+$info = New-Object TbBreakaway+PROCESS_INFORMATION
+$flags = 0x00000008 -bor 0x00000200 -bor 0x01000000
+$command = New-Object System.Text.StringBuilder $CommandLine
+$created = [TbBreakaway]::CreateProcess(
+  $ApplicationName,
+  $command,
+  [IntPtr]::Zero,
+  [IntPtr]::Zero,
+  $false,
+  [uint32]$flags,
+  [IntPtr]::Zero,
+  $WorkingDirectory,
+  [ref]$startup,
+  [ref]$info
+)
+if (-not $created) {
+  $code = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
+  throw "CreateProcess breakaway failed with Win32 error $code"
+}
+[void][TbBreakaway]::CloseHandle($info.hThread)
+[void][TbBreakaway]::CloseHandle($info.hProcess)
+Write-Output $info.dwProcessId
+`.trim();
 
 export async function startKillJobHolder(
   parentPid = process.pid
@@ -163,6 +383,7 @@ export async function startKillJobHolder(
       ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", scriptPath, "-ParentPid", String(parentPid)],
       { stdio: ["pipe", "pipe", "ignore"], windowsHide: true }
     );
+    child.on("error", () => {});
     child.unref();
     if (!child.stdin) return null;
     let acc = "";
@@ -195,5 +416,3 @@ function jobHolderPath(): string {
   }
   return file;
 }
-
-

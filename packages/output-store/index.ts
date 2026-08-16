@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 import { MAX_SEARCH_HITS } from "../protocol/index.js";
-import { logsRoot } from "../security/index.js";
+import { atomicWriteFileSync, logsRoot } from "../security/index.js";
 
 export type OutputEvent = {
   seq: number;
@@ -45,6 +45,8 @@ export type OutputStoreOptions = {
   maxMemoryBytes?: number;
   maxSegmentBytes?: number;
   writable?: boolean;
+  /** Load the memory tail on open. Read-only consumers (daemon read/inspect/search) pass false. */
+  hydrate?: boolean;
 };
 
 type DiskRecord = {
@@ -71,7 +73,6 @@ export class OutputStore {
   private currentFd: number | null = null;
   private format: "bin" | "jsonl" = "bin";
   private closed = false;
-  private indexDirty = false;
   private indexTimer: NodeJS.Timeout | null = null;
 
   constructor(options: OutputStoreOptions) {
@@ -83,7 +84,7 @@ export class OutputStore {
     this.index = loadOrRebuildIndex(this.logDir);
     this.oldestSeq = this.index.oldestSeq || 1;
     this.latestSeq = this.index.latestSeq || 0;
-    this.hydrateMemory();
+    if (options.hydrate !== false) this.hydrateMemory();
     if (this.writable) {
       const last = this.index.segments[this.index.segments.length - 1];
       if (last) {
@@ -98,7 +99,7 @@ export class OutputStore {
   static open(terminalId: string, generation: number, maxMemoryBytes?: number): OutputStore | null {
     const dir = path.join(logsRoot(), terminalId, String(generation));
     if (!fs.existsSync(dir)) return null;
-    return new OutputStore({ terminalId, generation, maxMemoryBytes, writable: false });
+    return new OutputStore({ terminalId, generation, maxMemoryBytes, writable: false, hydrate: false });
   }
 
   append(data: Buffer): OutputEvent {
@@ -141,9 +142,25 @@ export class OutputStore {
       const buf = Buffer.concat(parts);
       return buf.subarray(Math.max(0, buf.length - maxBytes)).toString("utf8");
     }
-    const slice = this.read({ fromSeq: this.oldestSeq, maxBytes, maxLines: 10_000 });
-    const buf = Buffer.concat(slice.events.map((event) => event.bytes));
+    // Read-only stores skip hydration; collect the newest bytes from disk instead.
+    const parts: Buffer[] = [];
+    let total = 0;
+    outer: for (let i = this.index.segments.length - 1; i >= 0; i -= 1) {
+      const segment = this.index.segments[i]!;
+      const events = readSegmentFile(path.join(this.logDir, segment.file));
+      for (let j = events.length - 1; j >= 0; j -= 1) {
+        parts.push(events[j]!.bytes);
+        total += events[j]!.bytes.length;
+        if (total >= maxBytes) break outer;
+      }
+    }
+    parts.reverse();
+    const buf = Buffer.concat(parts);
     return buf.subarray(Math.max(0, buf.length - maxBytes)).toString("utf8");
+  }
+
+  lastEventTs(): number | null {
+    return this.events.length ? this.events[this.events.length - 1]!.ts : null;
   }
 
   search(input: { query: string; regex?: boolean; fromSeq?: number; maxHits?: number; matcher?: (text: string) => boolean }): Array<{
@@ -374,7 +391,6 @@ export class OutputStore {
   private persistIndex(force: boolean): void {
     if (!this.writable) return;
     if (!force) {
-      this.indexDirty = true;
       if (!this.indexTimer) {
         this.indexTimer = setTimeout(() => this.persistIndex(true), INDEX_FLUSH_MS);
         this.indexTimer.unref();
@@ -385,10 +401,9 @@ export class OutputStore {
       clearTimeout(this.indexTimer);
       this.indexTimer = null;
     }
-    this.indexDirty = false;
     if (this.closed && !fs.existsSync(this.logDir)) return;
     try {
-      fs.writeFileSync(indexPath(this.logDir), `${JSON.stringify(this.index)}\n`);
+      atomicWriteFileSync(indexPath(this.logDir), `${JSON.stringify(this.index)}\n`);
     } catch {
       // directory may already have been deleted
     }
@@ -424,12 +439,22 @@ export function sweepRetention(options: { maxDiskBytes: number; maxAgeMs: number
   let deletedDirs = 0;
   const now = Date.now();
   const dirs = listLogDirs();
+  const indexes = new Map<string, StoreIndex>();
+  const indexFor = (dir: string): StoreIndex => {
+    const cached = indexes.get(dir);
+    if (cached) return cached;
+    const index = loadOrRebuildIndex(dir);
+    indexes.set(dir, index);
+    return index;
+  };
+
   for (const dir of dirs) {
     if (protect.has(dir)) continue;
-    const index = loadOrRebuildIndex(dir);
+    const index = indexFor(dir);
     const newest = index.segments[index.segments.length - 1]?.createdAt ?? 0;
     if (newest && now - newest > options.maxAgeMs) {
       fs.rmSync(dir, { recursive: true, force: true });
+      indexes.delete(dir);
       deletedDirs += 1;
     }
   }
@@ -437,29 +462,46 @@ export function sweepRetention(options: { maxDiskBytes: number; maxAgeMs: number
   type Candidate = { dir: string; segment: SegmentMeta; createdAt: number };
   const candidates: Candidate[] = [];
   let total = 0;
-  for (const dir of listLogDirs()) {
-    const index = loadOrRebuildIndex(dir);
+  for (const dir of dirs) {
+    if (!fs.existsSync(dir)) continue;
+    const index = indexFor(dir);
     for (const segment of index.segments) {
       total += segment.bytes;
       candidates.push({ dir, segment, createdAt: segment.createdAt });
     }
   }
   candidates.sort((a, b) => a.createdAt - b.createdAt);
+  // Delete segments first, then rewrite each directory index exactly once.
+  const removedByDir = new Map<string, Set<string>>();
   for (const candidate of candidates) {
     if (total <= options.maxDiskBytes) break;
     if (protect.has(candidate.dir)) continue;
-    const store = readOnlyFromDir(candidate.dir);
-    if (!store) continue;
-    const last = store.segments[store.segments.length - 1];
+    const index = indexFor(candidate.dir);
+    const last = index.segments[index.segments.length - 1];
     if (last && last.file === candidate.segment.file) continue;
     const full = path.join(candidate.dir, candidate.segment.file);
     try {
       fs.rmSync(full, { force: true });
       total -= candidate.segment.bytes;
       deletedSegments += 1;
-      rewriteIndexWithout(candidate.dir, candidate.segment.file);
+      let removed = removedByDir.get(candidate.dir);
+      if (!removed) {
+        removed = new Set<string>();
+        removedByDir.set(candidate.dir, removed);
+      }
+      removed.add(candidate.segment.file);
     } catch {
       // keep going
+    }
+  }
+  for (const [dir, files] of removedByDir) {
+    const index = indexFor(dir);
+    index.segments = index.segments.filter((segment) => !files.has(segment.file));
+    index.oldestSeq = index.segments[0]?.firstSeq ?? index.latestSeq + 1;
+    try {
+      atomicWriteFileSync(indexPath(dir), `${JSON.stringify(index)}\n`);
+    } catch {
+      // directory may have been removed concurrently
     }
   }
   return { deletedSegments, deletedDirs, bytes: Math.max(0, total) };
@@ -497,18 +539,6 @@ function defaultMatcher(query: string, regex?: boolean): (text: string) => boole
     return (text) => re.test(text);
   }
   return (text) => text.includes(query);
-}
-
-function readOnlyFromDir(dir: string): StoreIndex | null {
-  if (!fs.existsSync(dir)) return null;
-  return loadOrRebuildIndex(dir);
-}
-
-function rewriteIndexWithout(dir: string, file: string): void {
-  const index = loadOrRebuildIndex(dir);
-  index.segments = index.segments.filter((segment) => segment.file !== file);
-  index.oldestSeq = index.segments[0]?.firstSeq ?? index.latestSeq + 1;
-  fs.writeFileSync(indexPath(dir), `${JSON.stringify(index)}\n`);
 }
 
 function indexPath(dir: string): string {
@@ -581,7 +611,7 @@ function rebuildIndex(dir: string): StoreIndex {
   }
   const index: StoreIndex = { oldestSeq: oldestSeq || 1, latestSeq, segments };
   try {
-    fs.writeFileSync(indexPath(dir), `${JSON.stringify(index)}\n`);
+    atomicWriteFileSync(indexPath(dir), `${JSON.stringify(index)}\n`);
   } catch {
     // read-only fs
   }

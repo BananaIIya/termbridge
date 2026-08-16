@@ -113,7 +113,7 @@ function createServer(): McpServer {
     "terminal_send",
     {
       title: "Write to TermBridge terminal",
-      description: "Write text to a TermBridge session or a visible Codex native tab. Must pass the current generation from inspect.",
+      description: "Write text to a TermBridge-managed session. Codex native tabs are read-only. Must pass the current generation from inspect.",
       inputSchema: z.object({
         id: z.string(),
         generation: z.number().int(),
@@ -155,8 +155,12 @@ function createServer(): McpServer {
     "terminal_delete",
     {
       title: "Delete TermBridge terminal",
-      description: "Stop the terminal if needed and delete its registry record and logs. Destructive.",
-      inputSchema: z.object({ id: z.string() }),
+      description:
+        "Stop the terminal if needed and delete its registry record and logs. Destructive. Set keep_logs to retain the output logs on disk for later inspection (e.g. audits).",
+      inputSchema: z.object({
+        id: z.string(),
+        keep_logs: z.boolean().optional().describe("Keep retained output logs on disk after deleting the terminal")
+      }),
       annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false }
     },
     async (args) => call("terminal.delete", args)

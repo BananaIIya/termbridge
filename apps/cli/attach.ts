@@ -1,5 +1,4 @@
 import { IpcSession } from "../../packages/ipc-client/index.js";
-import { ReasonCode } from "../../packages/protocol/index.js";
 
 export type AttachOptions = {
   project: string;
@@ -30,7 +29,9 @@ export async function runAttach(options: AttachOptions): Promise<number> {
     if (inspect.ok && inspect.terminal) {
       id = inspect.terminal.id;
       generation = inspect.terminal.generation;
-    } else if (options.create || inspect.code === ReasonCode.NO_MANAGED_TERMINAL) {
+    } else if (options.create) {
+      // Only explicit attach-or-create/--create may spawn a terminal; a plain
+      // attach must never create one implicitly.
       const created = await session.request<{ terminal?: { id: string; generation: number } }>("terminal.create", {
         name,
         project_root: options.project
@@ -117,10 +118,19 @@ export async function runAttach(options: AttachOptions): Promise<number> {
     } catch {
       // ignore
     }
-    void session.request("terminal.detach", { id }, 2000).finally(() => {
+    session.onClose = null;
+    try {
+      void session
+        .request("terminal.detach", { id }, 2000)
+        .catch(() => {})
+        .finally(() => {
+          session.close();
+          process.exit(code);
+        });
+    } catch {
       session.close();
       process.exit(code);
-    });
+    }
   };
 
   process.stdin.on("data", (chunk: string) => {
@@ -142,6 +152,7 @@ export async function runAttach(options: AttachOptions): Promise<number> {
     });
   });
 
+  process.stdout.on("error", () => cleanup(0));
   process.on("SIGINT", () => {
     if (options.readOnly) cleanup(0);
     else {
@@ -149,6 +160,16 @@ export async function runAttach(options: AttachOptions): Promise<number> {
       session.notify("terminal.send", { id, generation, text: "\u0003", submit: false });
     }
   });
+  // Raw mode must be restored on every exit path, not just Ctrl+] and Ctrl+C.
+  process.on("SIGTERM", () => cleanup(0));
+  process.on("SIGHUP", () => cleanup(0));
+  process.on("uncaughtException", () => cleanup(1));
+  process.on("unhandledRejection", () => cleanup(1));
+  // Daemon restart or pipe error: leave raw mode instead of hanging silently.
+  session.onClose = () => {
+    process.stderr.write("\n[connection lost]\n");
+    cleanup(0);
+  };
 
   return new Promise(() => {
     // Stay open until cleanup() exits.

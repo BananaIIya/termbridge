@@ -31,6 +31,8 @@ export class IpcServer {
   private readonly startedAt = Date.now();
   private readonly attaches = new WeakMap<net.Socket, SocketAttach>();
   private readonly sockets = new Set<net.Socket>();
+  /** Invoked (out of band) after a successful daemon.shutdown request. */
+  onShutdownRequest: (() => void) | null = null;
 
   constructor(
     private readonly registry: Registry,
@@ -205,7 +207,11 @@ export class IpcServer {
           clientId
         });
       case "terminal.delete":
-        return this.sessions.delete({ id: String(params.id ?? ""), clientId });
+        return this.sessions.delete({
+          id: String(params.id ?? ""),
+          clientId,
+          keepLogs: Boolean(params.keep_logs)
+        });
       case "terminal.resize":
         return this.sessions.resize({
           id: String(params.id ?? ""),
@@ -295,6 +301,13 @@ export class IpcServer {
       case "ui.status": {
         const snap = this.sessions.snapshot();
         return { ok: true, code: ReasonCode.OK, message: "ok", daemon: this.health(), ...snap };
+      }
+      case "daemon.shutdown": {
+        // Authenticated in-band shutdown so `termbridge daemon stop` never has to
+        // kill a PID that Windows may have reused.
+        const requestShutdown = this.onShutdownRequest;
+        if (requestShutdown) setTimeout(requestShutdown, 100);
+        return { ok: true, code: ReasonCode.OK, message: "Daemon shutting down" };
       }
       case "audit.list":
         return { ok: true, code: ReasonCode.OK, message: "ok", events: this.registry.listAudit(Number(params.limit ?? 50)) };

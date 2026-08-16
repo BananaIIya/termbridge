@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import fs from "node:fs";
 
+import { DaemonClient } from "../../packages/ipc-client/index.js";
 import { PRODUCT_VERSION } from "../../packages/protocol/index.js";
 import {
   daemonLogPath,
@@ -8,9 +9,10 @@ import {
   pipeNameForUser,
   processExists,
   readPidFile,
+  readWorkerMeta,
   writePidFile
 } from "../../packages/security/index.js";
-import { killProcessTree } from "../../packages/windows-process/index.js";
+import { killProcessTreeIfStarted } from "../../packages/windows-process/index.js";
 import { IpcServer } from "./ipc.js";
 import { Registry } from "./registry.js";
 import { SessionManager } from "./sessions.js";
@@ -44,8 +46,14 @@ function log(message: string): void {
   if (process.stdout.isTTY) process.stderr.write(line);
 }
 
+let gracefulShutdown: ((reason: string) => Promise<void>) | null = null;
+
 process.on("uncaughtException", (error) => {
   log(`uncaught ${error instanceof Error ? error.stack || error.message : String(error)}`);
+  // Internal state may be half-updated after an uncaught exception; serving further
+  // requests is unsafe. Exit so the scheduled task restarts a clean daemon. Workers
+  // are detached, so terminals keep running.
+  void gracefulShutdown?.("uncaughtException").finally(() => process.exit(1));
 });
 process.on("unhandledRejection", (error) => {
   log(`rejection ${error instanceof Error ? error.stack || error.message : String(error)}`);
@@ -62,13 +70,44 @@ async function main(): Promise<void> {
 
   const registry = new Registry();
   const sessions = new SessionManager(registry);
+  const ipc = new IpcServer(registry, sessions);
+  // Bind the singleton pipe BEFORE any recovery work. Named pipe binding is the
+  // system-wide lock: a second daemon cannot interleave reconcile/retention while
+  // the first one is restoring workers. The pid file stays a diagnostic only.
+  let pipe: string;
+  try {
+    pipe = await ipc.listen(pipeNameForUser());
+  } catch (error) {
+    if (await daemonAlreadyResponding()) {
+      log("another daemon owns the pipe and answers ping");
+      process.stdout.write(`${JSON.stringify({ ok: true, already_running: true })}\n`);
+      process.exit(0);
+    }
+    if (process.platform !== "win32") {
+      // A crashed daemon can leave a stale unix socket behind; retry once after cleanup.
+      try {
+        fs.rmSync(pipeNameForUser(), { force: true });
+      } catch {
+        // ignore
+      }
+      try {
+        pipe = await ipc.listen(pipeNameForUser());
+      } catch {
+        throw error;
+      }
+    } else {
+      throw error;
+    }
+  }
+
   const recovered = await sessions.recover();
   if (recovered) log(`reconnected ${recovered} worker(s)`);
   const lost = registry.reconcile();
   if (lost.length) {
     for (const row of lost) {
-      if (row.pid) killProcessTree(row.pid);
-      if (row.worker_pid) killProcessTree(row.worker_pid);
+      const workerStartedAt = readWorkerMeta(row.id)?.startedAt ?? null;
+      if (row.pid) killProcessTreeIfStarted(row.pid, row.pid_started_at);
+      if (row.worker_pid) killProcessTreeIfStarted(row.worker_pid, workerStartedAt);
     }
     log(`reconciled ${lost.length} stale terminal(s) to LOST`);
   }
@@ -76,7 +115,6 @@ async function main(): Promise<void> {
   if (swept.deletedDirs || swept.deletedSegments) {
     log(`retention removed dirs=${swept.deletedDirs} segments=${swept.deletedSegments}`);
   }
-  const ipc = new IpcServer(registry, sessions);
   const sweepTimer = setInterval(() => {
     const result = sessions.sweepLogs();
     if (result.deletedDirs || result.deletedSegments) {
@@ -84,7 +122,6 @@ async function main(): Promise<void> {
     }
   }, 10 * 60 * 1000);
   sweepTimer.unref();
-  const pipe = await ipc.listen(pipeNameForUser());
   writePidFile({ pid: process.pid, startedAt: Date.now(), pipe });
   log(`termbridged ${PRODUCT_VERSION} listening on ${pipe} pid=${process.pid} ppid=${process.ppid}`);
   process.stdout.write(`${JSON.stringify({ ok: true, pid: process.pid, pipe })}\n`);
@@ -95,10 +132,26 @@ async function main(): Promise<void> {
     sessions.disconnectAll();
     await ipc.close();
     registry.close();
-    process.exit(0);
+    process.exit(signal === "uncaughtException" ? 1 : 0);
   };
+  gracefulShutdown = shutdown;
+  ipc.onShutdownRequest = () => void shutdown("rpc");
   process.on("SIGINT", () => void shutdown("SIGINT"));
   process.on("SIGTERM", () => void shutdown("SIGTERM"));
+}
+
+async function daemonAlreadyResponding(): Promise<boolean> {
+  try {
+    const client = new DaemonClient();
+    try {
+      const pong = await client.request("ping", {}, 1500);
+      return Boolean(pong.ok);
+    } finally {
+      client.close();
+    }
+  } catch {
+    return false;
+  }
 }
 
 main().catch((error: unknown) => {

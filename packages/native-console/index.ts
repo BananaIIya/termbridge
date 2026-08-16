@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 
-import { execFileHidden, execFileHiddenAsync, normalizePath, processExists, stateRoot } from "../security/index.js";
+import { execFileHiddenAsync, normalizePath, stateRoot } from "../security/index.js";
 import { looksLikeTuiFrame } from "../session-transcript/index.js";
 import { TerminalStatus, type ScreenSnapshot, type TerminalSummary } from "../protocol/index.js";
 
@@ -107,7 +107,7 @@ export function nativeToSummary(native: NativeTerminal): TerminalSummary {
     worker_pid: native.child_pid,
     cwd: native.cwd ?? "",
     last_output_at: Date.now(),
-    latest_seq: screenSeq(native.screen_text),
+    latest_seq: nativeSeq(native),
     reachable: true
   };
 }
@@ -120,7 +120,7 @@ export function nativeScreen(native: NativeTerminal): ScreenSnapshot {
     alt_screen: true,
     visible: native.screen,
     scrollback: native.scrollback.slice(-INSPECT_SCROLLBACK_LINES),
-    version: screenSeq(native.screen_text)
+    version: nativeSeq(native)
   };
 }
 
@@ -246,6 +246,17 @@ export function screenSeq(text: string): number {
   return (hash >>> 0) % 2147483646 || 1;
 }
 
+// Screen version for change detection. Text alone is not enough: cursor-only moves and
+// resizes repaint nothing, so they must bump the version too.
+export function nativeSeq(native: {
+  screen_text: string;
+  cursor: { x: number; y: number };
+  cols: number;
+  rows: number;
+}): number {
+  return screenSeq(`${native.cols}x${native.rows}@${native.cursor.x},${native.cursor.y}\n${native.screen_text}`);
+}
+
 export function listNativeTerminals(projectRoot?: string, options?: { refresh?: boolean }): NativeTerminal[] {
   const all = snapshotNatives(options?.refresh);
   const scoped = projectRoot ? all.filter((item) => matchesNativeProject(item, projectRoot)) : all;
@@ -297,24 +308,6 @@ export async function findNativeTerminalAsync(input: {
   return scoped.length === 1 ? scoped[0]! : null;
 }
 
-export function writeNativeTerminal(id: string, text: string, submit = true): { ok: boolean; message: string } {
-  const pid = pidFromNativeId(id);
-  if (!pid || !processExists(pid)) return { ok: false, message: "Native terminal process is gone" };
-  invalidateNativeCache();
-  const raw = runHelper(["-Action", "write", "-TargetPid", String(pid), "-Text", text, ...(submit ? ["-Submit"] : [])]);
-  try {
-    const parsed = JSON.parse(raw) as { ok?: boolean; error?: string };
-    if (parsed.ok) return { ok: true, message: "Input written" };
-    return { ok: false, message: parsed.error || "Write to native console failed" };
-  } catch {
-    return { ok: false, message: raw || "Write to native console failed" };
-  }
-}
-
-export function invalidateNativeCache(): void {
-  cache = null;
-}
-
 function snapshotFresh(refresh: boolean, now: number): boolean {
   if (!cache) return false;
   return now - cache.at < (refresh ? REFRESH_MIN_INTERVAL_MS : CACHE_MS);
@@ -340,6 +333,9 @@ async function snapshotNativesReady(refresh = false): Promise<NativeTerminal[]> 
 
 function scheduleNativeRefresh(): void {
   if (!nativeDiscoveryEnabled() || refreshInFlight) return;
+  // Pollers (native wait, retain loop) call this on every iteration; without a
+  // minimum interval each poll would launch its own PowerShell helper.
+  if (cache && Date.now() - cache.at < REFRESH_MIN_INTERVAL_MS) return;
   void runNativeRefresh();
 }
 
@@ -463,8 +459,11 @@ function indexOfLines(haystack: string[], needle: string[]): number {
 }
 
 function withUniqueNames(rows: NativeTerminal[]): NativeTerminal[] {
+  // Sort by pid before assigning numeric suffixes: WMI enumeration order is not
+  // stable, and reordering would swap names like grok / grok-2 between refreshes.
+  const sorted = [...rows].sort((a, b) => a.pid - b.pid);
   const used = new Map<string, number>();
-  return rows.map((row) => {
+  return sorted.map((row) => {
     const base = row.name;
     const count = (used.get(base) ?? 0) + 1;
     used.set(base, count);
@@ -479,18 +478,6 @@ function sanitizeName(input: string): string {
 
 function helperArgs(args: string[]): string[] {
   return ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", helperPath(), ...args];
-}
-
-function runHelper(args: string[]): string {
-  if (process.platform !== "win32") return "[]";
-  try {
-    return execFileHidden("powershell.exe", helperArgs(args), {
-      timeout: 12_000,
-      windowsHide: true
-    }).trim();
-  } catch {
-    return "[]";
-  }
 }
 
 async function runHelperAsync(args: string[]): Promise<string> {
@@ -518,10 +505,7 @@ function helperPath(): string {
 
 export const NATIVE_HELPER_SCRIPT = `
 param(
-  [ValidateSet('snapshot','write')][string]$Action = 'snapshot',
-  [int]$TargetPid = 0,
-  [string]$Text = '',
-  [switch]$Submit
+  [ValidateSet('snapshot')][string]$Action = 'snapshot'
 )
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
@@ -541,8 +525,6 @@ public static class TbNative {
   public static extern bool GetConsoleScreenBufferInfo(IntPtr h, out INFO i);
   [DllImport("kernel32.dll", SetLastError=true, CharSet=CharSet.Unicode)]
   public static extern bool ReadConsoleOutput(IntPtr h, [Out] CHAR_INFO[] b, COORD sz, COORD c, ref SMALL_RECT r);
-  [DllImport("kernel32.dll", SetLastError=true)]
-  public static extern bool WriteConsoleInput(IntPtr h, INPUT_RECORD[] b, int n, out int w);
   [DllImport("kernel32.dll", SetLastError=true)] public static extern IntPtr OpenProcess(uint a, bool i, int pid);
   [DllImport("ntdll.dll")] public static extern int NtQueryInformationProcess(IntPtr p, int c, ref PBI b, int s, out int r);
   [DllImport("kernel32.dll", SetLastError=true)] public static extern bool ReadProcessMemory(IntPtr p, IntPtr a, byte[] b, int n, out IntPtr r);
@@ -551,10 +533,6 @@ public static class TbNative {
   [StructLayout(LayoutKind.Sequential)] public struct INFO { public COORD dwSize; public COORD dwCursorPosition; public ushort wAttributes; public SMALL_RECT srWindow; public COORD dwMaximumWindowSize; }
   [StructLayout(LayoutKind.Explicit, CharSet=CharSet.Unicode)] public struct CHAR_INFO { [FieldOffset(0)] public char UnicodeChar; [FieldOffset(2)] public ushort Attributes; }
   [StructLayout(LayoutKind.Sequential)] public struct PBI { public IntPtr Reserved1; public IntPtr PebBaseAddress; public IntPtr Reserved2_0; public IntPtr Reserved2_1; public IntPtr UniqueProcessId; public IntPtr InheritedFromUniqueProcessId; }
-  [StructLayout(LayoutKind.Explicit)] public struct INPUT_RECORD { [FieldOffset(0)] public short EventType; [FieldOffset(4)] public KEY_EVENT_RECORD KeyEvent; }
-  [StructLayout(LayoutKind.Sequential)] public struct KEY_EVENT_RECORD {
-    public int bKeyDown; public ushort wRepeatCount; public ushort wVirtualKeyCode; public ushort wVirtualScanCode; public char UnicodeChar; public uint dwControlKeyState;
-  }
   public static bool IsWide(char ch) {
     int c = (int)ch;
     return (c >= 0x1100 && c <= 0x115F) || (c >= 0x2E80 && c <= 0xA4CF) || (c >= 0xAC00 && c <= 0xD7A3)
@@ -669,37 +647,6 @@ function Read-ConsoleScreen([int]$ProcId) {
   } finally { [void][TbNative]::FreeConsole() }
 }
 
-function Write-ConsoleText([int]$ProcId, [string]$Value, [bool]$DoSubmit) {
-  [void][TbNative]::FreeConsole()
-  if (-not [TbNative]::AttachConsole($ProcId)) { throw "AttachConsole failed" }
-  try {
-    $h = [TbNative]::CreateFile('CONIN$', [uint32]3221225472, [uint32]3, [IntPtr]::Zero, [uint32]3, [uint32]0, [IntPtr]::Zero)
-    if ($h -eq [IntPtr]::Zero -or $h.ToInt64() -eq -1) { throw "CONIN$ open failed" }
-    try {
-      $chars = @()
-      if ($Value) { $chars += $Value.ToCharArray() }
-      if ($DoSubmit) { $chars += [char]13 }
-      $recs = New-Object TbNative+INPUT_RECORD[] ($chars.Count * 2)
-      $i = 0
-      foreach ($ch in $chars) {
-        $down = New-Object TbNative+INPUT_RECORD
-        $down.EventType = 1
-        $down.KeyEvent.bKeyDown = 1
-        $down.KeyEvent.wRepeatCount = 1
-        $down.KeyEvent.UnicodeChar = $ch
-        if ([int][char]$ch -eq 13) { $down.KeyEvent.wVirtualKeyCode = 13 }
-        $up = $down
-        $up.KeyEvent.bKeyDown = 0
-        $recs[$i] = $down
-        $recs[$i+1] = $up
-        $i += 2
-      }
-      $written = 0
-      if (-not [TbNative]::WriteConsoleInput($h, $recs, $recs.Length, [ref]$written)) { throw "WriteConsoleInput failed" }
-    } finally { [void][TbNative]::CloseHandle($h) }
-  } finally { [void][TbNative]::FreeConsole() }
-}
-
 function Get-CodexParents {
   Get-CimInstance Win32_Process | Where-Object {
     $_.Name -match '^(ChatGPT|Codex)\\.exe$' -and (-not $_.CommandLine -or $_.CommandLine -notmatch '--type=')
@@ -711,16 +658,6 @@ function Test-InteractiveShell($proc) {
   $cmd = if ($proc.CommandLine) { $proc.CommandLine } else { '' }
   if ($cmd -match 'termbridge| -NonInteractive| -EncodedCommand| -Command | -File ') { return $false }
   return $true
-}
-
-if ($Action -eq 'write') {
-  try {
-    Write-ConsoleText -ProcId $TargetPid -Value $Text -DoSubmit ([bool]$Submit)
-    @{ ok = $true } | ConvertTo-Json -Compress
-  } catch {
-    @{ ok = $false; error = $_.Exception.Message } | ConvertTo-Json -Compress
-  }
-  exit 0
 }
 
 $parents = @(Get-CodexParents)

@@ -46,6 +46,17 @@ async function main(): Promise<void> {
     return;
   }
   if (cmd === "uninstall") {
+    // Ask a running daemon to exit before removing state; PID killing is reserved
+    // for the explicit --purge/--force paths.
+    const stopClient = new DaemonClient();
+    try {
+      await stopClient.request("daemon.shutdown", {}, 3000);
+      await new Promise((resolve) => setTimeout(resolve, 300));
+    } catch {
+      // daemon not running; nothing to stop
+    } finally {
+      stopClient.close();
+    }
     const result = runUninstall({ purge: has("--purge") });
     process.stdout.write(`${JSON.stringify({ ok: true, ...result }, null, 2)}\n`);
     return;
@@ -79,12 +90,24 @@ async function main(): Promise<void> {
     return;
   }
   if (cmd === "daemon" && sub === "stop") {
-    const pid = readPidFile();
-    if (pid && processExists(pid.pid)) {
-      process.kill(pid.pid);
-      process.stdout.write(`stopped ${pid.pid}\n`);
-    } else {
-      process.stdout.write("daemon was not running\n");
+    if (has("--force")) {
+      const pid = readPidFile();
+      if (pid && processExists(pid.pid)) {
+        process.kill(pid.pid);
+        process.stdout.write(`killed ${pid.pid}\n`);
+      } else {
+        process.stdout.write("daemon was not running\n");
+      }
+      return;
+    }
+    const client = new DaemonClient();
+    try {
+      const result = await client.request("daemon.shutdown", {}, 5000);
+      process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    } catch (error) {
+      process.stdout.write(`daemon did not answer shutdown (${error instanceof Error ? error.message : String(error)}); use --force to kill by pid\n`);
+    } finally {
+      client.close();
     }
     return;
   }
@@ -159,7 +182,7 @@ async function runClientCommand(client: DaemonClient, cmd: string, sub?: string)
   if (cmd === "delete") {
     const id = arg("--id") || sub;
     if (!id) throw new Error("delete requires an id");
-    const result = await client.request("terminal.delete", { id });
+    const result = await client.request("terminal.delete", { id, keep_logs: has("--keep-logs") });
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
     return;
   }
@@ -296,7 +319,7 @@ Usage:
   termbridge read --cursor CURSOR
   termbridge send --id ID --generation N --text TEXT
   termbridge stop --id ID --generation N
-  termbridge delete --id ID
+  termbridge delete --id ID [--keep-logs]
   termbridge attach [--name NAME|--id ID] [--project PATH] [--create] [--read-only]
   termbridge attach-or-create [--name NAME] [--project PATH]
   termbridge claim-prepare --name NAME [--project PATH] [--command CMD]

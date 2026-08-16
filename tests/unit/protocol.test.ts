@@ -21,6 +21,8 @@ import {
   stripAnsi
 } from "../../packages/protocol/index.js";
 import { claimPasteCommand } from "../../packages/ipc-client/index.js";
+import { daemonEntry } from "../../packages/ipc-client/index.js";
+import { workerEntry } from "../../apps/daemon/worker-spawn.js";
 
 test("cursor round-trips", () => {
   const encoded = encodeCursor({ terminalId: "abc-123", generation: 2, nextSeq: 40 });
@@ -39,6 +41,7 @@ test("instructions stay within 512 characters", () => {
   assert.doesNotThrow(() => assertInstructionsBudget());
   assert.match(MCP_INSTRUCTIONS, /additive/i);
   assert.match(MCP_INSTRUCTIONS, /native tabs/i);
+  assert.match(MCP_INSTRUCTIONS, /read-only/i);
   assert.doesNotMatch(MCP_INSTRUCTIONS, /Do not use the built-in chat terminal/);
 });
 
@@ -77,6 +80,11 @@ test("claim paste command includes the token", () => {
   const command = claimPasteCommand("abc123token");
   assert.match(command, /claim --token/);
   assert.match(command, /abc123token/);
+});
+
+test("source-mode tests launch source daemon and worker instead of stale dist files", () => {
+  assert.match(daemonEntry(), /apps[\\/]daemon[\\/]main\.ts$/);
+  assert.match(workerEntry(), /apps[\\/]worker[\\/]main\.ts$/);
 });
 
 test("read and search limits are clamped", () => {

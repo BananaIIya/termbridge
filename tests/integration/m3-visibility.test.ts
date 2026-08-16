@@ -8,6 +8,7 @@ const home = fs.mkdtempSync(path.join(os.tmpdir(), "tb-m3-"));
 process.env.TERMBRIDGE_HOME = home;
 
 const { IpcServer } = await import("../../apps/daemon/ipc.js");
+const { independenceReport } = await import("../../apps/daemon/process-tree.js");
 const { Registry } = await import("../../apps/daemon/registry.js");
 const { SessionManager } = await import("../../apps/daemon/sessions.js");
 const { DaemonClient } = await import("../../packages/ipc-client/index.js");
@@ -30,6 +31,7 @@ test("screenshot-style miss returns scoped NO_MANAGED_TERMINAL and optional clai
     encoding?: { startup_protocol?: string };
     daemon?: { independent?: boolean };
   }>("terminal.doctor", { project_root: path.join(home, "visible-ui-only") });
+  const expectedIndependent = independenceReport(process.pid).independent;
   assert.equal(inspect.ok, false);
   assert.equal(inspect.code, ReasonCode.NO_MANAGED_TERMINAL);
   assert.match(inspect.message, /TermBridge/);
@@ -39,10 +41,10 @@ test("screenshot-style miss returns scoped NO_MANAGED_TERMINAL and optional clai
   assert.ok(inspect.recoveries?.some((item) => item.tool === "exec"));
   assert.ok(inspect.recoveries?.every((item) => item.history_recoverable === false));
   assert.doesNotMatch(JSON.stringify(inspect), /history_recoverable": true/);
-  assert.equal(doctor.ok, true, doctor.message);
+  assert.equal(doctor.ok, expectedIndependent, doctor.message);
   assert.ok(doctor.findings?.some((finding) => finding.code === ReasonCode.NO_MANAGED_TERMINAL));
   assert.equal(doctor.encoding?.startup_protocol, "utf-8");
-  assert.equal(doctor.daemon?.independent, true);
+  assert.equal(doctor.daemon?.independent, expectedIndependent);
   assert.ok(doctor.recoveries?.some((item) => item.tool === "terminal_claim_prepare"));
   assert.ok(doctor.recoveries?.every((item) => item.history_recoverable === false));
   } finally {

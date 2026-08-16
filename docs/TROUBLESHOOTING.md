@@ -11,6 +11,7 @@ Read `findings[]`. Common codes:
 | Code | Meaning |
 |---|---|
 | `NO_MANAGED_TERMINAL` | No TermBridge session and no matching Codex native tab for this project. Keep using built-in exec/shell. Recreate with `terminal_create`, or claim a tab with `terminal_claim_prepare`. |
+| `NATIVE_TERMINAL_READ_ONLY` | A visible Codex native tab can be inspected, but Codex owns its ConPTY input pipe. Create a writable managed session with `terminal_create`. |
 | `DAEMON_NOT_INDEPENDENT` | Daemon is still under Codex or `termbridge-mcp`. Reinstall so the logon task owns it. |
 | `STALE_REGISTRY` | Registry row exists, PTY is gone. Logs may still be readable. Recreate to continue. |
 | `GENERATION_MISMATCH` | Cursor or write targeted a restarted process. Inspect again. |
@@ -42,6 +43,8 @@ Confirm nothing else is holding the named pipe. `uninstall` then `install` if th
 1. Confirm the tab is an interactive PowerShell started by Codex Desktop, not a one-shot exec.
 2. Confirm the project path appears in that tab's cwd or on-screen text.
 3. Recreate with `terminal_create`, or `terminal_claim_prepare` and paste the command. Claim starts a nested managed shell; earlier scrollback is not imported.
+
+Native tabs are intentionally read-only. `terminal_send` and `terminal_lease` return `NATIVE_TERMINAL_READ_ONLY` instead of reporting a write that Codex's ConPTY never received.
 
 ## Local status page
 

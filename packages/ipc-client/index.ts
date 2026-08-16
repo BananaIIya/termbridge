@@ -42,7 +42,8 @@ export class DaemonClient {
     while (Date.now() < deadline) {
       try {
         await this.session.connect(Math.max(100, Math.min(1000, deadline - Date.now())));
-        await this.session.request("ping", {}, 1000);
+        const ping = await this.session.request("ping", {}, 1000);
+        if (!ping.ok) throw new Error(ping.message || "daemon ping failed");
         return;
       } catch (error) {
         lastError = error;
@@ -78,10 +79,12 @@ export async function ensureDaemonRunning(client = new DaemonClient()): Promise<
 
 export class IpcSession {
   private socket: net.Socket | null = null;
-  private readonly parser = new FrameParser();
-  private pending = new Map<string | number, (value: JsonRpcResponse) => void>();
+  private connecting: { socket: net.Socket; promise: Promise<void> } | null = null;
+  private pending = new Map<string | number, { socket: net.Socket; resolve: (value: JsonRpcResponse) => void }>();
   private nextId = 1;
   onNotification: ((note: JsonRpcNotification) => void) | null = null;
+  /** Called when the active transport connection is lost (daemon restart, pipe error). */
+  onClose: (() => void) | null = null;
 
   constructor(
     private readonly token = readOrCreateToken(),
@@ -91,8 +94,10 @@ export class IpcSession {
 
   async connect(timeoutMs = 5000): Promise<void> {
     if (this.socket && !this.socket.destroyed) return;
-    await new Promise<void>((resolve, reject) => {
-      const socket = net.connect(this.pipe);
+    if (this.connecting) return this.connecting.promise;
+    const socket = net.connect(this.pipe);
+    const parser = new FrameParser();
+    const promise = new Promise<void>((resolve, reject) => {
       let settled = false;
       const timer = setTimeout(() => {
         if (settled) return;
@@ -102,6 +107,13 @@ export class IpcSession {
       }, timeoutMs);
       socket.once("connect", () => {
         if (settled) return;
+        if (this.connecting?.socket !== socket) {
+          settled = true;
+          clearTimeout(timer);
+          socket.destroy();
+          reject(new Error("IPC connect cancelled"));
+          return;
+        }
         settled = true;
         clearTimeout(timer);
         socket.unref();
@@ -111,16 +123,18 @@ export class IpcSession {
       socket.on("data", (chunk) => {
         let messages: unknown[];
         try {
-          messages = this.parser.push(chunk);
+          messages = parser.push(chunk);
         } catch {
           socket.destroy();
           return;
         }
         for (const message of messages) {
           const rec = message as JsonRpcResponse & JsonRpcNotification;
-          if ("id" in rec && rec.id !== undefined && rec.id !== null && this.pending.has(rec.id)) {
-            this.pending.get(rec.id)!(rec);
-            this.pending.delete(rec.id);
+          const responseId = "id" in rec && rec.id !== undefined && rec.id !== null ? rec.id : null;
+          const pending = responseId !== null ? this.pending.get(responseId) : undefined;
+          if (pending?.socket === socket) {
+            pending.resolve(rec);
+            this.pending.delete(responseId!);
           } else if ("method" in rec && rec.method) {
             this.onNotification?.(rec);
           }
@@ -134,17 +148,34 @@ export class IpcSession {
         }
       });
       socket.on("close", () => {
-        this.socket = null;
-        for (const resolvePending of this.pending.values()) {
-          resolvePending({
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          reject(new Error("IPC closed during connect"));
+        }
+        const wasCurrent = this.socket === socket;
+        if (wasCurrent) {
+          this.socket = null;
+          this.onClose?.();
+        }
+        for (const [id, pending] of this.pending) {
+          if (pending.socket !== socket) continue;
+          pending.resolve({
             jsonrpc: "2.0",
-            id: null,
+            id,
             error: { code: -32000, message: "IPC closed" }
           });
+          this.pending.delete(id);
         }
-        this.pending.clear();
       });
     });
+    const attempt = { socket, promise };
+    this.connecting = attempt;
+    try {
+      await promise;
+    } finally {
+      if (this.connecting === attempt) this.connecting = null;
+    }
   }
 
   notify(method: string, params: Record<string, unknown> = {}): void {
@@ -166,6 +197,8 @@ export class IpcSession {
     timeoutMs = 20000
   ): Promise<ToolResult<T>> {
     if (!this.socket || this.socket.destroyed) await this.connect();
+    const socket = this.socket;
+    if (!socket || socket.destroyed) throw new Error("IPC is not connected");
     const id = this.nextId++;
     const payload: JsonRpcRequest = {
       jsonrpc: "2.0",
@@ -176,15 +209,23 @@ export class IpcSession {
       client_id: this.clientId
     };
     const raw = await new Promise<JsonRpcResponse>((resolve, reject) => {
+      const entry = { socket, resolve };
       const timer = setTimeout(() => {
-        this.pending.delete(id);
+        if (this.pending.get(id) === entry) this.pending.delete(id);
         reject(new Error("IPC timeout"));
       }, timeoutMs);
-      this.pending.set(id, (value) => {
+      entry.resolve = (value) => {
         clearTimeout(timer);
         resolve(value);
-      });
-      this.socket!.write(encodeFrame(payload));
+      };
+      this.pending.set(id, entry);
+      try {
+        socket.write(encodeFrame(payload));
+      } catch (error) {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        reject(error);
+      }
     });
     if ("error" in raw) {
       const code = (raw.error.data as { code?: string } | undefined)?.code;
@@ -194,7 +235,10 @@ export class IpcSession {
   }
 
   close(): void {
-    this.socket?.end();
+    const connecting = this.connecting;
+    this.connecting = null;
+    connecting?.socket.destroy();
+    this.socket?.destroy();
     this.socket = null;
   }
 }
@@ -238,6 +282,7 @@ export function daemonEntry(): string {
   const root = repoRootFromHere();
   const compiled = path.join(root, "dist", "apps", "daemon", "main.js");
   const source = path.join(root, "apps", "daemon", "main.ts");
+  if (fileURLToPath(import.meta.url).endsWith(".ts") && fs.existsSync(source)) return source;
   if (fs.existsSync(compiled)) return compiled;
   return source;
 }
@@ -246,6 +291,7 @@ export function cliEntry(): string {
   const root = repoRootFromHere();
   const compiled = path.join(root, "dist", "apps", "cli", "main.js");
   const source = path.join(root, "apps", "cli", "main.ts");
+  if (fileURLToPath(import.meta.url).endsWith(".ts") && fs.existsSync(source)) return source;
   if (fs.existsSync(compiled)) return compiled;
   return source;
 }
@@ -265,10 +311,6 @@ export function claimPasteCommand(token: string): string {
   }
   const prefix = home ? `TERMBRIDGE_HOME='${home.replace(/'/g, `'\\''`)}' ` : "";
   return `${prefix}${quoted}`;
-}
-
-function quote(value: string): string {
-  return `'${value.replace(/'/g, "''")}'`;
 }
 
 function quoteCmdArg(value: string): string {

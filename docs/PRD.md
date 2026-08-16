@@ -1,9 +1,11 @@
 # TermBridge 持久终端 MCP 产品需求文档
 
 版本：0.2  
-状态：MVP 草案  
+状态：历史需求基线（非当前运行契约）<br>
 日期：2026-08-15  
 修订：相对 0.1，只固化会影响开发和日常使用的硬约束。Worker 隔离、完整 attach TUI、事件等待、控制租约、嵌套 claim、插件 UI 仍属后续，本版不展开。
+
+> 本文保留早期 MVP 决策背景，其中部分“后续”能力已经实现。当前行为以根目录 `README.md`、`docs/INSTALL.md`、`docs/TROUBLESHOOTING.md` 和 MCP 工具契约为准。
 
 ## 0. 本版固化的硬约束
 
