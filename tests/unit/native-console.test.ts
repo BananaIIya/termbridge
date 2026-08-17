@@ -3,6 +3,7 @@ import { test } from "node:test";
 
 import {
   applyNativeCapture,
+  applySnapshotRaw,
   collapseWideChars,
   isNativeTerminalId,
   isWideChar,
@@ -144,4 +145,22 @@ test("helper reads the full console buffer in chunks", () => {
   assert.match(NATIVE_HELPER_SCRIPT, /window_top/);
   assert.match(NATIVE_HELPER_SCRIPT, /ReadConsoleOutput/);
   assert.doesNotMatch(NATIVE_HELPER_SCRIPT, /WriteConsoleInput|CONIN\$/);
+});
+
+test("a failed helper run keeps the last-known-good snapshot", () => {
+  resetNativeHistory();
+  const rows = applySnapshotRaw(JSON.stringify([{ pid: 77001, buffer: ["alpha", "beta"], window_top: 0, rows: 2 }]));
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0]!.pid, 77001);
+
+  // null = helper failed (spawn error, timeout, non-zero exit, buffer overflow).
+  // It must be distinguishable from a real empty snapshot so visible terminals
+  // never "disappear" behind a discovery failure.
+  assert.equal(applySnapshotRaw(null), rows);
+  // Garbage stdout (version drift, truncated JSON) is also a failure, not empty.
+  assert.equal(applySnapshotRaw("not-json"), rows);
+
+  // A genuinely successful empty snapshot does clear the cache.
+  assert.deepEqual(applySnapshotRaw("[]"), []);
+  resetNativeHistory();
 });

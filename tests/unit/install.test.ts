@@ -1,12 +1,16 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 
 import {
+  daemonTaskLaunch,
   grokMcpConfigBlock,
   grokSkillMarkdown,
   localMarketplace,
   pluginManifest,
+  portableMcpConfig,
   stripTomlPrefix,
   upsertTomlBlock,
   validatePluginLayout
@@ -43,6 +47,8 @@ test("grok MCP block is a stdio server without Codex approval keys", () => {
   assert.match(block, /command = /);
   assert.doesNotMatch(block, /default_tools_approval_mode/);
   assert.match(grokSkillMarkdown(), /termbridge__terminal_inspect/);
+  assert.match(grokSkillMarkdown(), /termbridge__codex_thread_list/);
+  assert.match(grokSkillMarkdown(), /untrusted/);
 });
 
 test("plugin layout and marketplace paths are valid", () => {
@@ -54,3 +60,28 @@ test("plugin layout and marketplace paths are valid", () => {
   assert.equal(manifest.skills, "./skills/");
   assert.equal(path.posix.normalize(String(manifest.mcpServers)).startsWith("."), true);
 });
+
+test("committed .mcp.json is a portable shim, not a machine-absolute launch", () => {
+  const portable = portableMcpConfig();
+  assert.equal(portable.termbridge.command, "node");
+  assert.deepEqual(portable.termbridge.args, ["./bin/termbridge-mcp.mjs"]);
+  const onDisk = JSON.parse(fs.readFileSync(path.join(repoRootFromTest(), ".mcp.json"), "utf8")) as {
+    termbridge: { command: string; args: string[] };
+  };
+  assert.equal(onDisk.termbridge.command, "node");
+  assert.ok(onDisk.termbridge.args.every((part) => part.startsWith("./")));
+  assert.ok(fs.existsSync(path.join(repoRootFromTest(), "bin", "termbridge-mcp.mjs")));
+});
+
+test("logon task launches compiled daemon from the repo working directory", () => {
+  const launch = daemonTaskLaunch();
+  const root = repoRootFromTest();
+  assert.equal(launch.workingDirectory, root);
+  assert.equal(launch.execute, process.execPath);
+  assert.match(launch.argument.replaceAll("\\", "/"), /dist\/apps\/daemon\/main\.js$/);
+  assert.doesNotMatch(launch.argument, /--import/);
+});
+
+function repoRootFromTest(): string {
+  return path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
+}

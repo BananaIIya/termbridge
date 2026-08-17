@@ -29,7 +29,7 @@ npx tsx apps/cli/main.ts install
 5. Starts the daemon detached
 6. Writes `~/.codex/config.toml` with `default_tools_approval_mode = "writes"`
 7. Writes `~/.codex/skills/termbridge/SKILL.md`
-8. Refreshes `.codex-plugin/plugin.json`, `.mcp.json`, and `.agents/plugins/marketplace.json`
+8. Refreshes `.codex-plugin/plugin.json` and `.agents/plugins/marketplace.json`. `.mcp.json` is a committed portable shim (`node` + `./bin/termbridge-mcp.mjs`) and is not overwritten with machine-absolute paths. User-level Codex/Grok config still gets absolute paths under the home directory.
 
 Add `%LOCALAPPDATA%\TermBridge\bin` to PATH if you want the shims.
 
@@ -62,6 +62,19 @@ npx tsx apps/cli/main.ts wait --name simulation --pattern hello --timeout 8000
 ```
 
 `terminal_inspect` can read visible Codex native tabs in this project (`source: "codex_native"`), but those tabs are read-only because Codex owns their ConPTY input pipe. Use `terminal_create` for a writable TermBridge-managed session. If a tab still cannot be matched, call `terminal_claim_prepare` and paste the returned command. That starts a nested managed shell from now on; it does not import earlier output.
+
+## Read local Codex chats (optional)
+
+After install, a **new** Grok or Codex chat can call the read-only MCP tools `codex_thread_list` and `codex_thread_read`, or you can use the CLI without touching the TermBridge daemon:
+
+```powershell
+npx tsx apps/cli/main.ts codex list --project .
+npx tsx apps/cli/main.ts codex read --latest --project .
+```
+
+This uses `codex app-server` JSON-RPC (stdio by default). Install Codex CLI 0.147.0+ and keep `codex` on PATH, or set `TERMBRIDGE_CODEX_BIN`. Restart Grok/Codex after install so they pick up the new tools. Do not stop a running TermBridge daemon just to use this path.
+
+List/read stay scoped to `--project` / the current working directory. Threads with no usable `cwd` are omitted from list; an explicit `--thread` id is required to read those.
 
 ## Trust boundary
 

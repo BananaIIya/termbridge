@@ -66,7 +66,8 @@ test("two clients keep independent cursors", async () => {
   });
   const firstB = await b.request<{ next_cursor?: string; content?: string }>("terminal.read", {
     cursor: `tb1:${id}:${generation}:1`,
-    format: "plain"
+    format: "plain",
+    project_root: home
   });
   assert.equal(firstA.ok, true, firstA.message);
   assert.equal(firstB.ok, true, firstB.message);
@@ -74,7 +75,11 @@ test("two clients keep independent cursors", async () => {
   await a.request("terminal.send", { id, generation, text: "Write-Output ('cursor-' + 'two')", submit: true });
   await waitFor(a, id, /^\s*cursor-two\s*$/m);
   const moreA = await a.request<{ content?: string }>("terminal.read", { cursor: firstA.next_cursor, format: "plain" });
-  const moreB = await b.request<{ content?: string }>("terminal.read", { cursor: firstB.next_cursor, format: "plain" });
+  const moreB = await b.request<{ content?: string }>("terminal.read", {
+    cursor: firstB.next_cursor,
+    format: "plain",
+    project_root: home
+  });
   assert.match(String(moreA.content || ""), /cursor-two/);
   assert.match(String(moreB.content || ""), /cursor-two/);
   await a.request("terminal.stop", { id, generation, force: true });

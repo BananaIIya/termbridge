@@ -5,6 +5,8 @@ import path from "node:path";
 import { TerminalStatus, type TerminalStatus as Status } from "../../packages/protocol/index.js";
 import { dbPath, ensureStateDirs, processExists, readWorkerMeta } from "../../packages/security/index.js";
 
+const AUDIT_FLUSH_MS = 250;
+
 export type TerminalRow = {
   id: string;
   project_root: string;
@@ -28,6 +30,15 @@ export type TerminalRow = {
 
 export class Registry {
   private readonly db: DatabaseSync;
+  private auditQueue: Array<{
+    timestamp: number;
+    client_id: string | null;
+    terminal_id: string | null;
+    action: string;
+    argument_digest: string | null;
+    result_code: string | null;
+  }> = [];
+  private auditTimer: NodeJS.Timeout | null = null;
 
   constructor(file = dbPath()) {
     ensureStateDirs();
@@ -182,6 +193,24 @@ export class Registry {
     this.db.prepare(`UPDATE terminals SET ${assignments} WHERE id = ?`).run(...values, id);
   }
 
+  /**
+   * Compare-and-swap status transition: the patch only applies while the current
+   * status is one of `fromStatuses`. Returns whether it applied, so racing
+   * writers (stop vs reconnect, lost vs exit) cannot blindly overwrite each
+   * other's lifecycle state.
+   */
+  transitionStatus(id: string, fromStatuses: Status[], patch: Partial<TerminalRow>): boolean {
+    const keys = Object.keys(patch) as (keyof TerminalRow)[];
+    if (keys.length === 0 || fromStatuses.length === 0) return false;
+    const assignments = keys.map((key) => `${key} = ?`).join(", ");
+    const values = keys.map((key) => patch[key] ?? null);
+    const placeholders = fromStatuses.map(() => "?").join(", ");
+    const result = this.db
+      .prepare(`UPDATE terminals SET ${assignments} WHERE id = ? AND status IN (${placeholders})`)
+      .run(...values, id, ...fromStatuses);
+    return Number(result.changes ?? 0) > 0;
+  }
+
   insertGeneration(terminalId: string, generation: number, command: string | null): void {
     this.db
       .prepare(
@@ -218,6 +247,8 @@ export class Registry {
     argument_digest: string | null;
     result_code: string | null;
   }> {
+    // Reads must see everything already accepted by audit().
+    this.flushAudit();
     return this.db
       .prepare(
         "SELECT id, timestamp, client_id, terminal_id, action, argument_digest, result_code FROM audit_events ORDER BY id DESC LIMIT ?"
@@ -240,15 +271,60 @@ export class Registry {
     argumentDigest?: string;
     resultCode?: string;
   }): void {
-    this.db
-      .prepare(
-        `INSERT INTO audit_events (timestamp, client_id, terminal_id, action, argument_digest, result_code)
-         VALUES (?,?,?,?,?,?)`
-      )
-      .run(Date.now(), event.clientId ?? null, event.terminalId ?? null, event.action, event.argumentDigest ?? null, event.resultCode ?? null);
+    // Audit rows come from the hot path (every send/resize); batch them into one
+    // transaction per interval instead of one synchronous insert per action.
+    this.auditQueue.push({
+      timestamp: Date.now(),
+      client_id: event.clientId ?? null,
+      terminal_id: event.terminalId ?? null,
+      action: event.action,
+      argument_digest: event.argumentDigest ?? null,
+      result_code: event.resultCode ?? null
+    });
+    if (!this.auditTimer) {
+      this.auditTimer = setTimeout(() => {
+        this.auditTimer = null;
+        try {
+          this.flushAudit();
+        } catch {
+          // Audit is best-effort; never crash the daemon over it.
+        }
+      }, AUDIT_FLUSH_MS);
+      this.auditTimer.unref();
+    }
+  }
+
+  /** Insert queued audit rows; also called before every read and on close. */
+  flushAudit(): void {
+    if (!this.auditQueue.length) return;
+    const batch = this.auditQueue;
+    this.auditQueue = [];
+    const stmt = this.db.prepare(
+      `INSERT INTO audit_events (timestamp, client_id, terminal_id, action, argument_digest, result_code)
+       VALUES (?,?,?,?,?,?)`
+    );
+    try {
+      this.db.exec("BEGIN");
+    } catch {
+      // Already inside a transaction on this handle: fall through unbatched.
+    }
+    try {
+      for (const row of batch) {
+        stmt.run(row.timestamp, row.client_id, row.terminal_id, row.action, row.argument_digest, row.result_code);
+      }
+      this.db.exec("COMMIT");
+    } catch (error) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // ignore
+      }
+      throw error;
+    }
   }
 
   pruneAudit(maxAgeMs = 7 * 24 * 60 * 60 * 1000, maxRows = 5000): number {
+    this.flushAudit();
     const cutoff = Date.now() - maxAgeMs;
     const aged = this.db.prepare("DELETE FROM audit_events WHERE timestamp < ?").run(cutoff);
     const keep = this.db
@@ -275,6 +351,11 @@ export class Registry {
   }
 
   close(): void {
+    if (this.auditTimer) {
+      clearTimeout(this.auditTimer);
+      this.auditTimer = null;
+    }
+    this.flushAudit();
     this.db.close();
   }
 }

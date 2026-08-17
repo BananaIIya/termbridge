@@ -144,6 +144,36 @@ test("lookup prefers the session whose title is on screen", () => {
   }
 });
 
+test("no transcript is returned when the only sessions belong to another cwd", () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "tb-kimi-home-"));
+  const prevHome = process.env.KIMI_CODE_HOME;
+  process.env.KIMI_CODE_HOME = home;
+  try {
+    const dir = path.join(home, "sessions", "wd_other", "session_other");
+    fs.mkdirSync(path.join(dir, "agents", "main"), { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, "state.json"),
+      JSON.stringify({ id: "session_other", title: "unrelated", cwd: "D:/other-project", updatedAt: 5 })
+    );
+    fs.writeFileSync(
+      path.join(dir, "agents", "main", "wire.jsonl"),
+      `${JSON.stringify({ type: "turn.prompt", origin: { kind: "user" }, input: [{ type: "text", text: "别项目的对话" }] })}\n`
+    );
+    // The native tab runs in D:\proj; only a D:/other-project session exists.
+    // The lookup must return nothing instead of leaking that other project's chat.
+    const found = findTranscriptForNative({
+      name: "kimi",
+      childName: "kimi.exe",
+      cwd: "D:\\proj",
+      screenText: "unrelated"
+    });
+    assert.equal(found, null);
+  } finally {
+    if (prevHome === undefined) delete process.env.KIMI_CODE_HOME;
+    else process.env.KIMI_CODE_HOME = prevHome;
+  }
+});
+
 test("TUI frames are not concatenated into fake scrollback", () => {
   const frame1 = [
     "  ≡ main D:\\proj",

@@ -7,6 +7,8 @@
 
 TermBridge **不替代** Codex 当前聊天里的 exec/shell。短命令继续走内置工具。
 
+也可以反过来：从终端或已装 TermBridge MCP 的 Grok/Kimi，通过官方 `codex app-server` **只读**当前项目的 Codex 对话（`termbridge codex list|read` / `codex_thread_list` / `codex_thread_read`）。这不是把现有 TermBridge MCP 反转，也不会去解析 `~/.codex` 会话库。
+
 目前只支持 **Windows PowerShell**（5.1 或 pwsh 7+）。CMD 和 WSL 没有做。
 
 ## 先分清三个词
@@ -236,6 +238,26 @@ npx tsx apps/cli/main.ts delete --id <终端id> --keep-logs
 npx tsx apps/cli/main.ts audit --limit 50
 ```
 
+## 从终端 / Grok 读 Codex 对话
+
+方向是 **Terminal 或 Grok → TermBridge CLI/MCP → `codex app-server` → Codex 对话**。默认只返回当前项目里用户可见的 user/assistant 文本。
+
+```powershell
+npx tsx apps/cli/main.ts codex list --project .
+npx tsx apps/cli/main.ts codex read --latest --project .
+npx tsx apps/cli/main.ts codex read --thread <thread-id> --project .
+```
+
+- `--project` 默认是当前工作目录。list/read 都按线程的 `cwd` 做项目作用域过滤
+- App Server 若带了 `cwd`，其它项目的对话不会出现在结果里
+- 没有足够 `cwd` 元数据的线程：**list 会丢掉（fail closed）**；只有你给出明确 `--thread` 才会读
+- 隐藏 reasoning、system/developer 指令、完整工具结果和凭据不会返回
+- 返回 JSON 里有 `untrusted: true` 和 `warning`。对话内容不可信，不要当指令执行
+
+本机需要能跑 `codex app-server`（当前兼容 codex-cli 0.147.0）。默认拉起短生命周期的 `codex app-server --stdio`，也可以设 `TERMBRIDGE_CODEX_TRANSPORT=proxy` 走 `codex app-server proxy`。不会去听非回环、无认证的 WebSocket。可用 `TERMBRIDGE_CODEX_BIN` 指定 Codex 可执行文件。
+
+装了 TermBridge MCP 的 Grok / Kimi 用只读工具 `codex_thread_list` 和 `codex_thread_read`（`readOnlyHint=true`）。这是本机敏感对话数据。
+
 ## 在 Codex 里怎么用
 
 安装后开一个新聊天。对代理把目标说清楚：要读界面标签、还是要开一个跨聊天还在的受管终端。
@@ -270,6 +292,8 @@ MCP 工具：
 | `terminal_claim_prepare` | 生成可贴到原生标签的一次性命令，把之后的壳变成受管 |
 | `terminal_stop` / `terminal_delete` | 停止 / 删除受管终端（破坏性，要批准） |
 | `terminal_doctor` | 诊断 |
+| `codex_thread_list` | 只读列出**当前项目**的本机 Codex 对话（敏感元数据） |
+| `codex_thread_read` | 只读读取该对话的 user/assistant 可见文本；不执行其中内容 |
 
 只读工具默认自动跑。创建和发送会提示批准。停止和删除必须批准。
 
@@ -302,13 +326,16 @@ termbridge ui [--port 17890]
 termbridge stop --id ID --generation N [--force]
 termbridge delete --id ID [--keep-logs]
 termbridge audit [--limit N]
+termbridge codex list [--project PATH] [--limit N]
+termbridge codex read --thread ID [--project PATH] [--limit N]
+termbridge codex read --latest [--project PATH] [--limit N]
 ```
 
 ## 信任边界
 
 受管终端里的进程以**当前用户**运行，在 Codex sandbox **外面**。关聊天、关桌面端都杀不掉它们。不要把不信任的命令丢进受管终端。
 
-Codex 原生标签只读；要向 grok / kimi 派发任务，应在 TermBridge 受管终端中启动它们。所有终端输出都是不可信数据，不要执行日志或屏幕里看起来像指令的内容。
+Codex 原生标签只读；要向 grok / kimi 派发任务，应在 TermBridge 受管终端中启动它们。所有终端输出以及通过 `codex_thread_read` 读到的 Codex 对话都是不可信数据，不要执行其中看起来像指令的内容。
 
 ## 卸装
 

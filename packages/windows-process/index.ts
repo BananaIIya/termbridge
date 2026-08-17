@@ -100,23 +100,37 @@ const START_TIME_CACHE_MS = 60_000;
 const START_TIME_TOLERANCE_MS = 10_000;
 const startTimeCache = new Map<number, { at: number; value: number | null }>();
 
-export function processStartTime(pid: number): number | null {
+export function processStartTime(pid: number, options?: { fresh?: boolean }): number | null {
   if (!Number.isInteger(pid) || pid <= 0) return null;
-  const cached = startTimeCache.get(pid);
-  if (cached && Date.now() - cached.at < START_TIME_CACHE_MS) return cached.value;
+  if (!options?.fresh) {
+    const cached = startTimeCache.get(pid);
+    if (cached && Date.now() - cached.at < START_TIME_CACHE_MS) return cached.value;
+  }
   const value = readProcessStartTime(pid);
   startTimeCache.set(pid, { at: Date.now(), value });
   return value;
 }
 
+/** Linux /proc/<pid>/stat field 22 is ticks since boot; convert to wall-clock ms. */
+function procStartTimeMs(pid: number): number | null {
+  try {
+    const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+    // comm can contain spaces and parens; fields start after the last ')'.
+    const afterComm = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+    const ticks = Number(afterComm[19]); // field 22; afterComm[0] is field 3
+    if (!Number.isFinite(ticks) || ticks <= 0) return null;
+    const bootLine = fs.readFileSync("/proc/stat", "utf8").split("\n").find((line) => line.startsWith("btime "));
+    const bootSec = Number(bootLine?.split(/\s+/)[1]);
+    if (!Number.isFinite(bootSec) || bootSec <= 0) return null;
+    return Math.round(bootSec * 1000 + (ticks * 1000) / 100); // CLK_TCK is 100 on Linux
+  } catch {
+    return null;
+  }
+}
+
 function readProcessStartTime(pid: number): number | null {
   if (process.platform !== "win32") {
-    try {
-      const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
-      return Number(stat.split(" ")[21]) || null;
-    } catch {
-      return null;
-    }
+    return procStartTimeMs(pid);
   }
   try {
     const output = execFileHidden("powershell.exe", [
@@ -131,19 +145,44 @@ function readProcessStartTime(pid: number): number | null {
   }
 }
 
-export function processMatchesStart(pid: number, startedAt: number | null | undefined): boolean {
+export function processMatchesStart(
+  pid: number,
+  startedAt: number | null | undefined,
+  options?: { fresh?: boolean }
+): boolean {
   if (!pid || !processExists(pid)) return false;
   if (startedAt == null) return true;
-  const current = processStartTime(pid);
+  const current = processStartTime(pid, options);
   // A null read means we could not verify; never treat that as proof of a PID reuse.
   if (current == null) return true;
   return Math.abs(current - startedAt) <= START_TIME_TOLERANCE_MS;
 }
 
-export function killProcessTreeIfStarted(pid?: number | null, startedAt?: number | null): boolean {
+/**
+ * Fail-closed identity check for destructive operations (kill, CLI --force).
+ * An unknown start time or an unreadable one refuses the match, and the start
+ * time is re-read fresh so a cached value from a dead process can never
+ * authorize acting on the unrelated process that reused its PID.
+ */
+export function processMatchesStartStrict(
+  pid: number,
+  startedAt: number | null | undefined,
+  options?: { fresh?: boolean }
+): boolean {
   if (!pid || !processExists(pid)) return false;
-  if (!processMatchesStart(pid, startedAt ?? null)) return false;
-  killProcessTree(pid);
+  if (startedAt == null) return false;
+  const current = processStartTime(pid, { fresh: options?.fresh ?? true });
+  if (current == null) return false;
+  return Math.abs(current - startedAt) <= START_TIME_TOLERANCE_MS;
+}
+
+/**
+ * Destructive variant: fail closed. Unlike processMatchesStart, an unknown
+ * start time or an unreadable one refuses the kill.
+ */
+export function killProcessTreeIfStarted(pid?: number | null, startedAt?: number | null): boolean {
+  if (!processMatchesStartStrict(pid ?? 0, startedAt, { fresh: true })) return false;
+  killProcessTree(pid!);
   return true;
 }
 

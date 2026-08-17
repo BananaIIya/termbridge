@@ -18,6 +18,7 @@ import {
   MAX_SEARCH_HITS,
   MCP_INSTRUCTIONS,
   recordHeartbeatResult,
+  SequencedOutputWriter,
   stripAnsi
 } from "../../packages/protocol/index.js";
 import { claimPasteCommand } from "../../packages/ipc-client/index.js";
@@ -42,6 +43,7 @@ test("instructions stay within 512 characters", () => {
   assert.match(MCP_INSTRUCTIONS, /additive/i);
   assert.match(MCP_INSTRUCTIONS, /native tabs/i);
   assert.match(MCP_INSTRUCTIONS, /read-only/i);
+  assert.match(MCP_INSTRUCTIONS, /codex_thread_list\/read/);
   assert.doesNotMatch(MCP_INSTRUCTIONS, /Do not use the built-in chat terminal/);
 });
 
@@ -52,6 +54,35 @@ test("frame parser reassembles length-prefixed JSON", () => {
   const rest = frame.subarray(3);
   assert.deepEqual(parser.push(first), []);
   assert.deepEqual(parser.push(rest), [{ hello: "世界" }]);
+});
+
+test("sequenced writer records a gap for frames skipped under backpressure", () => {
+  const events: string[] = [];
+  const gaps: Array<{ fromSeq: number; toSeq: number }> = [];
+  let drain: (() => void) | null = null;
+  const socket = {
+    destroyed: false,
+    writableLength: 0,
+    write(chunk: Buffer) {
+      events.push(chunk.toString("utf8"));
+      // First accepted write fills the socket so later frames are skipped.
+      return false;
+    },
+    once(_event: "drain", listener: () => void) {
+      drain = listener;
+    },
+    destroy() {
+      this.destroyed = true;
+    }
+  };
+  const writer = new SequencedOutputWriter(socket);
+  writer.onGap = (gap) => gaps.push(gap);
+  assert.equal(writer.write(encodeFrame({ n: 1 }), 1), "wrote");
+  assert.equal(writer.write(encodeFrame({ n: 2 }), 2), "skipped");
+  assert.equal(writer.write(encodeFrame({ n: 3 }), 3), "skipped");
+  assert.ok(drain);
+  drain!();
+  assert.deepEqual(gaps, [{ fromSeq: 2, toSeq: 3 }]);
 });
 
 test("frame parser handles many small chunks without dropping frames", () => {

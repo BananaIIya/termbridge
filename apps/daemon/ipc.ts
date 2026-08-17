@@ -1,14 +1,17 @@
 import net from "node:net";
+import fs from "node:fs";
+import path from "node:path";
 import { randomUUID } from "node:crypto";
 
 import {
+  encodeCursor,
   encodeFrame,
   FrameParser,
   PROTOCOL_VERSION,
   PRODUCT_VERSION,
   ReasonCode,
   RpcErrorCode,
-  writeFrameWithBackpressure,
+  SequencedOutputWriter,
   type JsonRpcNotification,
   type JsonRpcRequest,
   type JsonRpcResponse
@@ -25,14 +28,20 @@ type SocketAttach = {
   listener: (event: { type: "output" | "exit"; data?: string; seq?: number; exitCode?: number | null }) => void;
 };
 
+type ConnectionState = {
+  clientId: string;
+  projectRoot?: string;
+};
+
 export class IpcServer {
   private server: net.Server | null = null;
   private readonly token: string;
   private readonly startedAt = Date.now();
   private readonly attaches = new WeakMap<net.Socket, SocketAttach>();
+  private readonly connections = new WeakMap<net.Socket, ConnectionState>();
   private readonly sockets = new Set<net.Socket>();
   /** Invoked (out of band) after a successful daemon.shutdown request. */
-  onShutdownRequest: (() => void) | null = null;
+  onShutdownRequest: ((options?: { killWorkers?: boolean }) => void) | null = null;
 
   constructor(
     private readonly registry: Registry,
@@ -43,6 +52,18 @@ export class IpcServer {
 
   listen(pipe = pipeNameForUser()): Promise<string> {
     return new Promise((resolve, reject) => {
+      // Unix sockets live under XDG_RUNTIME_DIR / tmp; the parent directory must
+      // exist or listen() fails immediately.
+      if (process.platform !== "win32") {
+        const dir = path.dirname(pipe);
+        if (dir && dir !== pipe) {
+          try {
+            fs.mkdirSync(dir, { recursive: true });
+          } catch {
+            // ignore; listen() will surface the real error
+          }
+        }
+      }
       const server = net.createServer((socket) => this.onConnection(socket));
       server.on("error", reject);
       server.listen(pipe, () => {
@@ -80,12 +101,13 @@ export class IpcServer {
     this.sockets.add(socket);
     socket.on("error", () => socket.destroy());
     const parser = new FrameParser();
-    const clientId = `cli-${randomUUID()}`;
+    const state: ConnectionState = { clientId: `cli-${randomUUID()}` };
+    this.connections.set(socket, state);
     const cleanup = () => {
       this.sockets.delete(socket);
       const attached = this.attaches.get(socket);
       if (attached) {
-        this.sessions.detach({ id: attached.id, listener: attached.listener, clientId });
+        this.sessions.detach({ id: attached.id, listener: attached.listener, clientId: state.clientId });
         this.attaches.delete(socket);
       }
     };
@@ -104,12 +126,12 @@ export class IpcServer {
         return;
       }
       for (const message of messages) {
-        void this.handle(socket, message, clientId);
+        void this.handle(socket, message, state);
       }
     });
   }
 
-  private async handle(socket: net.Socket, message: unknown, clientId: string): Promise<void> {
+  private async handle(socket: net.Socket, message: unknown, state: ConnectionState): Promise<void> {
     const req = message as JsonRpcRequest & JsonRpcNotification;
     if (!req || req.jsonrpc !== "2.0" || !req.method) {
       writeResponse(socket, {
@@ -131,7 +153,9 @@ export class IpcServer {
     }
     const isNotification = req.id === undefined;
     try {
-      const result = await this.dispatch(socket, req.method, req.params ?? {}, req.client_id || clientId, isNotification);
+      // client_id on the wire is ignored: the connection-scoped id is the only
+      // principal used for lease, audit and attach. Callers cannot impersonate.
+      const result = await this.dispatch(socket, req.method, req.params ?? {}, state, isNotification);
       if (!isNotification) writeResponse(socket, { jsonrpc: "2.0", id: req.id, result });
     } catch (error) {
       if (isNotification) return;
@@ -147,10 +171,11 @@ export class IpcServer {
     socket: net.Socket,
     method: string,
     params: Record<string, unknown>,
-    clientId: string,
+    state: ConnectionState,
     isNotification: boolean
   ): Promise<unknown> {
-    const projectRoot = String(params.project_root ?? params.projectRoot ?? process.cwd());
+    const clientId = state.clientId;
+    const projectRoot = bindProjectRoot(state, params);
     switch (method) {
       case "ping":
         return { ok: true, pong: true, protocol: PROTOCOL_VERSION };
@@ -177,6 +202,7 @@ export class IpcServer {
       case "terminal.read":
         return this.sessions.read({
           cursor: String(params.cursor ?? ""),
+          projectRoot,
           maxBytes: params.max_bytes !== undefined ? Number(params.max_bytes) : undefined,
           maxLines: params.max_lines !== undefined ? Number(params.max_lines) : undefined,
           format: params.format as "plain" | "ansi" | "screen" | "events" | undefined
@@ -188,7 +214,8 @@ export class IpcServer {
             generation: Number(params.generation),
             text: String(params.text ?? ""),
             submit: Boolean(params.submit),
-            clientId
+            clientId,
+            projectRoot
           });
           return;
         }
@@ -197,20 +224,23 @@ export class IpcServer {
           generation: Number(params.generation),
           text: String(params.text ?? ""),
           submit: Boolean(params.submit),
-          clientId
+          clientId,
+          projectRoot
         });
       case "terminal.stop":
         return this.sessions.stop({
           id: String(params.id ?? ""),
           generation: Number(params.generation),
           force: Boolean(params.force),
-          clientId
+          clientId,
+          projectRoot
         });
       case "terminal.delete":
         return this.sessions.delete({
           id: String(params.id ?? ""),
           clientId,
-          keepLogs: Boolean(params.keep_logs)
+          keepLogs: Boolean(params.keep_logs),
+          projectRoot
         });
       case "terminal.resize":
         return this.sessions.resize({
@@ -218,7 +248,8 @@ export class IpcServer {
           generation: Number(params.generation),
           cols: Number(params.cols),
           rows: Number(params.rows),
-          clientId
+          clientId,
+          projectRoot
         });
       case "terminal.detach": {
         const attached = this.attaches.get(socket);
@@ -234,18 +265,34 @@ export class IpcServer {
           this.attaches.delete(socket);
         }
         const id = String(params.id ?? "");
+        const generation = params.generation !== undefined ? Number(params.generation) : 1;
+        const writer = new SequencedOutputWriter(socket);
+        writer.onGap = (gap) => {
+          const note: JsonRpcNotification = {
+            jsonrpc: "2.0",
+            method: "terminal.gap",
+            params: {
+              id,
+              from_seq: gap.fromSeq,
+              to_seq: gap.toSeq,
+              next_cursor: encodeCursor({ terminalId: id, generation, nextSeq: gap.fromSeq })
+            }
+          };
+          writer.write(encodeFrame(note));
+        };
         const listener = (event: { type: "output" | "exit"; data?: string; seq?: number; exitCode?: number | null }) => {
           const note: JsonRpcNotification =
             event.type === "exit"
               ? { jsonrpc: "2.0", method: "terminal.exit", params: { id, exit_code: event.exitCode ?? null } }
               : { jsonrpc: "2.0", method: "terminal.output", params: { id, data: event.data, seq: event.seq } };
-          writeFrameWithBackpressure(socket, encodeFrame(note));
+          writer.write(encodeFrame(note), event.type === "output" ? event.seq : undefined);
         };
         const result = await this.sessions.attach({
           id,
           generation: params.generation !== undefined ? Number(params.generation) : undefined,
           listener,
-          clientId
+          clientId,
+          projectRoot
         });
         if (result.ok) this.attaches.set(socket, { id, listener });
         return result;
@@ -290,23 +337,32 @@ export class IpcServer {
         });
       case "terminal.lease":
         if (params.release) {
-          return this.sessions.releaseLease({ id: String(params.id ?? ""), clientId });
+          return this.sessions.releaseLease({ id: String(params.id ?? ""), clientId, projectRoot });
         }
         return this.sessions.acquireLease({
           id: String(params.id ?? ""),
           generation: Number(params.generation),
           clientId,
-          ttlMs: params.ttl_ms !== undefined ? Number(params.ttl_ms) : undefined
+          ttlMs: params.ttl_ms !== undefined ? Number(params.ttl_ms) : undefined,
+          projectRoot
         });
       case "ui.status": {
         const snap = this.sessions.snapshot();
-        return { ok: true, code: ReasonCode.OK, message: "ok", daemon: this.health(), ...snap };
+        return {
+          ok: true,
+          code: ReasonCode.OK,
+          message: "ok",
+          daemon: this.health(),
+          state_transitions: this.sessions.stateTransitions(20),
+          ...snap
+        };
       }
       case "daemon.shutdown": {
         // Authenticated in-band shutdown so `termbridge daemon stop` never has to
-        // kill a PID that Windows may have reused.
+        // kill a PID that Windows may have reused. kill_workers=true is used by
+        // uninstall to also terminate managed terminals.
         const requestShutdown = this.onShutdownRequest;
-        if (requestShutdown) setTimeout(requestShutdown, 100);
+        if (requestShutdown) setTimeout(() => requestShutdown({ killWorkers: Boolean(params.kill_workers) }), 100);
         return { ok: true, code: ReasonCode.OK, message: "Daemon shutting down" };
       }
       case "audit.list":
@@ -344,4 +400,11 @@ export class IpcServer {
 function writeResponse(socket: net.Socket, response: JsonRpcResponse): void {
   if (socket.destroyed) return;
   socket.write(encodeFrame(response));
+}
+
+/** Remember project_root on the connection so later id-only calls stay scoped. */
+function bindProjectRoot(state: ConnectionState, params: Record<string, unknown>): string {
+  const raw = params.project_root ?? params.projectRoot;
+  if (typeof raw === "string" && raw.trim()) state.projectRoot = raw;
+  return String(state.projectRoot ?? process.cwd());
 }

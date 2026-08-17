@@ -1,0 +1,8 @@
+{
+  "termbridge": {
+    "command": "node",
+    "args": [
+      "./bin/termbridge-mcp.mjs"
+    ]
+  }
+}

@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import net from "node:net";
+import fs from "node:fs";
 
 import { OutputStore } from "../../packages/output-store/index.js";
 import {
@@ -28,6 +29,7 @@ import {
 } from "../../packages/security/index.js";
 import { processStartTime, sendCtrlC, sendSubmit, spawnManagedPty } from "../../packages/terminal-core/index.js";
 import { startKillJobHolder } from "../../packages/windows-process/index.js";
+import { holdExclusiveSlot } from "./exclusive-run.js";
 
 const id = process.env.TERMBRIDGE_WORKER_ID || "";
 const generation = Number(process.env.TERMBRIDGE_GENERATION || "1");
@@ -80,21 +82,24 @@ const FLUSH_BYTES = 16 * 1024;
 const MAX_PENDING_BYTES = 1024 * 1024;
 const SEQ_NOTE_MS = 200;
 const CHECKPOINT_MIN_MS = 500;
+const PERSIST_RETRY_MIN_MS = 250;
+const PERSIST_RETRY_MAX_MS = 5000;
 let lastSeqNoteAt = 0;
+let seqNoteTimer: NodeJS.Timeout | null = null;
+let checkpointTimer: NodeJS.Timeout | null = null;
 let checkpointRunning = false;
 let checkpointDirty = false;
 let checkpointNextDue = 0;
+let persistRetryTimer: NodeJS.Timeout | null = null;
+let persistRetryDelay = PERSIST_RETRY_MIN_MS;
+const flushSlot: { current: Promise<void> | null } = { current: null };
 
 let persistBroken = false;
 
-function scheduleCheckpoint(): void {
-  if (checkpointRunning) {
-    checkpointDirty = true;
-    return;
-  }
-  const now = Date.now();
-  if (now < checkpointNextDue) return;
-  checkpointNextDue = now + CHECKPOINT_MIN_MS;
+let finalizePromise: Promise<void> | null = null;
+
+function runCheckpoint(): void {
+  checkpointNextDue = Date.now() + CHECKPOINT_MIN_MS;
   checkpointRunning = true;
   void screen
     .snapshotReady()
@@ -104,21 +109,47 @@ function scheduleCheckpoint(): void {
       checkpointRunning = false;
       if (checkpointDirty) {
         checkpointDirty = false;
-        checkpointNextDue = 0;
         scheduleCheckpoint();
       }
     });
 }
 
-function noteSeq(): void {
-  if (clients.size === 0) return;
-  const now = Date.now();
-  if (now - lastSeqNoteAt < SEQ_NOTE_MS) return;
-  lastSeqNoteAt = now;
+function scheduleCheckpoint(): void {
+  if (checkpointRunning) {
+    checkpointDirty = true;
+    return;
+  }
+  if (checkpointTimer) return;
+  const wait = Math.max(0, checkpointNextDue - Date.now());
+  // Leading write when due, trailing timer otherwise: the last update inside a
+  // throttle window still reaches the checkpoint instead of being dropped.
+  checkpointTimer = setTimeout(
+    () => {
+      checkpointTimer = null;
+      if (checkpointRunning) {
+        checkpointDirty = true;
+        return;
+      }
+      runCheckpoint();
+    },
+    wait
+  );
+  checkpointTimer.unref();
+}
+
+function cancelCheckpointTimer(): void {
+  if (checkpointTimer) {
+    clearTimeout(checkpointTimer);
+    checkpointTimer = null;
+  }
+}
+
+function emitSeqNote(): void {
+  lastSeqNoteAt = Date.now();
   const note: JsonRpcNotification = {
     jsonrpc: "2.0",
     method: "terminal.seq",
-    params: { id, generation, seq: store.latestSeq }
+    params: { id, generation, seq: store.durableSeq }
   };
   const frame = encodeFrame(note);
   for (const socket of [...clients]) {
@@ -126,56 +157,122 @@ function noteSeq(): void {
   }
 }
 
-function flushOutput(): void {
+function noteSeq(): void {
+  if (clients.size === 0) return;
+  const elapsed = Date.now() - lastSeqNoteAt;
+  if (elapsed >= SEQ_NOTE_MS) {
+    emitSeqNote();
+    return;
+  }
+  if (seqNoteTimer) return;
+  // Trailing edge: the final seq inside a throttle window is still reported.
+  seqNoteTimer = setTimeout(() => {
+    seqNoteTimer = null;
+    if (clients.size > 0) emitSeqNote();
+  }, SEQ_NOTE_MS - elapsed);
+  seqNoteTimer.unref();
+}
+
+function flushSeqNote(): void {
+  if (seqNoteTimer) {
+    clearTimeout(seqNoteTimer);
+    seqNoteTimer = null;
+  }
+  if (clients.size > 0 && store.durableSeq > 0) emitSeqNote();
+}
+
+function schedulePersistRetry(): void {
+  if (persistRetryTimer) return;
+  // Without output-driven retries, bytes that failed to persist once would sit in
+  // `pending` forever (no screen update, no notification, no registry seq).
+  persistRetryTimer = setTimeout(
+    () => {
+      persistRetryTimer = null;
+      void flushOutput();
+    },
+    persistRetryDelay
+  );
+  persistRetryTimer.unref();
+  persistRetryDelay = Math.min(PERSIST_RETRY_MAX_MS, persistRetryDelay * 2);
+}
+
+/**
+ * One writer at a time. Overlapping flushes used to reverse durable order
+ * (failed batch prepended after a newer batch left `pending`). The in-flight
+ * slot must be the task promise itself — wrapping it in `.finally()` left
+ * the lock stuck and the next PTY batch never flushed.
+ */
+async function flushOutput(): Promise<void> {
+  if (flushSlot.current) {
+    await flushSlot.current;
+    if (pending) return flushOutput();
+    return;
+  }
+  const run = flushOutputUnlocked();
+  holdExclusiveSlot(flushSlot, run);
+  try {
+    await run;
+  } finally {
+    // Clear synchronously before the pending re-check. A `run.finally()`
+    // microtask would run too late and the recurse would see a stale slot.
+    if (flushSlot.current === run) flushSlot.current = null;
+  }
+  if (pending) return flushOutput();
+}
+
+async function flushOutputUnlocked(): Promise<void> {
   if (flushTimer) {
     clearTimeout(flushTimer);
     flushTimer = null;
   }
-  if (!pending) return;
-  const data = pending;
-  pending = "";
-  try {
-    store.append(Buffer.from(data, "utf8"));
-  } catch (error) {
-    // Keep the bytes so the next flush retries instead of silently dropping output.
-    if (pending.length + data.length <= MAX_PENDING_BYTES) {
-      pending = data + pending;
-    } else if (!persistBroken) {
-      persistBroken = true;
-      try {
-        process.stderr.write(
-          `worker persist failed and pending buffer overflowed; dropping output: ${error instanceof Error ? error.message : String(error)}\n`
-        );
-      } catch {
-        // ignore
+  while (pending) {
+    const data = pending;
+    pending = "";
+    try {
+      await store.appendAsync(Buffer.from(data, "utf8"));
+    } catch (error) {
+      // Keep the bytes so the next flush retries instead of silently dropping output.
+      if (pending.length + data.length <= MAX_PENDING_BYTES) {
+        pending = data + pending;
+      } else if (!persistBroken) {
+        persistBroken = true;
+        try {
+          process.stderr.write(
+            `worker persist failed and pending buffer overflowed; dropping output: ${error instanceof Error ? error.message : String(error)}\n`
+          );
+        } catch {
+          // ignore
+        }
+      }
+      schedulePersistRetry();
+      return;
+    }
+    persistRetryDelay = PERSIST_RETRY_MIN_MS;
+    screen.write(data);
+    scheduleCheckpoint();
+    const note: JsonRpcNotification = {
+      jsonrpc: "2.0",
+      method: "terminal.output",
+      params: { id, generation, data, seq: store.durableSeq }
+    };
+    const frame = encodeFrame(note);
+    for (const socket of [...bodySubscribers]) {
+      if (!writeFrameWithBackpressure(socket, frame)) {
+        if (socket.destroyed) bodySubscribers.delete(socket);
       }
     }
-    return;
+    noteSeq();
   }
-  screen.write(data);
-  scheduleCheckpoint();
-  const note: JsonRpcNotification = {
-    jsonrpc: "2.0",
-    method: "terminal.output",
-    params: { id, generation, data, seq: store.latestSeq }
-  };
-  const frame = encodeFrame(note);
-  for (const socket of [...bodySubscribers]) {
-    if (!writeFrameWithBackpressure(socket, frame)) {
-      if (socket.destroyed) bodySubscribers.delete(socket);
-    }
-  }
-  noteSeq();
 }
 
 function queueOutput(data: string): void {
-  pending += data;
+  pending += typeof data === "string" ? data : String(data);
   if (pending.length >= FLUSH_BYTES) {
-    flushOutput();
+    void flushOutput();
     return;
   }
   if (!flushTimer) {
-    flushTimer = setTimeout(flushOutput, FLUSH_MS);
+    flushTimer = setTimeout(() => void flushOutput(), FLUSH_MS);
     flushTimer.unref();
   }
 }
@@ -193,19 +290,27 @@ spawned.pty.onData((data: string) => {
 });
 
 spawned.pty.onExit(({ exitCode }) => {
-  void finalizeExit(exitCode ?? null);
+  finalizePromise = finalizeExit(exitCode ?? null);
 });
 
 async function finalizeExit(code: number | null): Promise<void> {
   if (exited) return;
   exited = { code };
-  flushOutput();
+  if (persistRetryTimer) {
+    clearTimeout(persistRetryTimer);
+    persistRetryTimer = null;
+  }
+  cancelCheckpointTimer();
+  await flushOutput();
+  // The exit path is the last chance to report the true final seq; bypass the
+  // throttle so the daemon registry is not left behind by up to SEQ_NOTE_MS.
+  flushSeqNote();
   try {
-    writeScreenCheckpoint(id, generation, await screen.snapshotReady());
+    await writeScreenCheckpoint(id, generation, await screen.snapshotReady());
   } catch {
     // ignore
   }
-  store.close();
+  await store.closeAsync();
   const note: JsonRpcNotification = {
     jsonrpc: "2.0",
     method: "terminal.exit",
@@ -234,6 +339,12 @@ async function finalizeExit(code: number | null): Promise<void> {
   setTimeout(() => process.exit(0), 20);
 }
 
+/** Wait (bounded) for the exit path to flush checkpoint, seq and notifications. */
+async function waitForFinalize(ms: number): Promise<void> {
+  if (!finalizePromise) return;
+  await Promise.race([finalizePromise, new Promise((resolve) => setTimeout(resolve, ms))]);
+}
+
 async function reply(req: JsonRpcRequest): Promise<unknown> {
   const params = req.params ?? {};
   switch (req.method) {
@@ -247,13 +358,15 @@ async function reply(req: JsonRpcRequest): Promise<unknown> {
         exited
       };
     case "inspect":
-      flushOutput();
+      await flushOutput();
       return {
         ok: true,
         pid: spawned.pty.pid,
         worker_pid: process.pid,
         generation,
         latest_seq: store.latestSeq,
+        durable_seq: store.durableSeq,
+        persistence_state: store.persistenceState,
         oldest_seq: store.oldestSeq,
         encoding: spawned.launch.encoding,
         shell: spawned.launch.kind,
@@ -264,7 +377,7 @@ async function reply(req: JsonRpcRequest): Promise<unknown> {
         exited
       };
     case "read": {
-      flushOutput();
+      await flushOutput();
       const fromSeq = Number(params.from_seq ?? params.fromSeq ?? 1);
       const slice = store.read({
         fromSeq,
@@ -285,7 +398,7 @@ async function reply(req: JsonRpcRequest): Promise<unknown> {
       return { ok: true, cols: nextCols, rows: nextRows };
     }
     case "search": {
-      flushOutput();
+      await flushOutput();
       let matcher: ((text: string) => boolean) | undefined;
       if (params.regex) {
         const re = compileUserRegex(String(params.query ?? ""));
@@ -319,7 +432,15 @@ async function reply(req: JsonRpcRequest): Promise<unknown> {
       } catch {
         // ignore
       }
-      setTimeout(() => process.exit(0), 100);
+      // Reply first (the daemon RPC has a 2s timeout), then give finalizeExit
+      // time to flush checkpoint, final seq and the exit notification before
+      // the process disappears.
+      setTimeout(
+        () => {
+          void waitForFinalize(1500).finally(() => process.exit(0));
+        },
+        100
+      );
       return { ok: true };
     }
     case "subscribe":
@@ -392,6 +513,17 @@ server.on("error", (error) => {
 });
 
 const pipe = workerPipeName(id, generation);
+if (process.platform !== "win32") {
+  // Unix socket parent directory (XDG_RUNTIME_DIR / tmp) may not exist yet.
+  const dir = pipe.slice(0, pipe.lastIndexOf("/"));
+  if (dir) {
+    try {
+      fs.mkdirSync(dir, { recursive: true });
+    } catch {
+      // listen will surface the real error
+    }
+  }
+}
 server.listen(pipe, () => {
   writeWorkerMeta({
     id,
@@ -407,16 +539,19 @@ server.listen(pipe, () => {
 });
 
 process.on("SIGTERM", () => {
-  try {
-    spawned.pty.kill();
-  } catch {
-    // ignore
-  }
-  try {
-    jobHolder?.stdin.end();
-  } catch {
-    // ignore
-  }
-  removeWorkerMeta(id);
-  process.exit(0);
+  void (async () => {
+    try {
+      spawned.pty.kill();
+    } catch {
+      // ignore
+    }
+    await waitForFinalize(1500);
+    try {
+      jobHolder?.stdin.end();
+    } catch {
+      // ignore
+    }
+    removeWorkerMeta(id);
+    process.exit(0);
+  })();
 });

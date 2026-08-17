@@ -74,12 +74,24 @@ test("wait, search, lease conflict, and ui.status", async () => {
 
   const leased = await a.request("terminal.lease", { id, generation, ttl_ms: 15000 });
   assert.equal(leased.ok, true, leased.message);
-  const blocked = await b.request("terminal.send", { id, generation, text: "Write-Output 'nope'", submit: true });
+  const blocked = await b.request("terminal.send", {
+    id,
+    generation,
+    text: "Write-Output 'nope'",
+    submit: true,
+    project_root: home
+  });
   assert.equal(blocked.ok, false);
   assert.equal(blocked.code, ReasonCode.CONTROL_CONFLICT);
   const released = await a.request("terminal.lease", { id, generation, release: true });
   assert.equal(released.ok, true, released.message);
-  const after = await b.request("terminal.send", { id, generation, text: "Write-Output 'lease-free'", submit: true });
+  const after = await b.request("terminal.send", {
+    id,
+    generation,
+    text: "Write-Output 'lease-free'",
+    submit: true,
+    project_root: home
+  });
   assert.equal(after.ok, true, after.message);
 
   const status = await a.request<{

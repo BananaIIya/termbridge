@@ -11,6 +11,7 @@ const { IpcServer } = await import("../../apps/daemon/ipc.js");
 const { Registry } = await import("../../apps/daemon/registry.js");
 const { SessionManager } = await import("../../apps/daemon/sessions.js");
 const { DaemonClient, IpcSession } = await import("../../packages/ipc-client/index.js");
+const { encodeCursor } = await import("../../packages/protocol/index.js");
 const { pipeNameForUser, writePidFile } = await import("../../packages/security/index.js");
 const { killHomeWorkers } = await import("../helpers/cleanup.js");
 
@@ -50,24 +51,40 @@ test("attach streams output, resize is recorded, detach leaves an audit trail", 
     if (note.method === "terminal.output" && typeof note.params?.data === "string") {
       chunks.push(note.params.data);
     }
+    if (note.method === "terminal.gap") {
+      const fromSeq = Number(note.params?.from_seq);
+      if (!Number.isFinite(fromSeq) || fromSeq < 1) return;
+      void session
+        .request<{ content?: string }>("terminal.read", {
+          cursor: encodeCursor({ terminalId: id, generation, nextSeq: fromSeq }),
+          format: "ansi",
+          project_root: home
+        })
+        .then((result) => {
+          if (result.ok && result.content) chunks.push(result.content);
+        });
+    }
   };
-  const attached = await session.request("terminal.attach", { id, generation });
+  const attached = await session.request("terminal.attach", { id, generation, project_root: home });
   assert.equal(attached.ok, true, attached.message);
   const resized = await session.request<{ cols?: number; rows?: number }>("terminal.resize", {
     id,
     generation,
     cols: 90,
-    rows: 24
+    rows: 24,
+    project_root: home
   });
   assert.equal(resized.ok, true, resized.message);
   assert.equal(resized.cols, 90);
   assert.equal(resized.rows, 24);
-  await session.request("terminal.send", {
+  const sent = await session.request("terminal.send", {
     id,
     generation,
     text: "Write-Output 'attach-ok'",
-    submit: true
+    submit: true,
+    project_root: home
   });
+  assert.equal(sent.ok, true, sent.message);
   const deadline = Date.now() + 12000;
   while (Date.now() < deadline && !chunks.join("").includes("attach-ok")) {
     await new Promise((resolve) => setTimeout(resolve, 150));

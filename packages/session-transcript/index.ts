@@ -59,10 +59,12 @@ export function findTranscriptForNative(input: TranscriptLookup): SessionTranscr
   if (!kind) return null;
   const cwdKey = input.cwd ? normalizePath(input.cwd).key : "";
   const candidates = kind === "kimi" ? listKimiSessions() : listGrokSessions();
-  const scoped = cwdKey
+  // When the native cwd is known, only sessions from that exact cwd may be
+  // attached. Falling back to every local session would hand the agent another
+  // project's conversation history just because it is "most recent".
+  const pool = cwdKey
     ? candidates.filter((item) => item.cwd && normalizePath(item.cwd).key === cwdKey)
     : candidates;
-  const pool = scoped.length ? scoped : candidates;
   if (!pool.length) return null;
   const ranked = [...pool].sort((a, b) => {
     const scoreDiff = scoreCandidate(b, input.screenText) - scoreCandidate(a, input.screenText);

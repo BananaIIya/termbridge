@@ -6,6 +6,7 @@ import { PRODUCT_VERSION } from "../../packages/protocol/index.js";
 import {
   daemonLogPath,
   ensureStateDirs,
+  pidPath,
   pipeNameForUser,
   processExists,
   readPidFile,
@@ -46,7 +47,7 @@ function log(message: string): void {
   if (process.stdout.isTTY) process.stderr.write(line);
 }
 
-let gracefulShutdown: ((reason: string) => Promise<void>) | null = null;
+let gracefulShutdown: ((reason: string, options?: { killWorkers?: boolean }) => Promise<void>) | null = null;
 
 process.on("uncaughtException", (error) => {
   log(`uncaught ${error instanceof Error ? error.stack || error.message : String(error)}`);
@@ -63,9 +64,20 @@ async function main(): Promise<void> {
   ensureStateDirs();
   const existing = readPidFile();
   if (existing && existing.pid !== process.pid && processExists(existing.pid)) {
-    log(`already running pid=${existing.pid}`);
-    process.stdout.write(`${JSON.stringify({ ok: true, already_running: true, pid: existing.pid })}\n`);
-    process.exit(0);
+    // A live PID is not proof the daemon still exists: Windows reuses PIDs, and a
+    // reused PID must not block startup forever. The named pipe is the real
+    // singleton lock (bound below); only trust the pid file when a daemon answers.
+    if (await daemonAlreadyResponding()) {
+      log(`already running pid=${existing.pid}`);
+      process.stdout.write(`${JSON.stringify({ ok: true, already_running: true, pid: existing.pid })}\n`);
+      process.exit(0);
+    }
+    log(`stale pid file pid=${existing.pid}; no daemon answers on the pipe, continuing startup`);
+    try {
+      fs.rmSync(pidPath(), { force: true });
+    } catch {
+      // ignore; it will be overwritten after listen anyway
+    }
   }
 
   const registry = new Registry();
@@ -126,16 +138,22 @@ async function main(): Promise<void> {
   log(`termbridged ${PRODUCT_VERSION} listening on ${pipe} pid=${process.pid} ppid=${process.ppid}`);
   process.stdout.write(`${JSON.stringify({ ok: true, pid: process.pid, pipe })}\n`);
 
-  const shutdown = async (signal: string) => {
-    log(`shutdown ${signal}`);
+  const shutdown = async (signal: string, options?: { killWorkers?: boolean }) => {
+    log(`shutdown ${signal}${options?.killWorkers ? " kill_workers" : ""}`);
     clearInterval(sweepTimer);
-    sessions.disconnectAll();
+    if (options?.killWorkers) {
+      // Uninstall path: terminate workers and their PTYs so nothing outlives the
+      // management entry points. Normal daemon stop keeps them alive by design.
+      await sessions.killAllWorkers();
+    } else {
+      sessions.disconnectAll();
+    }
     await ipc.close();
     registry.close();
     process.exit(signal === "uncaughtException" ? 1 : 0);
   };
   gracefulShutdown = shutdown;
-  ipc.onShutdownRequest = () => void shutdown("rpc");
+  ipc.onShutdownRequest = (options) => void shutdown("rpc", options);
   process.on("SIGINT", () => void shutdown("SIGINT"));
   process.on("SIGTERM", () => void shutdown("SIGTERM"));
 }

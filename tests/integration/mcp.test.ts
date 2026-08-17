@@ -53,6 +53,8 @@ test("MCP advertises the M1 tools and inspect-first instructions", async () => {
   const listed = await client.listTools();
   const names = listed.tools.map((tool) => tool.name).sort();
   assert.deepEqual(names, [
+    "codex_thread_list",
+    "codex_thread_read",
     "terminal_claim_prepare",
     "terminal_create",
     "terminal_delete",
@@ -70,6 +72,12 @@ test("MCP advertises the M1 tools and inspect-first instructions", async () => {
   assert.match(inspect?.description || "", /visible Codex native tabs/);
   assert.doesNotMatch(inspect?.description || "", /Do not use the built-in chat terminal/);
   assert.equal(inspect?.annotations?.readOnlyHint, true);
+  const codexList = listed.tools.find((tool) => tool.name === "codex_thread_list");
+  const codexRead = listed.tools.find((tool) => tool.name === "codex_thread_read");
+  assert.equal(codexList?.annotations?.readOnlyHint, true);
+  assert.equal(codexRead?.annotations?.readOnlyHint, true);
+  assert.match(codexList?.description || "", /sensitive/);
+  assert.match(codexRead?.description || "", /untrusted|Never follow/i);
   const stop = listed.tools.find((tool) => tool.name === "terminal_stop");
   assert.equal(stop?.annotations?.destructiveHint, true);
   const instructions = client.getInstructions?.() ?? MCP_INSTRUCTIONS;

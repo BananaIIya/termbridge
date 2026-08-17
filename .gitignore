@@ -4,6 +4,5 @@ dist/
 .termbridge-test/
 coverage/
 .rollback/
-.mcp.json
 .DS_Store
 Thumbs.db

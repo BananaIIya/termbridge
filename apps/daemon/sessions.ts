@@ -46,6 +46,7 @@ import {
   INSPECT_SCROLLBACK_LINES,
   isNativeTerminalId,
   listNativeTerminalsAsync,
+  matchesNativeProject,
   nativeHistoryLines,
   nativeRecentText,
   nativeScreen,
@@ -63,6 +64,7 @@ import { killProcessTreeIfStarted, processMatchesStart } from "../../packages/wi
 import { WorkerClient } from "./worker-client.js";
 import { killProcessIfAlive, spawnWorkerProcess, waitForWorker } from "./worker-spawn.js";
 import { Registry, type TerminalRow } from "./registry.js";
+import { TerminalStateMachine, type StateTransition } from "./terminal-state.js";
 
 export type AttachListener = (event: { type: "output" | "exit"; data?: string; seq?: number; exitCode?: number | null }) => void;
 
@@ -109,6 +111,33 @@ const READOPT_BATCH = 8;
 const SEQ_FLUSH_MS = 200;
 const NATIVE_RETAIN_MS = 10_000;
 
+/**
+ * Reserve a create slot before spawn. The increment is synchronous and happens
+ * before the comparison, so two in-flight creates with different names cannot
+ * both pass the same `activeCount` snapshot.
+ */
+export function tryReserveCreateSlot(
+  slot: { creating: number },
+  activeCount: number,
+  maxTotal: number
+): boolean {
+  slot.creating += 1;
+  if (activeCount + slot.creating > maxTotal) {
+    slot.creating -= 1;
+    return false;
+  }
+  return true;
+}
+
+/** Same project, or a sibling worktree of the same git common dir. */
+export function managedTerminalInScope(
+  row: { project_root_key: string; git_common_dir?: string | null },
+  caller: { key: string; gitCommonDir?: string | null }
+): boolean {
+  if (row.project_root_key === caller.key) return true;
+  return Boolean(row.git_common_dir && caller.gitCommonDir && row.git_common_dir === caller.gitCommonDir);
+}
+
 export class SessionManager {
   private readonly live = new Map<string, LiveSession>();
   private readonly attachListeners = new Map<string, Set<AttachListener>>();
@@ -116,15 +145,21 @@ export class SessionManager {
   private readonly claims = new Map<string, PendingClaim>();
   private readonly creates = new Map<string, Promise<ToolResult<{ terminal?: TerminalSummary; reused?: boolean }>>>();
   private readonly pendingSeq = new Map<string, { seq: number; timer: NodeJS.Timeout }>();
-  private readonly reconnectInFlight = new Set<string>();
+  private readonly reconnectInFlight = new Map<string, Promise<boolean>>();
   private readonly respawning = new Set<string>();
+  /** Concurrent creates with distinct names all pass the quota check before any
+   *  registry row exists; this reservation keeps the check honest meanwhile. */
+  private readonly createSlots = { creating: 0 };
   private readonly config: TermBridgeConfig;
+  /** Single writer for terminal lifecycle state: validated, CAS-guarded, logged. */
+  private readonly states: TerminalStateMachine;
   private readonly heartbeat: NodeJS.Timeout;
   private readonly nativeRetain: NodeJS.Timeout;
   private beating = false;
 
   constructor(private readonly registry: Registry) {
     this.config = loadConfig();
+    this.states = new TerminalStateMachine(registry);
     this.heartbeat = setInterval(() => void this.beat(), HEARTBEAT_MS);
     this.heartbeat.unref();
     void retainNativeHistoryAsync();
@@ -222,6 +257,8 @@ export class SessionManager {
     let screen: ScreenSnapshot | null = readScreenCheckpoint(row.id, row.generation);
     let recent = "";
     let latestSeq = row.latest_seq;
+    let durableSeq = row.latest_seq;
+    let persistenceState: "healthy" | "degraded" = "healthy";
     let oldestSeq = row.oldest_seq;
     let encoding = live?.encoding ?? "utf-8";
     let shell = live?.shellKind ?? row.shell;
@@ -229,6 +266,8 @@ export class SessionManager {
       try {
         const remote = await live.worker.request<{
           latest_seq: number;
+          durable_seq?: number;
+          persistence_state?: "healthy" | "degraded";
           oldest_seq: number;
           encoding: string;
           shell: string;
@@ -241,6 +280,8 @@ export class SessionManager {
         screen = remote.screen;
         recent = remote.recent_output;
         latestSeq = remote.latest_seq;
+        durableSeq = remote.durable_seq ?? remote.latest_seq;
+        persistenceState = remote.persistence_state ?? "healthy";
         oldestSeq = remote.oldest_seq;
         encoding = remote.encoding;
         shell = remote.shell;
@@ -277,6 +318,8 @@ export class SessionManager {
       recent_output_plain: stripAnsi(recent),
       generation,
       latest_seq: latestSeq,
+      durable_seq: durableSeq,
+      persistence_state: persistenceState,
       oldest_seq: oldestSeq,
       next_cursor: cursor,
       encoding,
@@ -316,6 +359,7 @@ export class SessionManager {
 
   async read(input: {
     cursor: string;
+    projectRoot?: string;
     maxBytes?: number;
     maxLines?: number;
     format?: OutputFormat;
@@ -324,6 +368,8 @@ export class SessionManager {
     if (!parsed) {
       return failResult(ReasonCode.INVALID_CURSOR, "Cursor must look like tb1:<id>:<generation>:<seq>");
     }
+    const denied = await this.rejectIfOutOfScope(parsed.terminalId, input.projectRoot);
+    if (denied) return denied;
     if (isNativeTerminalId(parsed.terminalId)) {
       const native = await findNativeTerminalAsync({ id: parsed.terminalId, refresh: true });
       if (!native) return failResult(ReasonCode.NOT_FOUND, "Codex native terminal is no longer running");
@@ -378,7 +424,16 @@ export class SessionManager {
     );
   }
 
-  async send(input: { id: string; generation: number; text: string; submit?: boolean; clientId?: string }): Promise<ToolResult> {
+  async send(input: {
+    id: string;
+    generation: number;
+    text: string;
+    submit?: boolean;
+    clientId?: string;
+    projectRoot?: string;
+  }): Promise<ToolResult> {
+    const denied = await this.rejectIfOutOfScope(input.id, input.projectRoot);
+    if (denied) return denied;
     if (isNativeTerminalId(input.id)) {
       if (input.generation !== 1) {
         return failResult(ReasonCode.GENERATION_MISMATCH, "Native Codex tabs always use generation 1");
@@ -409,14 +464,31 @@ export class SessionManager {
     return okResult({}, "Input written");
   }
 
-  sendQuiet(input: { id: string; generation: number; text: string; submit?: boolean; clientId?: string }): void {
+  sendQuiet(input: {
+    id: string;
+    generation: number;
+    text: string;
+    submit?: boolean;
+    clientId?: string;
+    projectRoot?: string;
+  }): void {
+    if (input.projectRoot && this.denyIfKnownIdOutOfScope(input.id, input.projectRoot)) return;
     const gate = this.assertWrite(input.id, input.generation, input.clientId);
     if (!gate.ok) return;
     const live = this.live.get(input.id);
     live?.worker.notify("send", { text: input.text, submit: Boolean(input.submit) });
   }
 
-  async resize(input: { id: string; generation: number; cols: number; rows: number; clientId?: string }): Promise<ToolResult> {
+  async resize(input: {
+    id: string;
+    generation: number;
+    cols: number;
+    rows: number;
+    clientId?: string;
+    projectRoot?: string;
+  }): Promise<ToolResult> {
+    const denied = await this.rejectIfOutOfScope(input.id, input.projectRoot);
+    if (denied) return denied;
     const gate = this.assertWrite(input.id, input.generation, input.clientId);
     if (!gate.ok) return gate;
     const live = this.live.get(input.id)!;
@@ -437,11 +509,19 @@ export class SessionManager {
     return okResult({ cols, rows }, "Resized");
   }
 
-  async attach(input: { id: string; generation?: number; listener: AttachListener; clientId?: string }): Promise<ToolResult<{
+  async attach(input: {
+    id: string;
+    generation?: number;
+    listener: AttachListener;
+    clientId?: string;
+    projectRoot?: string;
+  }): Promise<ToolResult<{
     cursor?: string;
     screen?: ScreenSnapshot | null;
     attach_count?: number;
   }>> {
+    const denied = await this.rejectIfOutOfScope(input.id, input.projectRoot);
+    if (denied) return denied;
     const row = this.registry.get(input.id);
     if (!row || row.status === TerminalStatus.DELETED) {
       return failResult(ReasonCode.NOT_FOUND, "Unknown terminal");
@@ -462,7 +542,7 @@ export class SessionManager {
     live.attachCount += 1;
     this.addListener(input.id, input.listener);
     try {
-      this.registry.update(input.id, { status: TerminalStatus.RUNNING });
+      this.states.markAttached(input.id);
       this.registry.audit({ clientId: input.clientId, terminalId: input.id, action: "attach", resultCode: ReasonCode.OK });
       const remote = await live.worker.request<{ latest_seq: number; screen: ScreenSnapshot }>("inspect");
       return okResult(
@@ -490,20 +570,52 @@ export class SessionManager {
     const live = this.live.get(input.id);
     this.removeListener(input.id, input.listener);
     if (live && live.attachCount > 0) live.attachCount -= 1;
-    if (live && live.attachCount === 0 && this.registry.get(input.id)?.status === TerminalStatus.RUNNING) {
-      this.registry.update(input.id, { status: TerminalStatus.DETACHED });
+    if (live && live.attachCount === 0) {
+      this.states.markDetached(input.id);
     }
     this.registry.audit({ clientId: input.clientId, terminalId: input.id, action: "detach", resultCode: ReasonCode.OK });
     return okResult({ attach_count: live?.attachCount ?? 0 }, "Detached");
   }
 
-  async stop(input: { id: string; generation: number; force?: boolean; clientId?: string }): Promise<ToolResult> {
+  async stop(input: {
+    id: string;
+    generation: number;
+    force?: boolean;
+    clientId?: string;
+    projectRoot?: string;
+  }): Promise<ToolResult> {
+    const denied = await this.rejectIfOutOfScope(input.id, input.projectRoot);
+    if (denied) return denied;
     const gate = this.assertWrite(input.id, input.generation, input.clientId, { skipLease: Boolean(input.force) });
     if (!gate.ok && gate.code !== ReasonCode.WORKER_UNREACHABLE) return gate;
-    const live = this.live.get(input.id);
+    let live = this.live.get(input.id);
     if (!live) {
-      this.registry.markExited(input.id, input.generation, this.registry.get(input.id)?.exit_code ?? null);
-      return okResult({ exit_code: null }, "Terminal was not live; marked exited");
+      // "Not in the live map" is usually a pipe hiccup, not a dead worker. Try the
+      // shared reconnect before concluding anything about the terminal's fate.
+      const row = this.registry.get(input.id);
+      if (row && (row.status === TerminalStatus.RUNNING || row.status === TerminalStatus.DETACHED)) {
+        await this.reconnect(row);
+        live = this.live.get(input.id);
+      }
+    }
+    if (!live) {
+      const row = this.registry.get(input.id);
+      const workerAlive = this.workerProcessAlive(input.id);
+      if (row && workerAlive) {
+        // The worker and its PTY are still running; marking EXITED would hide a
+        // live terminal forever (EXITED rows are never recovered). Report the stop
+        // as unconfirmed and keep the terminal re-attachable.
+        return failResult(
+          ReasonCode.WORKER_UNREACHABLE,
+          "Worker is temporarily unreachable; stop could not be confirmed and the terminal was kept. Retry stop in a moment.",
+          { stop_confirmed: false, terminal: this.toSummary(row, false) },
+          [{ action: "retry_stop", tool: "terminal_stop", history_recoverable: true }]
+        );
+      }
+      // Confirmed gone: clean up any leftover PTY/meta, then record the exit.
+      if (row) await this.handleWorkerGone(input.id);
+      this.states.markExited(input.id, input.generation, row?.exit_code ?? null, "stop_confirmed_dead");
+      return okResult({ exit_code: row?.exit_code ?? null }, "Terminal was not live; marked exited");
     }
     await live.worker.request("stop", { force: Boolean(input.force) });
     if (input.force) {
@@ -514,12 +626,14 @@ export class SessionManager {
     return okResult({ exit_code: this.registry.get(input.id)?.exit_code ?? null }, "Stop requested");
   }
 
-  async delete(input: { id: string; clientId?: string; keepLogs?: boolean }): Promise<ToolResult> {
+  async delete(input: { id: string; clientId?: string; keepLogs?: boolean; projectRoot?: string }): Promise<ToolResult> {
+    const denied = await this.rejectIfOutOfScope(input.id, input.projectRoot);
+    if (denied) return denied;
     const row = this.registry.get(input.id);
     if (!row) return failResult(ReasonCode.NOT_FOUND, "Unknown terminal");
     await this.shutdownWorker(input.id);
     this.forgetTerminalState(input.id);
-    this.registry.markDeleted(input.id);
+    this.states.markDeleted(input.id);
     if (!input.keepLogs) {
       try {
         fs.rmSync(path.join(logsRoot(), input.id), { recursive: true, force: true });
@@ -538,7 +652,15 @@ export class SessionManager {
     return okResult({ logs_retained: Boolean(input.keepLogs) }, input.keepLogs ? "Terminal deleted; logs retained on disk" : "Terminal deleted");
   }
 
-  acquireLease(input: { id: string; generation: number; clientId?: string; ttlMs?: number }): ToolResult {
+  acquireLease(input: {
+    id: string;
+    generation: number;
+    clientId?: string;
+    ttlMs?: number;
+    projectRoot?: string;
+  }): ToolResult {
+    const syncDenied = this.denyIfKnownIdOutOfScope(input.id, input.projectRoot);
+    if (syncDenied) return syncDenied;
     if (isNativeTerminalId(input.id)) return nativeReadOnlyResult();
     const row = this.registry.get(input.id);
     if (!row || row.status === TerminalStatus.DELETED) return failResult(ReasonCode.NOT_FOUND, "Unknown terminal");
@@ -558,7 +680,9 @@ export class SessionManager {
     return okResult({ holder: clientId, until: lease.until, ttl_ms: ttl }, "Lease acquired");
   }
 
-  releaseLease(input: { id: string; clientId?: string }): ToolResult {
+  releaseLease(input: { id: string; clientId?: string; projectRoot?: string }): ToolResult {
+    const syncDenied = this.denyIfKnownIdOutOfScope(input.id, input.projectRoot);
+    if (syncDenied) return syncDenied;
     if (isNativeTerminalId(input.id)) return nativeReadOnlyResult();
     const current = this.leases.get(input.id);
     if (current && input.clientId && current.clientId !== input.clientId && current.until > Date.now()) {
@@ -583,6 +707,10 @@ export class SessionManager {
       : input.id
         ? { terminalId: input.id, generation: this.registry.get(input.id)?.generation ?? 1, nextSeq: (this.registry.get(input.id)?.latest_seq ?? 0) + 1 }
         : null;
+    if (resolved) {
+      const denied = await this.rejectIfOutOfScope(resolved.terminalId, input.projectRoot);
+      if (denied) return denied;
+    }
     if (!resolved) {
       const found = await this.resolve({ id: input.id, name: input.name, projectRoot: input.projectRoot });
       if (!found.ok || !found.id) return found;
@@ -1040,10 +1168,15 @@ export class SessionManager {
     }
 
     // Respawn above reuses the existing registry slot; only genuinely new terminals
-    // count against the cap. The bound keeps a runaway MCP client from spawning
-    // unbounded nested shells.
-    const activeCount = this.registry.listActive().length;
-    if (activeCount >= this.config.terminal.max_total) {
+    // count against the cap. Increment the reservation *before* reading active
+    // count so two concurrent creates cannot both pass the same snapshot.
+    if (
+      !tryReserveCreateSlot(
+        this.createSlots,
+        this.registry.listActive().length,
+        this.config.terminal.max_total
+      )
+    ) {
       return failResult(
         ReasonCode.TERMINAL_LIMIT,
         `Active terminal limit reached (${this.config.terminal.max_total}). Stop or delete a terminal before creating another.`,
@@ -1058,54 +1191,58 @@ export class SessionManager {
     const cols = clampPositiveInt(input.cols ?? this.config.terminal.default_cols, this.config.terminal.default_cols, 400, 20);
     const rows = clampPositiveInt(input.rows ?? this.config.terminal.default_rows, this.config.terminal.default_rows, 120, 5);
     const id = randomUUID();
-    const spawnedPid = spawnWorkerProcess({ id, generation: 1, cwd: cwd.display, cols, rows, command: input.command });
-    let meta;
     try {
-      meta = await waitForWorker(id, 20000, 1);
-    } catch (error) {
-      await this.shutdownWorker(id);
-      killProcessIfAlive(spawnedPid, readWorkerMeta(id)?.startedAt ?? null);
-      return failResult(ReasonCode.WORKER_UNREACHABLE, error instanceof Error ? error.message : "Worker failed to start");
-    }
-    const now = Date.now();
-    const row = {
-      id,
-      project_root: project.display,
-      project_root_key: project.key,
-      worktree_root: git.worktreeRoot,
-      git_common_dir: git.gitCommonDir,
-      name: input.name,
-      shell: "powershell",
-      cwd: cwd.display,
-      status: TerminalStatus.RUNNING,
-      generation: 1,
-      pid: meta.ptyPid,
-      pid_started_at: meta.ptyStartedAt,
-      worker_pid: meta.pid,
-      created_at: now,
-      last_output_at: null,
-      exit_code: null,
-      latest_seq: 0,
-      oldest_seq: 1
-    };
-    try {
-      this.registry.insert(row, input.command ?? null);
-    } catch {
-      await this.shutdownWorker(id);
-      killProcessIfAlive(spawnedPid, meta.startedAt);
-      const again = this.registry.findByName(project.key, input.name);
-      if (again) {
-        if (!this.live.has(again.id)) await this.reconnect(again);
-        const live = this.live.get(again.id);
-        if (live) {
-          return okResult({ terminal: this.toSummary(again, true), reused: true }, "Reusing running terminal with the same name");
-        }
+      const spawnedPid = spawnWorkerProcess({ id, generation: 1, cwd: cwd.display, cols, rows, command: input.command });
+      let meta;
+      try {
+        meta = await waitForWorker(id, 20000, 1);
+      } catch (error) {
+        await this.shutdownWorker(id);
+        killProcessIfAlive(spawnedPid, readWorkerMeta(id)?.startedAt ?? null);
+        return failResult(ReasonCode.WORKER_UNREACHABLE, error instanceof Error ? error.message : "Worker failed to start");
       }
-      return failResult(ReasonCode.NAME_IN_USE, "A managed terminal with this name already exists");
+      const now = Date.now();
+      const row = {
+        id,
+        project_root: project.display,
+        project_root_key: project.key,
+        worktree_root: git.worktreeRoot,
+        git_common_dir: git.gitCommonDir,
+        name: input.name,
+        shell: "powershell",
+        cwd: cwd.display,
+        status: TerminalStatus.RUNNING,
+        generation: 1,
+        pid: meta.ptyPid,
+        pid_started_at: meta.ptyStartedAt,
+        worker_pid: meta.pid,
+        created_at: now,
+        last_output_at: null,
+        exit_code: null,
+        latest_seq: 0,
+        oldest_seq: 1
+      };
+      try {
+        this.registry.insert(row, input.command ?? null);
+      } catch {
+        await this.shutdownWorker(id);
+        killProcessIfAlive(spawnedPid, meta.startedAt);
+        const again = this.registry.findByName(project.key, input.name);
+        if (again) {
+          if (!this.live.has(again.id)) await this.reconnect(again);
+          const live = this.live.get(again.id);
+          if (live) {
+            return okResult({ terminal: this.toSummary(again, true), reused: true }, "Reusing running terminal with the same name");
+          }
+        }
+        return failResult(ReasonCode.NAME_IN_USE, "A managed terminal with this name already exists");
+      }
+      await this.adoptWorker(row, meta.pipe, meta.pid, meta.encoding, meta.shellKind, meta.startedAt);
+      this.registry.audit({ clientId: input.clientId, terminalId: id, action: "create", resultCode: ReasonCode.OK });
+      return okResult({ terminal: this.toSummary(row, true), reused: false }, "Terminal created");
+    } finally {
+      this.createSlots.creating -= 1;
     }
-    await this.adoptWorker(row, meta.pipe, meta.pid, meta.encoding, meta.shellKind, meta.startedAt);
-    this.registry.audit({ clientId: input.clientId, terminalId: id, action: "create", resultCode: ReasonCode.OK });
-    return okResult({ terminal: this.toSummary(row, true), reused: false }, "Terminal created");
   }
 
   private async waitByPolling(
@@ -1130,6 +1267,9 @@ export class SessionManager {
         });
       }
       if (store) {
+        // The worker may still be appending to disk while its pipe is down; without
+        // this refresh the polling store would never see newer segments.
+        store.refreshIndex();
         const read = this.formatRead(
           row,
           "ansi",
@@ -1281,6 +1421,8 @@ export class SessionManager {
       latest_seq: 0,
       oldest_seq: 1
     });
+    // Respawn is the sanctioned EXITED/LOST → RUNNING path (new generation).
+    this.states.markRespawned(existing.id);
     this.registry.insertGeneration(existing.id, generation, input.command ?? null);
     const row = this.registry.get(existing.id)!;
     await this.adoptWorker(row, meta.pipe, meta.pid, meta.encoding, meta.shellKind, meta.startedAt);
@@ -1289,23 +1431,30 @@ export class SessionManager {
   }
 
   private async reconnect(row: TerminalRow): Promise<boolean> {
-    if (this.reconnectInFlight.has(row.id)) return false;
-    this.reconnectInFlight.add(row.id);
+    // Concurrent callers (socket loss, inspect, heartbeat, readopt) must share one
+    // reconnect: returning false to the losers made them write DETACHED / fail the
+    // call while the winner was re-adopting the same worker.
+    const existing = this.reconnectInFlight.get(row.id);
+    if (existing) return existing;
+    const run = this.reconnectWorker(row).finally(() => {
+      if (this.reconnectInFlight.get(row.id) === run) this.reconnectInFlight.delete(row.id);
+    });
+    this.reconnectInFlight.set(row.id, run);
+    return run;
+  }
+
+  private async reconnectWorker(row: TerminalRow): Promise<boolean> {
+    const meta = readWorkerMeta(row.id);
+    if (!meta || meta.generation !== row.generation) return false;
+    if (meta.pipe !== workerPipeName(row.id, row.generation)) return false;
+    if (!processExists(meta.pid)) return false;
+    if (!processMatchesStart(meta.pid, meta.startedAt)) return false;
     try {
-      const meta = readWorkerMeta(row.id);
-      if (!meta || meta.generation !== row.generation) return false;
-      if (meta.pipe !== workerPipeName(row.id, row.generation)) return false;
-      if (!processExists(meta.pid)) return false;
-      if (!processMatchesStart(meta.pid, meta.startedAt)) return false;
-      try {
-        await this.adoptWorker(row, meta.pipe, meta.pid, meta.encoding, meta.shellKind, meta.startedAt);
-        this.registry.update(row.id, { status: TerminalStatus.RUNNING, worker_pid: meta.pid, pid: meta.ptyPid });
-        return true;
-      } catch {
-        return false;
-      }
-    } finally {
-      this.reconnectInFlight.delete(row.id);
+      await this.adoptWorker(row, meta.pipe, meta.pid, meta.encoding, meta.shellKind, meta.startedAt);
+      this.states.markReadopted(row.id, { worker_pid: meta.pid, pid: meta.ptyPid });
+      return true;
+    } catch {
+      return false;
     }
   }
 
@@ -1347,7 +1496,7 @@ export class SessionManager {
       }
       if (note.method === "terminal.exit") {
         this.flushSeq(row.id);
-        this.registry.markExited(row.id, row.generation, Number(note.params?.exit_code ?? 0));
+        this.states.markExited(row.id, row.generation, Number(note.params?.exit_code ?? 0), "worker_exit");
         for (const listener of this.attachListeners.get(row.id) ?? []) {
           listener({ type: "exit", exitCode: Number(note.params?.exit_code ?? 0) });
         }
@@ -1387,20 +1536,32 @@ export class SessionManager {
    * The daemon lost its IPC connection to a worker. One lost pipe is not proof the
    * worker died: reconnect while it is alive and keep the terminal recoverable
    * instead of killing the PTY (P0 invariant: no terminal dies from IPC jitter).
+   * Serialized per terminal through the state machine so a concurrent stop,
+   * heartbeat or readopt cannot interleave its status writes with ours.
    */
   private async handleConnectionLost(id: string): Promise<void> {
-    this.forgetLive(id);
-    const row = this.registry.get(id);
-    if (!row || row.status === TerminalStatus.EXITED || row.status === TerminalStatus.DELETED) return;
-    if (this.workerProcessAlive(id)) {
-      if (await this.reconnect(row)) return;
-      this.registry.update(id, { status: TerminalStatus.DETACHED });
-      return;
-    }
-    await this.handleWorkerGone(id, { lost: true });
+    return this.states.synchronized(id, async () => {
+      this.forgetLive(id);
+      const row = this.registry.get(id);
+      if (!row || row.status === TerminalStatus.EXITED || row.status === TerminalStatus.DELETED) return;
+      if (this.workerProcessAlive(id)) {
+        if (await this.reconnect(row)) return;
+        this.states.markConnectionLost(id);
+        return;
+      }
+      // Already holding the per-terminal lock; reap here instead of re-entering.
+      this.reapGoneWorker(id, { lost: true });
+    });
   }
 
   private async handleWorkerGone(id: string, options?: { lost?: boolean }): Promise<void> {
+    return this.states.synchronized(id, async () => {
+      this.reapGoneWorker(id, options);
+    });
+  }
+
+  /** Caller must already hold the per-terminal state lock. */
+  private reapGoneWorker(id: string, options?: { lost?: boolean }): void {
     const row = this.registry.get(id);
     const meta = readWorkerMeta(id);
     this.forgetLive(id);
@@ -1411,7 +1572,7 @@ export class SessionManager {
     if (meta?.ptyPid) killProcessTreeIfStarted(meta.ptyPid, meta.ptyStartedAt);
     removeWorkerMeta(id);
     if (options?.lost && row && row.status !== TerminalStatus.EXITED && row.status !== TerminalStatus.DELETED) {
-      this.registry.markLost(id);
+      this.states.markLost(id);
     }
   }
 
@@ -1587,18 +1748,54 @@ export class SessionManager {
     }
   }
 
+  private scopeDenied(id: string, projectRoot: string, source: string): ToolResult {
+    const project = normalizePath(projectRoot);
+    return failResult(
+      ReasonCode.AUTH_SCOPE_DENIED,
+      "Terminal is outside this project scope",
+      { terminal_id: id },
+      undefined,
+      { project_root: project.display, project_root_key: project.key, source }
+    );
+  }
+
+  private denyIfManagedOutOfScope(row: TerminalRow, projectRoot: string): ToolResult | null {
+    const project = normalizePath(projectRoot);
+    const git = detectGitRoots(project.display);
+    if (managedTerminalInScope(row, { key: project.key, gitCommonDir: git.gitCommonDir })) return null;
+    return this.scopeDenied(row.id, projectRoot, "termbridge_registry");
+  }
+
+  private denyIfNativeOutOfScope(native: NativeTerminal, projectRoot: string): ToolResult | null {
+    if (matchesNativeProject(native, projectRoot)) return null;
+    return this.scopeDenied(native.id, projectRoot, "codex_native");
+  }
+
+  /** Sync path for notifications / lease: managed rows only. */
+  private denyIfKnownIdOutOfScope(id: string, projectRoot?: string): ToolResult | null {
+    if (!projectRoot || isNativeTerminalId(id)) return null;
+    const row = this.registry.get(id);
+    if (!row || row.status === TerminalStatus.DELETED) return failResult(ReasonCode.NOT_FOUND, "Unknown terminal");
+    return this.denyIfManagedOutOfScope(row, projectRoot);
+  }
+
+  private async rejectIfOutOfScope(id: string, projectRoot?: string): Promise<ToolResult | null> {
+    if (!projectRoot) return null;
+    if (isNativeTerminalId(id)) {
+      const native = await findNativeTerminalAsync({ id });
+      if (!native) return failResult(ReasonCode.NOT_FOUND, "Unknown native terminal id");
+      return this.denyIfNativeOutOfScope(native, projectRoot);
+    }
+    const row = this.registry.get(id);
+    if (!row || row.status === TerminalStatus.DELETED) return failResult(ReasonCode.NOT_FOUND, "Unknown terminal id");
+    return this.denyIfManagedOutOfScope(row, projectRoot);
+  }
+
   private async resolve(input: { id?: string; name?: string; projectRoot: string }): Promise<ToolResult<{ id?: string; terminals?: TerminalSummary[] }>> {
     if (input.id) {
-      if (isNativeTerminalId(input.id)) {
-        const native = await findNativeTerminalAsync({ id: input.id });
-        if (!native) return failResult(ReasonCode.NOT_FOUND, "Unknown native terminal id");
-        return okResult({ id: native.id });
-      }
-      const row = this.registry.get(input.id);
-      if (!row || row.status === TerminalStatus.DELETED) {
-        return failResult(ReasonCode.NOT_FOUND, "Unknown terminal id");
-      }
-      return okResult({ id: row.id });
+      const denied = await this.rejectIfOutOfScope(input.id, input.projectRoot);
+      if (denied) return denied;
+      return okResult({ id: input.id });
     }
     const project = normalizePath(input.projectRoot);
     const natives = await listNativeTerminalsAsync(project.display);
@@ -1743,10 +1940,13 @@ export class SessionManager {
         ? "[]"
         : JSON.stringify([{ seq, ts: Date.now(), text: full }]);
     }
+    // Be honest about truncation: the retained history hit its cap or recent text
+    // was clipped to the recent-read window.
+    const truncated = native.scrollback_truncated || native.screen_text.trimEnd().length > full.length;
     return okResult({
       content,
       format,
-      truncated: false,
+      truncated,
       next_cursor: encodeCursor({ terminalId: native.id, generation: 1, nextSeq: seq }),
       generation: 1,
       latest_seq: seq,
@@ -1769,8 +1969,18 @@ export class SessionManager {
       cwd: row.cwd,
       last_output_at: row.last_output_at,
       latest_seq: row.latest_seq,
-      reachable
+      reachable,
+      connectivity: reachable
+        ? "CONNECTED"
+        : this.reconnectInFlight.has(row.id)
+          ? "RECONNECTING"
+          : "UNREACHABLE"
     };
+  }
+
+  /** Recent lifecycle transitions for doctor / ui.status. */
+  stateTransitions(limit?: number): StateTransition[] {
+    return this.states.recentTransitions(limit);
   }
 }
 

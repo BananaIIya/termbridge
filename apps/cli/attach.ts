@@ -1,4 +1,5 @@
 import { IpcSession } from "../../packages/ipc-client/index.js";
+import { encodeCursor } from "../../packages/protocol/index.js";
 
 export type AttachOptions = {
   project: string;
@@ -58,8 +59,18 @@ export async function runAttach(options: AttachOptions): Promise<number> {
 
   const cols = process.stdout.columns || 120;
   const rows = process.stdout.rows || 40;
-  await session.request("terminal.resize", { id, generation, cols, rows });
-  const attached = await session.request<{ screen?: { visible?: string[] } }>("terminal.attach", { id, generation });
+  await session.request("terminal.resize", {
+    id,
+    generation,
+    cols,
+    rows,
+    project_root: options.project
+  });
+  const attached = await session.request<{ screen?: { visible?: string[] } }>("terminal.attach", {
+    id,
+    generation,
+    project_root: options.project
+  });
   if (!attached.ok) {
     process.stderr.write(`${attached.message}\n`);
     session.close();
@@ -71,9 +82,32 @@ export async function runAttach(options: AttachOptions): Promise<number> {
     process.stdout.write(attached.screen.visible.join("\r\n") + "\r\n");
   }
 
+  let serial: Promise<void> = Promise.resolve();
+  const enqueue = (work: () => void | Promise<void>) => {
+    serial = serial.then(work).catch(() => {});
+  };
+
+  const fillGap = async (fromSeq: number) => {
+    if (!id) return;
+    const result = await session.request<{ content?: string }>("terminal.read", {
+      cursor: encodeCursor({ terminalId: id, generation, nextSeq: fromSeq }),
+      format: "ansi",
+      project_root: options.project
+    });
+    if (result.ok && result.content) process.stdout.write(result.content);
+  };
+
   session.onNotification = (note) => {
+    if (note.method === "terminal.gap") {
+      const fromSeq = Number(note.params?.from_seq);
+      if (Number.isFinite(fromSeq) && fromSeq > 0) enqueue(() => fillGap(fromSeq));
+      return;
+    }
     if (note.method === "terminal.output" && typeof note.params?.data === "string") {
-      process.stdout.write(note.params.data);
+      const data = note.params.data;
+      enqueue(() => {
+        process.stdout.write(data);
+      });
     }
     if (note.method === "terminal.exit") {
       process.stderr.write(`\n[process exited ${note.params?.exit_code ?? ""}]\n`);
@@ -97,7 +131,7 @@ export async function runAttach(options: AttachOptions): Promise<number> {
     if (!pending || !id) return;
     const text = pending;
     pending = "";
-    session.notify("terminal.send", { id, generation, text, submit: false });
+    session.notify("terminal.send", { id, generation, text, submit: false, project_root: options.project });
   };
 
   const queueInput = (chunk: string) => {
@@ -148,7 +182,8 @@ export async function runAttach(options: AttachOptions): Promise<number> {
       id,
       generation,
       cols: process.stdout.columns || cols,
-      rows: process.stdout.rows || rows
+      rows: process.stdout.rows || rows,
+      project_root: options.project
     });
   });
 
@@ -157,7 +192,13 @@ export async function runAttach(options: AttachOptions): Promise<number> {
     if (options.readOnly) cleanup(0);
     else {
       flushInput();
-      session.notify("terminal.send", { id, generation, text: "\u0003", submit: false });
+      session.notify("terminal.send", {
+        id,
+        generation,
+        text: "\u0003",
+        submit: false,
+        project_root: options.project
+      });
     }
   });
   // Raw mode must be restored on every exit path, not just Ctrl+] and Ctrl+C.

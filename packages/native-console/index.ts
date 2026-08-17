@@ -94,6 +94,11 @@ export function matchesNativeProject(native: NativeTerminal, projectRoot: string
   return hay.includes(project.display.toLowerCase()) || hay.includes(project.key);
 }
 
+/** Timestamp of the last successful (or last-known-good) native snapshot. */
+export function nativeSnapshotAt(): number {
+  return cache?.at ?? Date.now();
+}
+
 export function nativeToSummary(native: NativeTerminal): TerminalSummary {
   return {
     id: native.id,
@@ -106,7 +111,9 @@ export function nativeToSummary(native: NativeTerminal): TerminalSummary {
     pid: native.pid,
     worker_pid: native.child_pid,
     cwd: native.cwd ?? "",
-    last_output_at: Date.now(),
+    // Report when the screen was actually sampled, not "now": a summary built from
+    // a cached snapshot must not claim fresh output.
+    last_output_at: nativeSnapshotAt(),
     latest_seq: nativeSeq(native),
     reachable: true
   };
@@ -352,7 +359,15 @@ async function runNativeRefresh(): Promise<NativeTerminal[]> {
   return refreshInFlight;
 }
 
-function applySnapshotRaw(raw: string): NativeTerminal[] {
+/**
+ * Applies one helper snapshot. `raw === null` means the helper itself failed
+ * (spawn error, timeout, non-zero exit, buffer overflow): the last known good
+ * snapshot must be kept so a transient discovery failure never looks like "all
+ * native terminals closed". An empty array is only accepted when the helper
+ * completed successfully.
+ */
+export function applySnapshotRaw(raw: string | null): NativeTerminal[] {
+  if (raw == null) return cache?.value ?? [];
   let rows: NativeTerminal[] = [];
   let snapshotOk = false;
   try {
@@ -480,12 +495,20 @@ function helperArgs(args: string[]): string[] {
   return ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", helperPath(), ...args];
 }
 
-async function runHelperAsync(args: string[]): Promise<string> {
+async function runHelperAsync(args: string[]): Promise<string | null> {
   if (process.platform !== "win32") return "[]";
   try {
-    return (await execFileHiddenAsync("powershell.exe", helperArgs(args), { timeout: 12_000 })).trim();
+    // The helper can emit megabytes of console buffer JSON (up to 4000 lines per
+    // terminal); the 1 MiB execFile default would truncate that into an error.
+    return (
+      await execFileHiddenAsync("powershell.exe", helperArgs(args), {
+        timeout: 12_000,
+        maxBuffer: 64 * 1024 * 1024
+      })
+    ).trim();
   } catch {
-    return "[]";
+    // Failure must be distinguishable from a genuine empty snapshot.
+    return null;
   }
 }
 

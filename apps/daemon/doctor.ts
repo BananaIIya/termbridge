@@ -67,8 +67,10 @@ export async function buildDoctor(
   }
   findings.push({
     id: "job_object",
-    ok: independent.independent,
-    code: independent.independent ? ReasonCode.OK : ReasonCode.DAEMON_NOT_INDEPENDENT,
+    // Job membership is informational: it does not by itself mean the daemon can
+    // be killed with its parent (breakaway is configured at spawn time).
+    ok: true,
+    code: ReasonCode.OK,
     message: inJob ? "Process is a member of a Windows Job Object" : "Process is not in a Job Object"
   });
   findings.push({
@@ -124,14 +126,15 @@ export async function buildDoctor(
       id: "workers",
       ok: false,
       code: ReasonCode.WORKER_UNREACHABLE,
-      message: `${deadWorkers.length} worker process(es) are gone`
+      message: `${deadWorkers.length} worker process(es) are gone (recovery will re-adopt or mark them LOST)`
     });
   } else {
     findings.push({
       id: "workers",
       ok: true,
       code: ReasonCode.OK,
-      message: workers.length ? `${workers.length} worker process(es) reachable` : "No live workers in this daemon"
+      // workerHealth() checks process liveness only, not pipe reachability.
+      message: workers.length ? `${workers.length} worker process(es) alive` : "No live workers in this daemon"
     });
   }
 
@@ -200,6 +203,9 @@ export async function buildDoctor(
     },
     logs,
     screens: { state_root: stateRoot() },
-    workers
+    workers,
+    // Recent lifecycle transitions answer "why is this terminal DETACHED/LOST"
+    // instead of leaving the caller to guess which path flipped the status.
+    state_transitions: sessions.stateTransitions(20)
   };
 }

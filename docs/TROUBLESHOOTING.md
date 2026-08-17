@@ -46,6 +46,25 @@ Confirm nothing else is holding the named pipe. `uninstall` then `install` if th
 
 Native tabs are intentionally read-only. `terminal_send` and `terminal_lease` return `NATIVE_TERMINAL_READ_ONLY` instead of reporting a write that Codex's ConPTY never received.
 
+## Cannot read a Codex chat from the terminal
+
+```powershell
+npx tsx apps/cli/main.ts codex list --project .
+codex --version
+codex app-server --help
+```
+
+| Code | Meaning |
+|---|---|
+| `CODEX_BIN_NOT_FOUND` | `codex` is not on PATH. Install `@openai/codex` or set `TERMBRIDGE_CODEX_BIN`. |
+| `CODEX_APP_SERVER_UNAVAILABLE` | `codex app-server` did not start or exited. Check `codex --version` (0.147.0+). |
+| `CODEX_APP_SERVER_TIMEOUT` | Handshake or `thread/list`/`thread/read` timed out. Retry; do not point TermBridge at a remote WebSocket. |
+| `CODEX_THREAD_NOT_FOUND` | No in-project thread, or the id does not exist. |
+| `CODEX_THREAD_OUT_OF_SCOPE` | That thread's `cwd` is another project. Pass the matching `--project` or pick an id from `codex list`. |
+| `CODEX_THREAD_METADATA_INSUFFICIENT` | App Server did not return a `cwd`. List omits it; read needs an explicit `--thread`. |
+
+This path does not use the TermBridge daemon. Do not `daemon stop` to debug it.
+
 ## Local status page
 
 ```powershell

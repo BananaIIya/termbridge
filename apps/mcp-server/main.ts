@@ -3,6 +3,11 @@ import { McpServer } from "@modelcontextprotocol/server";
 import { serveStdio } from "@modelcontextprotocol/server/stdio";
 import * as z from "zod/v4";
 
+import {
+  CODEX_MCP_TOOLS,
+  listCodexThreads,
+  readCodexThread
+} from "../../packages/codex-app-server/index.js";
 import { ensureDaemonRunning, IpcSession } from "../../packages/ipc-client/index.js";
 import {
   assertInstructionsBudget,
@@ -100,6 +105,7 @@ function createServer(): McpServer {
       description: "Read incremental output using a cursor returned by terminal_inspect or a previous terminal_read.",
       inputSchema: z.object({
         cursor: z.string().describe("Cursor from inspect/read, tb1:<id>:<generation>:<seq>"),
+        project_root: projectRoot,
         max_bytes: z.number().int().min(1).max(MAX_READ_BYTES).optional(),
         max_lines: z.number().int().min(1).max(MAX_READ_LINES).optional(),
         format: z.enum(["plain", "ansi", "screen", "events"]).optional()
@@ -118,7 +124,8 @@ function createServer(): McpServer {
         id: z.string(),
         generation: z.number().int(),
         text: z.string(),
-        submit: z.boolean().optional().describe("Append Enter after the text")
+        submit: z.boolean().optional().describe("Append Enter after the text"),
+        project_root: projectRoot
       }),
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false }
     },
@@ -133,7 +140,8 @@ function createServer(): McpServer {
       inputSchema: z.object({
         id: z.string(),
         generation: z.number().int(),
-        force: z.boolean().optional()
+        force: z.boolean().optional(),
+        project_root: projectRoot
       }),
       annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false }
     },
@@ -159,7 +167,8 @@ function createServer(): McpServer {
         "Stop the terminal if needed and delete its registry record and logs. Destructive. Set keep_logs to retain the output logs on disk for later inspection (e.g. audits).",
       inputSchema: z.object({
         id: z.string(),
-        keep_logs: z.boolean().optional().describe("Keep retained output logs on disk after deleting the terminal")
+        keep_logs: z.boolean().optional().describe("Keep retained output logs on disk after deleting the terminal"),
+        project_root: projectRoot
       }),
       annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false }
     },
@@ -226,6 +235,64 @@ function createServer(): McpServer {
     async (args) => call("terminal.claim_prepare", args)
   );
 
+  const listSpec = CODEX_MCP_TOOLS[0];
+  server.registerTool(
+    listSpec.name,
+    {
+      title: listSpec.title,
+      description: listSpec.description,
+      inputSchema: z.object({
+        project_root: z
+          .string()
+          .optional()
+          .describe("Project root. Defaults to the current working directory. Only threads for this project are listed."),
+        limit: z.number().int().min(1).max(100).optional().describe("Max threads to return (default 20)")
+      }),
+      annotations: { readOnlyHint: true, openWorldHint: false }
+    },
+    async (args) => {
+      const result = await listCodexThreads({
+        projectRoot: args.project_root || process.cwd(),
+        limit: args.limit
+      });
+      return {
+        content: [{ type: "text" as const, text: JSON.stringify(result, null, 2) }],
+        structuredContent: result
+      };
+    }
+  );
+
+  const readSpec = CODEX_MCP_TOOLS[1];
+  server.registerTool(
+    readSpec.name,
+    {
+      title: readSpec.title,
+      description: readSpec.description,
+      inputSchema: z.object({
+        thread_id: z.string().optional().describe("Codex thread id from codex_thread_list"),
+        latest: z.boolean().optional().describe("Read the most recently updated in-project thread"),
+        project_root: z
+          .string()
+          .optional()
+          .describe("Project root used for scope checks. Defaults to the current working directory."),
+        limit: z.number().int().min(1).max(200).optional().describe("Max visible user/assistant messages (most recent)")
+      }),
+      annotations: { readOnlyHint: true, openWorldHint: false }
+    },
+    async (args) => {
+      const result = await readCodexThread({
+        projectRoot: args.project_root || process.cwd(),
+        threadId: args.thread_id,
+        latest: args.latest,
+        limit: args.limit
+      });
+      return {
+        content: [{ type: "text" as const, text: JSON.stringify(result, null, 2) }],
+        structuredContent: result
+      };
+    }
+  );
+
   server.registerTool(
     "terminal_lease",
     {
@@ -235,7 +302,8 @@ function createServer(): McpServer {
         id: z.string(),
         generation: z.number().int(),
         release: z.boolean().optional(),
-        ttl_ms: z.number().int().optional()
+        ttl_ms: z.number().int().optional(),
+        project_root: projectRoot
       }),
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false }
     },

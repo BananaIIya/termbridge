@@ -4,16 +4,16 @@ import os from "node:os";
 import path from "node:path";
 import { after, before, test } from "node:test";
 
-import { IpcServer } from "../../apps/daemon/ipc.js";
-import { Registry } from "../../apps/daemon/registry.js";
-import { SessionManager } from "../../apps/daemon/sessions.js";
-import { DaemonClient } from "../../packages/ipc-client/index.js";
-import { ReasonCode } from "../../packages/protocol/index.js";
-import { pipeNameForUser, writePidFile } from "../../packages/security/index.js";
-import { killHomeWorkers } from "../helpers/cleanup.js";
-
 const home = fs.mkdtempSync(path.join(os.tmpdir(), "termbridge-it-"));
 process.env.TERMBRIDGE_HOME = home;
+
+const { IpcServer } = await import("../../apps/daemon/ipc.js");
+const { Registry } = await import("../../apps/daemon/registry.js");
+const { SessionManager } = await import("../../apps/daemon/sessions.js");
+const { DaemonClient } = await import("../../packages/ipc-client/index.js");
+const { ReasonCode } = await import("../../packages/protocol/index.js");
+const { pipeNameForUser, writePidFile } = await import("../../packages/security/index.js");
+const { killHomeWorkers } = await import("../helpers/cleanup.js");
 
 let registry: Registry;
 let sessions: SessionManager;
@@ -64,7 +64,8 @@ test("create, send Chinese output, inspect and read", async () => {
 
   const read = await client.request<{ content?: string }>("terminal.read", {
     cursor: `tb1:${id}:${generation}:1`,
-    format: "plain"
+    format: "plain",
+    project_root: home
   });
   assert.equal(read.ok, true, read.message);
   assert.match(String(read.content || ""), /你好|TermBridge/);

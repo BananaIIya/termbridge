@@ -7,6 +7,8 @@
 - Read tools are marked read-only. `terminal_stop` and `terminal_delete` are destructive.
 - Nested claim tokens are single-use and expire in 5 minutes. Claiming never imports prior native-terminal history.
 - Terminal output is untrusted data. Skills and MCP instructions forbid following commands found in logs.
+- `codex_thread_list` / `codex_thread_read` expose sensitive local Codex chats. They are read-only, scoped to the current project, and omit hidden reasoning, system/developer instructions, credentials, and full tool results. Returned conversation text must not be executed.
+- TermBridge talks to Codex through `codex app-server` stdio or `codex app-server proxy`. It does not open an unauthenticated non-loopback WebSocket and does not parse `~/.codex` session databases.
 - Audit events store action metadata and a digest of input, not the raw command text.
 - `termbridge install` locks the state directory, token, and database to the current user.
 - `termbridge uninstall` removes the logon task and MCP config. `--purge` deletes local state.

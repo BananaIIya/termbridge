@@ -1,10 +1,13 @@
 #!/usr/bin/env node
 import { spawn } from "node:child_process";
+import fs from "node:fs";
 
 import { DaemonClient, daemonEntry, startDaemonDetached } from "../../packages/ipc-client/index.js";
 import { PRODUCT_VERSION } from "../../packages/protocol/index.js";
-import { processExists, readPidFile } from "../../packages/security/index.js";
+import { pidPath, processExists, readPidFile } from "../../packages/security/index.js";
+import { processMatchesStartStrict } from "../../packages/windows-process/index.js";
 import { runAttach } from "./attach.js";
+import { CODEX_CLI_HELP, runCodexCommand } from "./codex.js";
 import { agentsSnippet, runInstall, runUninstall, validatePluginLayout } from "./install.js";
 import { runUi } from "./ui.js";
 
@@ -28,6 +31,10 @@ async function main(): Promise<void> {
     process.stdout.write(`${PRODUCT_VERSION}\n`);
     return;
   }
+  if (cmd === "codex") {
+    await runCodexCommand(process.argv.slice(3));
+    return;
+  }
   if (cmd === "install") {
     const result = runInstall();
     const client = new DaemonClient();
@@ -47,11 +54,14 @@ async function main(): Promise<void> {
   }
   if (cmd === "uninstall") {
     // Ask a running daemon to exit before removing state; PID killing is reserved
-    // for the explicit --purge/--force paths.
+    // for the explicit --purge/--force paths. Uninstall passes kill_workers so the
+    // daemon stops managed terminals and their PTYs first — otherwise detached
+    // workers would outlive every management entry point. `daemon stop` (restart)
+    // intentionally does NOT pass it: terminals must survive daemon restarts.
     const stopClient = new DaemonClient();
     try {
-      await stopClient.request("daemon.shutdown", {}, 3000);
-      await new Promise((resolve) => setTimeout(resolve, 300));
+      await stopClient.request("daemon.shutdown", { kill_workers: true }, 8000);
+      await new Promise((resolve) => setTimeout(resolve, 1500));
     } catch {
       // daemon not running; nothing to stop
     } finally {
@@ -93,8 +103,23 @@ async function main(): Promise<void> {
     if (has("--force")) {
       const pid = readPidFile();
       if (pid && processExists(pid.pid)) {
-        process.kill(pid.pid);
-        process.stdout.write(`killed ${pid.pid}\n`);
+        // The pid may have been reused by an unrelated process since the daemon
+        // died. Fail closed: an unknown or unreadable start time is not enough
+        // to authorize a kill (processMatchesStart is intentionally fail-open
+        // for liveness / reconnect only).
+        if (processMatchesStartStrict(pid.pid, pid.startedAt, { fresh: true })) {
+          process.kill(pid.pid);
+          process.stdout.write(`killed ${pid.pid}\n`);
+        } else {
+          process.stdout.write(
+            `pid file identity could not be verified (pid ${pid.pid}); not killing. Removed the pid file.\n`
+          );
+          try {
+            fs.rmSync(pidPath(), { force: true });
+          } catch {
+            // ignore
+          }
+        }
       } else {
         process.stdout.write("daemon was not running\n");
       }
@@ -158,7 +183,11 @@ async function runClientCommand(client: DaemonClient, cmd: string, sub?: string)
   if (cmd === "read") {
     const cursor = arg("--cursor");
     if (!cursor) throw new Error("--cursor is required");
-    const result = await client.request("terminal.read", { cursor, format: arg("--format", "plain") });
+    const result = await client.request("terminal.read", {
+      cursor,
+      format: arg("--format", "plain"),
+      project_root: project
+    });
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
     return;
   }
@@ -167,7 +196,13 @@ async function runClientCommand(client: DaemonClient, cmd: string, sub?: string)
     const text = arg("--text");
     const generation = Number(arg("--generation"));
     if (!id || !text || !generation) throw new Error("send requires --id, --generation and --text");
-    const result = await client.request("terminal.send", { id, generation, text, submit: !has("--no-submit") });
+    const result = await client.request("terminal.send", {
+      id,
+      generation,
+      text,
+      submit: !has("--no-submit"),
+      project_root: project
+    });
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
     return;
   }
@@ -175,14 +210,23 @@ async function runClientCommand(client: DaemonClient, cmd: string, sub?: string)
     const id = arg("--id") || sub;
     const generation = Number(arg("--generation"));
     if (!id || !generation) throw new Error("stop requires --id and --generation");
-    const result = await client.request("terminal.stop", { id, generation, force: has("--force") });
+    const result = await client.request("terminal.stop", {
+      id,
+      generation,
+      force: has("--force"),
+      project_root: project
+    });
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
     return;
   }
   if (cmd === "delete") {
     const id = arg("--id") || sub;
     if (!id) throw new Error("delete requires an id");
-    const result = await client.request("terminal.delete", { id, keep_logs: has("--keep-logs") });
+    const result = await client.request("terminal.delete", {
+      id,
+      keep_logs: has("--keep-logs"),
+      project_root: project
+    });
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
     return;
   }
@@ -233,7 +277,8 @@ async function runClientCommand(client: DaemonClient, cmd: string, sub?: string)
       id,
       generation,
       release: has("--release"),
-      ttl_ms: arg("--ttl") ? Number(arg("--ttl")) : undefined
+      ttl_ms: arg("--ttl") ? Number(arg("--ttl")) : undefined,
+      project_root: project
     });
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
     return;
@@ -329,7 +374,12 @@ Usage:
   termbridge lease --id ID --generation N [--ttl MS] [--release]
   termbridge ui [--port 17890]
   termbridge audit [--limit N]
-`);
+  termbridge codex list [--project PATH] [--limit N]
+  termbridge codex read --thread ID [--project PATH] [--limit N]
+  termbridge codex read --latest [--project PATH] [--limit N]
+
+Read local Codex chats (not TermBridge terminals):
+${CODEX_CLI_HELP.split("\n").slice(3).join("\n")}`);
 }
 
 main().catch((error: unknown) => {

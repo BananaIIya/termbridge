@@ -19,12 +19,13 @@ export function execFileHidden(file: string, args: readonly string[] = [], optio
 export async function execFileHiddenAsync(
   file: string,
   args: readonly string[] = [],
-  options: { timeout?: number } = {}
+  options: { timeout?: number; maxBuffer?: number } = {}
 ): Promise<string> {
   const { stdout } = await execFileAsync(file, [...args], {
     encoding: "utf8" as const,
     windowsHide: true,
-    timeout: options.timeout
+    timeout: options.timeout,
+    maxBuffer: options.maxBuffer
   });
   return stdout;
 }
@@ -234,6 +235,25 @@ export function atomicWriteFileSync(file: string, data: string): void {
   }
 }
 
+/** Async counterpart of atomicWriteFileSync for callers on the hot path. */
+export async function atomicWriteFileAsync(file: string, data: string): Promise<void> {
+  const fsp = fs.promises;
+  const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+  const handle = await fsp.open(tmp, "w");
+  try {
+    await handle.write(data, null, "utf8");
+    await handle.sync();
+  } finally {
+    await handle.close();
+  }
+  try {
+    await fsp.rename(tmp, file);
+  } catch (error) {
+    await fsp.rm(tmp, { force: true }).catch(() => {});
+    throw error;
+  }
+}
+
 export function writeWorkerMeta(meta: WorkerMeta): void {
   ensureStateDirs();
   fs.mkdirSync(workersDir(), { recursive: true });
@@ -335,11 +355,29 @@ export function ensureStateDirs(): void {
 export function readOrCreateToken(): string {
   ensureStateDirs();
   const file = tokenPath();
-  if (fs.existsSync(file)) {
-    return fs.readFileSync(file, "utf8").trim();
-  }
+  const read = (): string => {
+    try {
+      return fs.readFileSync(file, "utf8").trim();
+    } catch {
+      return "";
+    }
+  };
+  const existing = read();
+  if (existing) return existing;
   const token = generateToken();
-  fs.writeFileSync(file, token, { encoding: "utf8", mode: 0o600 });
+  try {
+    // "wx" fails the write when another process (daemon, MCP, worker) already won
+    // the create race, so everyone converges on the first token instead of each
+    // keeping a different one and failing auth later.
+    fs.writeFileSync(file, token, { encoding: "utf8", mode: 0o600, flag: "wx" });
+  } catch {
+    const winner = read();
+    if (winner) return winner;
+    // An empty placeholder left by an older crash: replace it and read back so all
+    // racing processes still converge on one value.
+    atomicWriteFileSync(file, token);
+    return read() || token;
+  }
   restrictToCurrentUser(file, "file");
   return token;
 }
