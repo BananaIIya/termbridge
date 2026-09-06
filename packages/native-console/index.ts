@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 
-import { execFileHiddenAsync, normalizePath, stateRoot } from "../security/index.js";
+import { execFileHiddenAsync, normalizePath, cwdInProject, stateRoot } from "../security/index.js";
 import { looksLikeTuiFrame } from "../session-transcript/index.js";
 import { TerminalStatus, type ScreenSnapshot, type TerminalSummary } from "../protocol/index.js";
 
@@ -30,6 +30,7 @@ export type NativeTerminal = {
 };
 
 type HistoryEntry = { lines: string[]; updatedAt: number };
+const historyCwds = new Map<number, string>();
 
 const histories = new Map<number, HistoryEntry>();
 
@@ -83,15 +84,7 @@ export function collapseWideChars(cells: string[]): string {
 }
 
 export function matchesNativeProject(native: NativeTerminal, projectRoot: string): boolean {
-  const project = normalizePath(projectRoot);
-  if (native.cwd) {
-    const cwd = normalizePath(native.cwd);
-    if (cwd.key === project.key || cwd.key.startsWith(`${project.key}\\`) || cwd.key.startsWith(`${project.key}/`)) {
-      return true;
-    }
-  }
-  const hay = `${native.screen_text}\n${native.command}\n${native.cwd ?? ""}`.toLowerCase();
-  return hay.includes(project.display.toLowerCase()) || hay.includes(project.key);
+  return cwdInProject(native.cwd, projectRoot);
 }
 
 /** Timestamp of the last successful (or last-known-good) native snapshot. */
@@ -143,6 +136,7 @@ export function nativeHistoryLines(native: NativeTerminal): string[] {
 
 export function resetNativeHistory(): void {
   histories.clear();
+  historyCwds.clear();
 }
 
 export function retainNativeHistory(): number {
@@ -287,7 +281,7 @@ export function findNativeTerminal(input: {
 }): NativeTerminal | null {
   if (input.id) {
     const all = snapshotNatives(input.refresh);
-    return all.find((item) => item.id === input.id) ?? null;
+    return all.find((item) => item.id === input.id && (!input.projectRoot || matchesNativeProject(item, input.projectRoot))) ?? null;
   }
   const scoped = listNativeTerminals(input.projectRoot, { refresh: input.refresh });
   if (input.name) {
@@ -305,7 +299,7 @@ export async function findNativeTerminalAsync(input: {
 }): Promise<NativeTerminal | null> {
   if (input.id) {
     const all = await snapshotNativesReady(input.refresh);
-    return all.find((item) => item.id === input.id) ?? null;
+    return all.find((item) => item.id === input.id && (!input.projectRoot || matchesNativeProject(item, input.projectRoot))) ?? null;
   }
   const scoped = await listNativeTerminalsAsync(input.projectRoot, { refresh: input.refresh });
   if (input.name) {
@@ -387,7 +381,7 @@ export function applySnapshotRaw(raw: string | null): NativeTerminal[] {
   return rows;
 }
 
-function nativeDiscoveryEnabled(): boolean {
+export function nativeDiscoveryEnabled(): boolean {
   if (process.env.TERMBRIDGE_DISABLE_NATIVE === "1") return false;
   if (process.env.NODE_TEST_CONTEXT) return false;
   if (process.execArgv.some((arg) => arg.includes("--test"))) return false;
@@ -404,6 +398,9 @@ function normalizeRow(
   const used = buffer.length ? buffer : visibleFallback;
   const windowTop = Number.isFinite(Number(row.window_top)) ? Number(row.window_top) : 0;
   const rows = Number(row.rows) || visibleFallback.length || 0;
+  const cwdKey = row.cwd ? normalizePath(String(row.cwd)).key : "";
+  if (historyCwds.get(pid) !== cwdKey) histories.delete(pid);
+  historyCwds.set(pid, cwdKey);
   const captured = applyNativeCapture({ pid, buffer: used, windowTop, rows });
   return {
     id: nativeIdFromPid(pid),

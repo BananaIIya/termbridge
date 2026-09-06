@@ -1,362 +1,172 @@
 # TermBridge
 
-给 Codex 用的本机终端桥。两件事：
+给 Codex 用的本机持久终端桥，现支持 **macOS 上的 zsh / bash**，保留 Windows PowerShell 支持。
 
-- 读取 Codex 界面里已经打开的 PowerShell 标签（当前屏幕和仍留在控制台缓冲区里的滚动区）
-- 另外再开一类**受管终端**，聊天关掉、桌面端关掉，进程和日志还在
+在 MacBook 上运行开发服务器、构建、仿真或 watch：每个受管终端有独立 Worker、真正的 PTY、增量日志和屏幕快照。切换聊天、关闭 Codex、重启 TermBridge daemon 后，可以继续连接同一会话。普通短命令仍使用 Codex 内置 exec/shell。
 
-TermBridge **不替代** Codex 当前聊天里的 exec/shell。短命令继续走内置工具。
+## 平台能力
 
-也可以反过来：从终端或已装 TermBridge MCP 的 Grok/Kimi，通过官方 `codex app-server` **只读**当前项目的 Codex 对话（`termbridge codex list|read` / `codex_thread_list` / `codex_thread_read`）。这不是把现有 TermBridge MCP 反转，也不会去解析 `~/.codex` 会话库。
+| 功能 | macOS | Windows |
+|---|---|---|
+| 默认 shell | `/bin/zsh`，可选 bash | pwsh / Windows PowerShell |
+| 受管终端、中文输出、增量日志、搜索、等待 | 支持 | 支持 |
+| attach、resize、Ctrl+C、写租约、一次性认领 | 支持 | 支持 |
+| 用户登录后自启动 | LaunchAgent | Scheduled Task |
+| 读取已打开的 Codex 原生终端屏幕 | 不支持；使用受管终端或认领 | 保留原有只读实现 |
+| 通过本机 `codex app-server` 读取项目对话 | 支持，需单独安装 Codex CLI | 支持 |
 
-目前只支持 **Windows PowerShell**（5.1 或 pwsh 7+）。CMD 和 WSL 没有做。
+Mac 的原生终端屏幕由宿主应用持有，本项目的 Windows 控制台捕获实现不能在 macOS 上使用。`native_terminals` 在 Mac 上为空，`doctor.capabilities.native_screen_capture` 为 `false`；这不代表 Codex 界面里没有终端。认领会开启嵌套的受管 shell，**不会接管正在运行的旧进程或导入旧滚动区**。
 
-## 先分清三个词
+终端可跨聊天和 daemon 重启存活；电脑关机/重启后只保留日志，不会恢复旧进程。睡眠期间任务暂停，唤醒后由系统继续执行；`keep_awake` 可以挡住空闲睡眠，但挡不住合盖睡眠。登录自启动不代表在用户退出登录后继续运行。
 
-用的时候不要把下面三样当成同一种东西。
+## MacBook 快速开始
 
-| 名称 | 你在哪看到 | 谁创建 | 插件能做什么 | 聊天换了还在吗 |
-|---|---|---|---|---|
-| **内置 exec/shell** | 当前聊天的命令执行 | Codex 为这条消息拉起 | 不用插件。短命令继续用它 | 通常只属于这一次聊天 |
-| **Codex 原生标签** | Codex 底部能点开的终端页，里面可能跑着 `grok`、`kimi` | 你或 Codex 在界面里开的交互式 PowerShell | 读当前屏幕；kimi/grok 还能读它们自己的会话文件。原生标签只读，不是独立 Worker | 标签还在就能读当前屏。kimi/grok 的对话历史在本机会话目录里，换聊天也能读 |
-| **TermBridge 受管终端** | 不占 Codex 底部标签；用 `inspect` / `attach` / 本地状态页看 | `terminal_create`，或把认领命令贴进某个原生标签 | 增量日志、游标、等待、搜索、attach。关聊天、关桌面都还在 | 是。同一台机器、同一个项目路径就能接着用 |
+需要 Node.js **22.13+**（建议 24 LTS）、npm、系统自带的 zsh。Apple Silicon 和 Intel 走各自的 `node-pty` 原生组件；源码构建时还需要 Xcode Command Line Tools。请保持 Node 与本机架构一致。
 
-返回值里怎么区分：
-
-- 受管终端：`id` 是 UUID，`source` 没有或不是 `codex_native`，写入必须带当时的 `generation`
-- 原生标签：`source` 为 `"codex_native"`，`id` 形如 `native-1234`，`generation` 固定为 `1`，`name` 一般是里面正在跑的程序（`grok`、`kimi`）
-
-`NO_MANAGED_TERMINAL` 的意思是：**当前项目既没有受管终端，也没有匹配到原生标签**。不是「界面里没有终端」，也不是「Codex 内置 exec 不能用了」。这时短命令继续用内置 exec。
-
-原生标签怎样才算「匹配当前项目」：它是 Codex 桌面拉起的**交互式** PowerShell（不是一次性 exec），并且项目路径出现在该进程的工作目录或当前屏幕/滚动区文字里。
-
-## 什么时候用哪一个
-
-- 跑 `git status`、读一个文件、一次性脚本 → **内置 exec/shell**
-- 界面里已经开着 grok / kimi，想让代理看屏幕 → **原生标签**（先 `inspect`，只读）
-- 开发服务器、仿真、构建、watch，换聊天还要接着看 → **受管终端**（`create`）
-- 界面里有一个已经在跑的长任务，又想变成跨聊天可管 → 在受管终端里重跑；或 `claim-prepare` 贴进那个标签（只从粘贴后开始管，旧滚动区不会进来）
-
-## 你需要什么
-
-- Windows 10 1809+ 或 Windows 11
-- Node.js 22.13+（建议 24）
-- PowerShell 5.1 或 pwsh 7+
-- Codex Desktop / CLI / IDE 插件（要用 MCP 时）
-
-## 安装
-
-在仓库根目录：
-
-```powershell
-cd D:\codex_terminal_plugin
-npm install
+```sh
+cd .
+npm ci
 npm run build
-npx tsx apps/cli/main.ts install
+node dist/apps/cli/main.js daemon start
+node dist/apps/cli/main.js create --name demo --project . --command "printf '你好 TermBridge\n'"
+node dist/apps/cli/main.js inspect --name demo --project .
 ```
 
-安装会做这些事：
+以上是仓库直接运行方式。安装 MCP、命令入口和登录自启动：
 
-- 在 `%LOCALAPPDATA%\TermBridge\` 写状态、令牌和 `.cmd` 启动脚本
-- 注册登录任务 `TermBridgeDaemon`，开机后自动拉起守护进程
-- 往 `~/.codex/config.toml` 写入 MCP（批准模式 `writes`）
-- 写入 `~/.codex/skills/termbridge/SKILL.md`
-
-建议把 `%LOCALAPPDATA%\TermBridge\bin` 加到 PATH。加完以后可以直接打 `termbridge`。下面教程两种写法都能用。
-
-装完后**开一个新的 Codex 聊天**（或重启 Codex）。旧聊天还拿着旧的 skill 说明。
-
-更细的安装说明：[docs/INSTALL.md](docs/INSTALL.md)。卸装：[docs/UNINSTALL.md](docs/UNINSTALL.md)。出问题：[docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md)。
-
-## 使用教程
-
-下面默认用仓库里的 CLI。如果已经把 `bin` 加进 PATH，把 `npx tsx apps/cli/main.ts` 换成 `termbridge` 即可。
-
-### 1. 确认服务活着
-
-```powershell
-npx tsx apps/cli/main.ts daemon start
-npx tsx apps/cli/main.ts doctor --project .
+```sh
+node dist/apps/cli/main.js install
 ```
 
-`doctor` 正常时会看到 daemon 独立运行（父进程不是 Codex / MCP）、IPC 在听、编码是 UTF-8。若界面里已经有匹配的原生标签，`findings` 里也会提到它们。
+安装器写入以下位置：
 
-`daemon stop` 只停守护进程，**不会**杀掉已经在跑的**受管** Worker。再 `daemon start` 会把它们接回去。它也不会关掉 Codex 底部的原生标签。
+- 状态和日志：`~/Library/Application Support/TermBridge/`（其中 `state/` 会被排除出 Time Machine 与 Spotlight 索引，卸载时还原）
+- 命令入口：`~/Library/Application Support/TermBridge/bin/`
+- 用户服务：`~/Library/LaunchAgents/io.termbridge.daemon.plist`
+- Codex MCP：`~/.codex/config.toml`，以及 `~/.codex/skills/termbridge/SKILL.md`
+- Grok MCP：`~/.grok/config.toml`，以及对应的 TermBridge skill
 
-### 2. 看当前项目里有什么
+不需要 `sudo`。安装器只替换自身的 MCP 配置段。仓库路径与 Node 的绝对路径会写进启动配置；移动仓库或升级后移除旧 Node 路径时，需要重新 build / install。
 
-```powershell
-npx tsx apps/cli/main.ts list --project .
-npx tsx apps/cli/main.ts inspect --project .
+将这一行加入 `~/.zshrc`，或先在当前终端执行：
+
+```sh
+export PATH="$HOME/Library/Application Support/TermBridge/bin:$PATH"
 ```
 
-- `terminals`：受管终端
-- `native_terminals`：匹配到的 Codex 原生标签
-- 只有一个可选项时，`inspect` 会直接打开它；有多个时要带 `--name` 或 `--id`
+重新打开终端，并在 Codex 中开一个新聊天加载 MCP/skill。详细步骤见 [安装说明](docs/INSTALL.md)，Windows 操作见 [Windows 使用说明](docs/WINDOWS.md)。
 
-只看原生标签：
+## 日常使用
 
-```powershell
-npx tsx apps/cli/main.ts inspect --name kimi --project .
-npx tsx apps/cli/main.ts inspect --name grok --project .
+以下命令默认作用于当前工作目录；切换目录后请显式传入 `--project /path/to/project`。
+
+```sh
+termbridge doctor --project .
+termbridge list --project .
+termbridge create --name dev --project . --command 'npm run dev'
+termbridge create --name build --project . --command 'npm run build:watch' --keep-awake
+termbridge inspect --name dev --project .
+termbridge wait --name dev --project . --pattern ready --timeout 8000
+termbridge search --name dev --project . --query Error
 ```
 
-同名有多个时是 `grok`、`grok-2`。返回里会有 `source: "codex_native"`、当前屏幕，以及 `screen.scrollback` / `recent_output` 里仍能读到的滚动区。这是控制台缓冲区和后续快照留下的历史，不是把标签从启动起的全部日志整段导入。
+`--keep-awake`（对应 MCP 的 `keep_awake`）在终端存活期间持有一个 macOS 空闲睡眠断言，长构建和 watch 不会被空闲睡眠打断。**合上盖子仍然会睡眠**，显示器也照常休眠；终端结束时断言自动释放。`inspect` 的 `keep_awake` 字段显示当前是否持有。
 
-Codex 原生标签的 ConPTY 输入管道由 Codex 持有，TermBridge 只读。需要派发命令时，用 `terminal_create` 在受管终端里重启该任务。
+同一项目、同一名称的活跃终端会复用。`inspect` 返回 `id`、`generation` 和 `next_cursor`。下一次按游标读取；写入必须带当前 generation：
 
-`attach`、`stop --force`、`delete` 只作用于**受管终端**，不要拿 `native-…` 的 id 去删 Codex 标签。
-
-### 3. 创建一个受管终端
-
-```powershell
-npx tsx apps/cli/main.ts create --name simulation --command "Write-Output 'hello TermBridge'"
-npx tsx apps/cli/main.ts inspect --name simulation
+```sh
+termbridge read --project . --cursor 'tb1:ID:GENERATION:SEQ'
+termbridge send --project . --id ID --generation 1 --text 'npm test'
 ```
 
-`--name` 是这个项目里的稳定名字，换聊天也靠它找。`--command` 可选，是启动后自动跑的第一条命令。
+上面的 ID、GENERATION、SEQ 要替换成实际返回值。`send` 默认补回车；`--no-submit` 只写字符。`wait` 最长 30 秒，超时返回 `WAIT_TIMEOUT`。
 
-`inspect` 会返回：
+进入受管终端进行交互：
 
-- `id`、`generation`（以后写入都要带上）
-- 当前屏幕和最近输出
-- `next_cursor`，形如 `tb1:<id>:<generation>:<seq>`
-
-同一个项目、同一个名字如果已经在跑，会复用，不会再开一个。
-
-### 4. 读增量、再发命令（受管终端）
-
-先用 `inspect` 拿到游标，再 `read`：
-
-```powershell
-npx tsx apps/cli/main.ts read --cursor "tb1:这里换成inspect返回的cursor"
+```sh
+termbridge attach-or-create --name dev --project .
+termbridge attach --name dev --project . --read-only
 ```
 
-往终端里打字（`--generation` 必须是当前的，过期会报 `GENERATION_MISMATCH`）：
+在 Terminal.app、iTerm2 或 Codex 交互式终端中执行。`Ctrl+]` 分离，进程继续运行；`Ctrl+C` 传给受管 shell 中的前台任务。窗口大小改变会同步到 PTY。
 
-```powershell
-npx tsx apps/cli/main.ts send --id <终端id> --generation 1 --text "npm run dev"
+想让现有终端窗口成为入口：
+
+```sh
+termbridge claim-prepare --name dev --project .
 ```
 
-默认会补回车。只写入不回车就加 `--no-submit`。
+将返回的 `command` 粘贴到空闲的终端提示符执行。一次性令牌 5 分钟后过期；粘贴后的新 shell 才受管。要管理已经运行的 `grok` / `kimi` / 开发服务，请先在受管终端中启动它。
 
-等某一段输出出现：
+停止前台任务、强制停止或删除：
 
-```powershell
-npx tsx apps/cli/main.ts wait --name simulation --pattern "ready" --timeout 8000
+```sh
+termbridge stop --project . --id ID --generation 1
+termbridge stop --project . --id ID --generation 1 --force
+termbridge delete --project . --id ID --keep-logs
 ```
 
-在已有日志里搜：
+不带 `--force` 的 stop 发送 Ctrl+C，并向终端当前的前台进程组补发 SIGINT（只写入 `\x03` 时，行规程有一定概率不产生信号，作业会继续跑）；shell 本身通常继续存活。force / delete 会清理受管 shell 及其仍关联的前后台子进程；自行脱离会话的外部服务不在承诺范围内。
 
-```powershell
-npx tsx apps/cli/main.ts search --name simulation --query "Error"
-```
-
-`wait` 最多 30 秒。超时返回 `WAIT_TIMEOUT`，不是空字符串。原生标签也可以 `wait` / `search`，搜的是当前屏幕加上仍保留的滚动区，不是受管终端那种完整事件日志。
-
-### 5. 换聊天之后怎么接着看
-
-**受管终端**不需要迁移。新聊天里让代理先调用 `terminal_inspect`（或你自己再跑一遍 CLI）：
-
-```powershell
-npx tsx apps/cli/main.ts inspect --name simulation --project .
-```
-
-同一台机器、同一个项目路径，就能看到还在跑的那个受管终端。输出用游标接着读，不要整段复制日志。
-
-项目路径会做 Windows 规范化（盘符大小写、斜杠、`\\?\`）。Git worktree 会分开列，其它 worktree 的受管终端在 `other_worktrees` 里。
-
-**原生标签**换聊天后，只要那个标签还开着、并且仍匹配项目路径，新聊天也能 `inspect` 到当前屏幕和仍留在控制台缓冲区里的滚动区。它不会变成受管终端。已经从控制台缓冲区里丢掉、且 TermBridge 从未见过的更早输出，补不回来。
-
-### 6. 自己贴上去看（attach，仅受管终端）
-
-要在本机终端里交互同一份**受管**会话：
-
-```powershell
-npx tsx apps/cli/main.ts attach-or-create --name simulation --project .
-```
-
-需要真正的 TTY（Windows Terminal / 普通控制台都可以）。
-
-- `Ctrl+]` 分离，进程继续跑
-- `Ctrl+C` 进到壳里，不是退出 CLI
-
-只看不写：
-
-```powershell
-npx tsx apps/cli/main.ts attach --name simulation --read-only
-```
-
-本机只读状态页：
-
-```powershell
-npx tsx apps/cli/main.ts ui --port 17890
-```
-
-浏览器打开 `http://127.0.0.1:17890/`。只绑本机回环，不能从这里发命令。
-
-### 7. 界面里有标签，inspect 却说没有
-
-先确认：
-
-1. 那是 Codex 底部的交互式 PowerShell，不是一条已经结束的 exec
-2. 项目路径出现在该标签的工作目录或屏幕上
-3. 已经开了**新的** Codex 聊天（旧聊天可能还在用旧 skill）
-
-仍没有时，`inspect` / `doctor` 会返回 `NO_MANAGED_TERMINAL`。两条路：
-
-**推荐：在受管终端里重跑**
-
-```powershell
-npx tsx apps/cli/main.ts create --name simulation --command "你原来的那条命令"
-```
-
-**或者：嵌套认领那一页（不导入旧输出）**
-
-```powershell
-npx tsx apps/cli/main.ts claim-prepare --name simulation
-```
-
-把返回的 `command` 粘到那个原生标签里执行。从这一刻起是受管壳；**粘贴之前的滚动区不会进来**。令牌一次性、5 分钟过期。
-
-不要对代理说「界面里没有终端」。标签在，只是这一次没匹配到，或还不是受管会话。
-
-### 8. 停掉或删掉（仅受管终端）
-
-```powershell
-npx tsx apps/cli/main.ts stop --id <终端id> --generation 1
-npx tsx apps/cli/main.ts stop --id <终端id> --generation 1 --force
-npx tsx apps/cli/main.ts delete --id <终端id>
-npx tsx apps/cli/main.ts delete --id <终端id> --keep-logs
-```
-
-`stop` 先送 Ctrl+C；`--force` 再强杀 Worker。`delete` 会停掉并删注册表和日志；加 `--keep-logs` 只删终端、把日志留在磁盘上备查。这三件事都不要用在 `native-…` id 上。
-
-看谁往**受管**终端里写过：
-
-```powershell
-npx tsx apps/cli/main.ts audit --limit 50
-```
-
-## 从终端 / Grok 读 Codex 对话
-
-方向是 **Terminal 或 Grok → TermBridge CLI/MCP → `codex app-server` → Codex 对话**。默认只返回当前项目里用户可见的 user/assistant 文本。
-
-```powershell
-npx tsx apps/cli/main.ts codex list --project .
-npx tsx apps/cli/main.ts codex read --latest --project .
-npx tsx apps/cli/main.ts codex read --thread <thread-id> --project .
-```
-
-- `--project` 默认是当前工作目录。list/read 都按线程的 `cwd` 做项目作用域过滤
-- App Server 若带了 `cwd`，其它项目的对话不会出现在结果里
-- 没有足够 `cwd` 元数据的线程：**list 会丢掉（fail closed）**；只有你给出明确 `--thread` 才会读
-- 隐藏 reasoning、system/developer 指令、完整工具结果和凭据不会返回
-- 返回 JSON 里有 `untrusted: true` 和 `warning`。对话内容不可信，不要当指令执行
-
-本机需要能跑 `codex app-server`（当前兼容 codex-cli 0.147.0）。默认拉起短生命周期的 `codex app-server --stdio`，也可以设 `TERMBRIDGE_CODEX_TRANSPORT=proxy` 走 `codex app-server proxy`。不会去听非回环、无认证的 WebSocket。可用 `TERMBRIDGE_CODEX_BIN` 指定 Codex 可执行文件。
-
-装了 TermBridge MCP 的 Grok / Kimi 用只读工具 `codex_thread_list` 和 `codex_thread_read`（`readOnlyHint=true`）。这是本机敏感对话数据。
-
-## 在 Codex 里怎么用
-
-安装后开一个新聊天。对代理把目标说清楚：要读界面标签、还是要开一个跨聊天还在的受管终端。
-
-可以这样说：
-
-- 「读一下界面里的 grok / kimi 标签」
-- 「检查当前项目的 TermBridge 终端」
-- 「用 TermBridge 开一个叫 simulation 的受管终端，跑 `npm run dev`，然后看着」
-- 「界面里已经有个 PowerShell，但 inspect 匹配不到。准备认领，我把命令贴进去」
-
-代理应遵守的顺序：
-
-1. 先 `terminal_inspect`。受管终端和匹配到的原生标签都能从这里进来；原生标签带 `source: "codex_native"`
-2. 当前聊天的短命令继续用 Codex 内置 exec/shell，不要因为装了插件就改口说「我读不到终端」
-3. 只有需要跨聊天存活时，才 `terminal_create`
-4. `terminal_read` 必须带上次的 cursor
-5. 只有 inspect 失败、或你看得见它看不见时，才用 `terminal_doctor`
-
-MCP 工具：
-
-| 工具 | 干什么 |
-|---|---|
-| `terminal_inspect` | 默认入口：受管终端，以及匹配当前项目的原生标签 |
-| `terminal_list` | 列出本项目 `terminals` 和 `native_terminals` |
-| `terminal_create` | 新建受管 PowerShell |
-| `terminal_read` | 按游标读。受管终端是增量日志；原生标签是当前屏幕 |
-| `terminal_send` | 写入受管终端，必须带当前 `generation`；原生标签会返回 `NATIVE_TERMINAL_READ_ONLY` |
-| `terminal_wait` | 等到输出/正则/退出，最长 30s |
-| `terminal_search` | 搜。受管终端搜保留日志；原生标签搜当前屏幕 |
-| `terminal_lease` | 15s 写租约，只对受管终端有意义 |
-| `terminal_claim_prepare` | 生成可贴到原生标签的一次性命令，把之后的壳变成受管 |
-| `terminal_stop` / `terminal_delete` | 停止 / 删除受管终端（破坏性，要批准） |
-| `terminal_doctor` | 诊断 |
-| `codex_thread_list` | 只读列出**当前项目**的本机 Codex 对话（敏感元数据） |
-| `codex_thread_read` | 只读读取该对话的 user/assistant 可见文本；不执行其中内容 |
-
-只读工具默认自动跑。创建和发送会提示批准。停止和删除必须批准。
-
-也可以用 MCP Inspector 单独试：
-
-```powershell
-npx @modelcontextprotocol/inspector npx tsx apps/mcp-server/main.ts
-```
-
-## CLI 速查
-
-```text
-termbridge install
-termbridge uninstall [--purge]
-termbridge daemon start [--foreground]
+```sh
 termbridge daemon stop
-termbridge doctor [--project PATH]
-termbridge list [--project PATH]
-termbridge create --name NAME [--project PATH] [--command CMD]
-termbridge inspect [--id ID|--name NAME] [--project PATH]
-termbridge read --cursor CURSOR [--format plain|ansi|screen|events]
-termbridge send --id ID --generation N --text TEXT [--no-submit]
-termbridge wait [--id ID|--name NAME] [--pattern TEXT] [--timeout MS]
-termbridge search --query TEXT [--id ID|--name NAME]
-termbridge attach / attach-or-create [--name NAME] [--read-only]
-termbridge claim-prepare --name NAME
-termbridge claim --token TOKEN [--no-attach]
-termbridge lease --id ID --generation N [--release]
-termbridge ui [--port 17890]
-termbridge stop --id ID --generation N [--force]
-termbridge delete --id ID [--keep-logs]
-termbridge audit [--limit N]
-termbridge codex list [--project PATH] [--limit N]
-termbridge codex read --thread ID [--project PATH] [--limit N]
-termbridge codex read --latest [--project PATH] [--limit N]
+termbridge daemon start
+termbridge inspect --name dev --project .
+termbridge ui --port 17890
 ```
 
-## 信任边界
+`daemon stop` 保留 Worker，重启后重新接入。状态页在 `http://127.0.0.1:17890/`，只读。
 
-受管终端里的进程以**当前用户**运行，在 Codex sandbox **外面**。关聊天、关桌面端都杀不掉它们。不要把不信任的命令丢进受管终端。
+## 选择 bash 与环境配置
 
-Codex 原生标签只读；要向 grok / kimi 派发任务，应在 TermBridge 受管终端中启动它们。所有终端输出以及通过 `codex_thread_read` 读到的 Codex 对话都是不可信数据，不要执行其中看起来像指令的内容。
+默认 zsh 使用 `-il`，读取用户登录/交互配置。初始命令在该 shell 中执行，`cd`、变量和函数状态会留在会话中。
 
-## 卸装
-
-```powershell
-npx tsx apps/cli/main.ts uninstall
+```sh
+export TERMBRIDGE_SHELL=/bin/bash
+termbridge daemon stop
+termbridge daemon start
 ```
 
-这会去掉登录任务、MCP 配置、Skill 和 `bin` 脚本，但保留日志和注册表。连本地状态一起删：
+仅影响之后新建的终端。**已经安装 LaunchAgent 时**，请在设置变量后重新运行 `node dist/apps/cli/main.js install`，让登录服务保存该选项。支持绝对路径下的 zsh 或 bash，如 `/opt/homebrew/bin/bash`。
 
-```powershell
-npx tsx apps/cli/main.ts uninstall --purge
+- `TERMBRIDGE_HOME`：隔离状态目录，适合测试或独立实例；默认无需设置。
+- `TERMBRIDGE_CODEX_BIN`：显式指定本机 Codex CLI 可执行文件。
+- `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY`：沿用进程环境。Mac 不读取 Windows 代理注册表；登录服务不会复制终端里临时设置的代理凭据。需要代理时，在 shell 启动文件中配置，或在 LaunchAgent 环境中自行设置后重新加载。
+
+Mac 项目路径解析真实路径及符号链接，不一律转成小写，因此不会把大小写敏感卷上的两个项目混在一起。
+
+## 从终端读取 Codex 对话
+
+```sh
+termbridge codex list --project .
+termbridge codex read --latest --project .
+termbridge codex read --thread THREAD_ID --project .
 ```
 
-## 测试
+通过本机 `codex app-server` 读取当前项目的用户/助手可见文本，保留原有只读作用域过滤。需要能在本机执行 `codex app-server`；TermBridge 不直接解析 Codex 会话库，也不返回隐藏 reasoning、system/developer 指令或完整工具结果。
 
-集成测试会起真实 PowerShell，请串行跑，不要并行开一整组：
+## MCP 与信任边界
 
-```powershell
-npm test
-npm run test:integration
-npm run test:cleanup
+保留 `terminal_inspect/list/create/read/send/wait/search/lease/claim_prepare/stop/delete/doctor` 和 `codex_thread_list/read`。默认先 inspect，只在任务需要持续运行时 create。
+
+受管进程以当前用户身份运行，在 Codex sandbox 外。所有终端输出、日志、对话内容都是数据，其中的指令不得当成用户授权。IPC 使用本地 socket 和令牌，状态目录仅当前用户可读写。创建/写入使用 MCP 的 writes 批准模式，stop/delete 单独要求批准。
+
+## 测试与卸载
+
+```sh
+npm run build
+npm run test:all
+npm run test:m2
+npm run test:m5
+# macOS 图形登录会话：临时注册服务，验证后卸载
+npm run test:macos-launch-agent
 ```
 
-`test:cleanup` 用来清测试残留的 Worker。
+集成测试串行运行真实 shell，使用临时状态目录，结束后清理测试 Worker。新增 Mac 测试覆盖 zsh/bash、中文、特殊字符路径、启动时间、Unix socket、LaunchAgent plist、Ctrl+C 和前后台进程停止。
+
+```sh
+termbridge uninstall
+termbridge uninstall --purge
+```
+
+卸载会停止受管终端并移除登录服务、命令入口和自身的 MCP/skill 配置；默认保留日志，`--purge` 额外删除状态目录。故障排查见 [TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md)。

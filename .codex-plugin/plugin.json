@@ -6,6 +6,9 @@
   "keywords": [
     "terminal",
     "mcp",
+    "macos",
+    "zsh",
+    "bash",
     "powershell"
   ],
   "skills": "./skills/",
@@ -13,7 +16,7 @@
   "interface": {
     "displayName": "TermBridge",
     "shortDescription": "Cross-chat persistent terminals",
-    "longDescription": "Keeps PowerShell sessions alive across Codex chats. The plugin bundles the TermBridge skill and a local STDIO MCP server. Terminals run outside the Codex sandbox.",
+    "longDescription": "Keeps zsh/bash sessions on macOS and PowerShell sessions on Windows alive across Codex chats. The plugin bundles the TermBridge skill and a local STDIO MCP server. Terminals run outside the Codex sandbox.",
     "category": "Productivity",
     "capabilities": [
       "Read",

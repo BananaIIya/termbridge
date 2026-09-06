@@ -47,6 +47,7 @@ import {
   isNativeTerminalId,
   listNativeTerminalsAsync,
   matchesNativeProject,
+  nativeDiscoveryEnabled,
   nativeHistoryLines,
   nativeRecentText,
   nativeScreen,
@@ -60,7 +61,7 @@ import {
   formatTranscript,
   TRANSCRIPT_MAX_CHARS
 } from "../../packages/session-transcript/index.js";
-import { killProcessTreeIfStarted, processMatchesStart } from "../../packages/windows-process/index.js";
+import { killProcessTreeIfStarted, processMatchesStart, refreshStartTimes } from "../../packages/process-control/index.js";
 import { WorkerClient } from "./worker-client.js";
 import { killProcessIfAlive, spawnWorkerProcess, waitForWorker } from "./worker-spawn.js";
 import { Registry, type TerminalRow } from "./registry.js";
@@ -141,6 +142,7 @@ export function managedTerminalInScope(
 export class SessionManager {
   private readonly live = new Map<string, LiveSession>();
   private readonly attachListeners = new Map<string, Set<AttachListener>>();
+  private readonly outputWaiters = new Map<string, Set<() => void>>();
   private readonly leases = new Map<string, Lease>();
   private readonly claims = new Map<string, PendingClaim>();
   private readonly creates = new Map<string, Promise<ToolResult<{ terminal?: TerminalSummary; reused?: boolean }>>>();
@@ -154,7 +156,8 @@ export class SessionManager {
   /** Single writer for terminal lifecycle state: validated, CAS-guarded, logged. */
   private readonly states: TerminalStateMachine;
   private readonly heartbeat: NodeJS.Timeout;
-  private readonly nativeRetain: NodeJS.Timeout;
+  /** Null wherever native console capture cannot run (everything but Windows). */
+  private readonly nativeRetain: NodeJS.Timeout | null;
   private beating = false;
 
   constructor(private readonly registry: Registry) {
@@ -162,11 +165,17 @@ export class SessionManager {
     this.states = new TerminalStateMachine(registry);
     this.heartbeat = setInterval(() => void this.beat(), HEARTBEAT_MS);
     this.heartbeat.unref();
-    void retainNativeHistoryAsync();
-    this.nativeRetain = setInterval(() => {
+    if (nativeDiscoveryEnabled()) {
       void retainNativeHistoryAsync();
-    }, NATIVE_RETAIN_MS);
-    this.nativeRetain.unref();
+      this.nativeRetain = setInterval(() => {
+        void retainNativeHistoryAsync();
+      }, NATIVE_RETAIN_MS);
+      this.nativeRetain.unref();
+    } else {
+      // retainNativeHistoryAsync() returns immediately on macOS and Linux, so the
+      // timer would only ever wake the daemon to do nothing.
+      this.nativeRetain = null;
+    }
   }
 
   async recover(): Promise<number> {
@@ -189,6 +198,7 @@ export class SessionManager {
     command?: string;
     cols?: number;
     rows?: string | number;
+    keepAwake?: boolean;
     clientId?: string;
   }): Promise<ToolResult<{ terminal?: TerminalSummary; reused?: boolean }>> {
     const project = normalizePath(input.projectRoot);
@@ -245,9 +255,9 @@ export class SessionManager {
     if (!resolved.ok) return resolved;
     if (!resolved.id) return failResult(ReasonCode.NOT_FOUND, "Unknown terminal");
     if (isNativeTerminalId(resolved.id)) {
-      const native = await findNativeTerminalAsync({ id: resolved.id, refresh: true });
+      const native = await findNativeTerminalAsync({ id: resolved.id, projectRoot: input.projectRoot, refresh: true });
       if (!native) return failResult(ReasonCode.NOT_FOUND, "Codex native terminal is no longer running");
-      return this.inspectNative(native);
+      return this.inspectNative(native, input.projectRoot);
     }
     const row = this.registry.get(resolved.id)!;
     if ((row.status === TerminalStatus.RUNNING || row.status === TerminalStatus.DETACHED) && !this.live.has(row.id)) {
@@ -262,6 +272,8 @@ export class SessionManager {
     let oldestSeq = row.oldest_seq;
     let encoding = live?.encoding ?? "utf-8";
     let shell = live?.shellKind ?? row.shell;
+    // Only a live worker can be holding an idle-sleep assertion.
+    let keepAwake = false;
     if (live) {
       try {
         const remote = await live.worker.request<{
@@ -276,6 +288,7 @@ export class SessionManager {
           recent_output_plain: string;
           pid?: number;
           last_output_at?: number | null;
+          keep_awake?: boolean;
         }>("inspect");
         screen = remote.screen;
         recent = remote.recent_output;
@@ -285,6 +298,7 @@ export class SessionManager {
         oldestSeq = remote.oldest_seq;
         encoding = remote.encoding;
         shell = remote.shell;
+        keepAwake = remote.keep_awake === true;
         // Use the worker's real last-output timestamp; a successful inspect is not
         // itself terminal activity.
         const grew = latestSeq > row.latest_seq;
@@ -305,6 +319,7 @@ export class SessionManager {
       const disk = OutputStore.open(row.id, row.generation);
       recent = disk ? disk.recentText(8 * 1024) : "";
       latestSeq = disk?.latestSeq ?? row.latest_seq;
+      durableSeq = latestSeq;
       oldestSeq = disk?.oldestSeq ?? row.oldest_seq;
     }
     const generation = row.generation;
@@ -314,6 +329,8 @@ export class SessionManager {
     const payload = {
       terminal: this.toSummary(fresh, reachable),
       screen,
+      screen_seq: screen?.version ?? 0,
+      screen_stale: (screen?.version ?? 0) < durableSeq,
       recent_output: recent,
       recent_output_plain: stripAnsi(recent),
       generation,
@@ -324,6 +341,7 @@ export class SessionManager {
       next_cursor: cursor,
       encoding,
       shell,
+      keep_awake: keepAwake,
       last_command: this.registry.lastCommand(row.id, generation),
       lease: this.leaseInfo(row.id)
     };
@@ -362,6 +380,7 @@ export class SessionManager {
     projectRoot?: string;
     maxBytes?: number;
     maxLines?: number;
+    timeoutMs?: number;
     format?: OutputFormat;
   }): Promise<ToolResult<Record<string, unknown>>> {
     const parsed = decodeCursor(input.cursor);
@@ -371,7 +390,7 @@ export class SessionManager {
     const denied = await this.rejectIfOutOfScope(parsed.terminalId, input.projectRoot);
     if (denied) return denied;
     if (isNativeTerminalId(parsed.terminalId)) {
-      const native = await findNativeTerminalAsync({ id: parsed.terminalId, refresh: true });
+      const native = await findNativeTerminalAsync({ id: parsed.terminalId, projectRoot: input.projectRoot ?? process.cwd(), refresh: true });
       if (!native) return failResult(ReasonCode.NOT_FOUND, "Codex native terminal is no longer running");
       return this.readNative(native, input.format ?? "plain", parsed.nextSeq);
     }
@@ -393,14 +412,18 @@ export class SessionManager {
         const remote = await live.worker.request<{
           events?: Array<{ seq: number; ts: number; b64: string }>;
           nextSeq: number;
+          nextOffset?: number;
+          requiredBytes?: number;
           truncated: boolean;
           gap: boolean;
           oldestSeq: number;
           latestSeq: number;
-        }>("read", { from_seq: parsed.nextSeq, max_bytes: maxBytes, max_lines: maxLines });
+        }>("read", { from_seq: parsed.nextSeq, from_offset: parsed.byteOffset, max_bytes: maxBytes, max_lines: maxLines }, input.timeoutMs);
         return this.formatRead(row, input.format ?? "plain", {
           events: (remote.events ?? []).map((event) => ({ seq: event.seq, ts: event.ts, bytes: Buffer.from(event.b64, "base64") })),
           nextSeq: remote.nextSeq,
+          nextOffset: remote.nextOffset,
+          requiredBytes: remote.requiredBytes,
           truncated: remote.truncated,
           gap: remote.gap,
           oldestSeq: remote.oldestSeq,
@@ -420,7 +443,7 @@ export class SessionManager {
     return this.formatRead(
       row,
       input.format ?? "plain",
-      store.read({ fromSeq: parsed.nextSeq, maxBytes, maxLines })
+      store.read({ fromSeq: parsed.nextSeq, fromOffset: parsed.byteOffset, maxBytes, maxLines })
     );
   }
 
@@ -452,7 +475,7 @@ export class SessionManager {
     try {
       await this.writeLive(input.id, input.text, Boolean(input.submit));
     } catch (error) {
-      return failResult(ReasonCode.WORKER_UNREACHABLE, error instanceof Error ? error.message : "Worker write failed");
+      return failResult(error instanceof Error && "code" in error && error.code === ReasonCode.INPUT_UNCONFIRMED ? ReasonCode.INPUT_UNCONFIRMED : ReasonCode.WORKER_UNREACHABLE, error instanceof Error ? error.message : "Worker write failed");
     }
     this.registry.audit({
       clientId: input.clientId,
@@ -544,10 +567,10 @@ export class SessionManager {
     try {
       this.states.markAttached(input.id);
       this.registry.audit({ clientId: input.clientId, terminalId: input.id, action: "attach", resultCode: ReasonCode.OK });
-      const remote = await live.worker.request<{ latest_seq: number; screen: ScreenSnapshot }>("inspect");
+      const remote = await live.worker.request<{ latest_seq: number; screen_seq?: number; screen: ScreenSnapshot }>("inspect", { wait_for_screen: true });
       return okResult(
         {
-          cursor: encodeCursor({ terminalId: row.id, generation: row.generation, nextSeq: remote.latest_seq + 1 }),
+          cursor: encodeCursor({ terminalId: row.id, generation: row.generation, nextSeq: (remote.screen_seq ?? remote.latest_seq) + 1 }),
           screen: remote.screen,
           attach_count: live.attachCount
         },
@@ -715,7 +738,7 @@ export class SessionManager {
       const found = await this.resolve({ id: input.id, name: input.name, projectRoot: input.projectRoot });
       if (!found.ok || !found.id) return found;
       if (isNativeTerminalId(found.id)) {
-        const native = await findNativeTerminalAsync({ id: found.id, refresh: true });
+        const native = await findNativeTerminalAsync({ id: found.id, projectRoot: input.projectRoot, refresh: true });
         if (!native) return failResult(ReasonCode.NOT_FOUND, "Codex native terminal is no longer running");
         // fromSeq 0 = no baseline yet: the first sample becomes the baseline so wait
         // matches only output produced after the call, never the existing screen.
@@ -738,7 +761,7 @@ export class SessionManager {
       });
     }
     const timeout = Math.max(200, Math.min(MAX_WAIT_MS, input.timeoutMs ?? 5000));
-    let matcher: ((text: string) => boolean) | null = null;
+    let matcher: ((text: string) => boolean | Promise<boolean>) | null = null;
     if (input.pattern) {
       if (input.regex) {
         try {
@@ -754,117 +777,35 @@ export class SessionManager {
     const overlap = Math.max(256, input.pattern ? Math.min(4096, input.pattern.length * 4) : 256);
     let tail = "";
     let fromSeq = resolved.nextSeq;
-    const feed = (text: string): boolean => {
+    let fromOffset = "byteOffset" in resolved ? Number(resolved.byteOffset ?? 0) : 0;
+    const feed = async (text: string): Promise<boolean> => {
       if (!text) return false;
       const combined = tail + text;
-      if (!matcher || matcher(combined)) return true;
+      if (!matcher || await matcher(combined)) return true;
       tail = combined.slice(-overlap);
       return false;
     };
 
-    const first = await this.read({
-      cursor: encodeCursor({ terminalId: row.id, generation: row.generation, nextSeq: fromSeq }),
-      maxBytes: 64 * 1024,
-      maxLines: 2000,
-      format: "ansi"
-    });
-    if (!first.ok && first.code === ReasonCode.GENERATION_MISMATCH) {
-      return failResult(ReasonCode.GENERATION_MISMATCH, "Terminal generation changed while waiting", {
-        next_cursor: first.next_cursor
-      });
-    }
-    if (!first.ok && first.code === ReasonCode.OUTPUT_GAP) {
-      const next = decodeCursor(String(first.next_cursor || first.oldest_available_cursor || ""));
-      if (next) fromSeq = next.nextSeq;
-    } else if (first.ok) {
-      const next = decodeCursor(String(first.next_cursor || ""));
-      if (next) fromSeq = next.nextSeq;
-      if (typeof first.content === "string" && first.content.length && feed(first.content)) {
-        return okResult({
-          matched: true,
-          reason: matcher ? "pattern" : "output",
-          content: stripAnsi(first.content).slice(0, 4000),
-          next_cursor: first.next_cursor
-        });
+    const deadline = Date.now() + timeout;
+    while (Date.now() < deadline) {
+      const cursor = encodeCursor({ terminalId: row.id, generation: row.generation, nextSeq: fromSeq, byteOffset: fromOffset });
+      const read = await this.read({ cursor, projectRoot: input.projectRoot, maxBytes: 64 * 1024, maxLines: 2000, format: "ansi", timeoutMs: Math.max(1, deadline - Date.now()) });
+      const next = decodeCursor(String(read.next_cursor || ""));
+      const advanced = next && (next.nextSeq > fromSeq || (next.nextSeq === fromSeq && (next.byteOffset ?? 0) > fromOffset));
+      if (next) { fromSeq = next.nextSeq; fromOffset = next.byteOffset ?? 0; }
+      if (!read.ok && read.code !== ReasonCode.OUTPUT_GAP) return read;
+      if (read.ok && typeof read.content === "string" && await feed(read.content)) {
+        return okResult({ matched: true, reason: matcher ? "pattern" : "output", content: stripAnsi(read.content).slice(0, 4000), next_cursor: read.next_cursor });
       }
+      if (advanced && (read.truncated || read.code === ReasonCode.OUTPUT_GAP)) continue;
+      const latest = this.registry.get(row.id);
+      if (input.exit && latest?.status === TerminalStatus.EXITED) {
+        return okResult({ matched: true, reason: "exit", exit_code: latest.exit_code, next_cursor: encodeCursor({ terminalId: row.id, generation: row.generation, nextSeq: fromSeq, byteOffset: fromOffset }) });
+      }
+      await this.waitForOutput(row.id, fromSeq, Math.min(400, Math.max(0, deadline - Date.now())));
     }
-    if (input.exit && this.registry.get(row.id)?.status === TerminalStatus.EXITED) {
-      return okResult({
-        matched: true,
-        reason: "exit",
-        exit_code: this.registry.get(row.id)?.exit_code ?? null,
-        next_cursor: encodeCursor({ terminalId: row.id, generation: row.generation, nextSeq: fromSeq })
-      });
-    }
-
-    if (!this.live.has(row.id)) await this.reconnect(row);
-    if (!this.live.has(row.id)) {
-      return this.waitByPolling(row, fromSeq, matcher, input.exit, timeout, feed);
-    }
-
-    return new Promise((resolve) => {
-      let done = false;
-      const finish = (result: ToolResult<Record<string, unknown>>) => {
-        if (done) return;
-        done = true;
-        clearTimeout(timer);
-        this.removeListener(row.id, listener);
-        resolve(result);
-      };
-      const listener: AttachListener = (event) => {
-        if (event.type === "exit" && input.exit) {
-          finish(
-            okResult({
-              matched: true,
-              reason: "exit",
-              exit_code: event.exitCode ?? null,
-              next_cursor: encodeCursor({ terminalId: row.id, generation: row.generation, nextSeq: fromSeq })
-            })
-          );
-          return;
-        }
-        if (event.type === "output" && typeof event.data === "string") {
-          if (event.seq) fromSeq = Math.max(fromSeq, event.seq + 1);
-          if (feed(event.data)) {
-            finish(
-              okResult({
-                matched: true,
-                reason: matcher ? "pattern" : "output",
-                content: stripAnsi(event.data).slice(0, 4000),
-                next_cursor: encodeCursor({ terminalId: row.id, generation: row.generation, nextSeq: fromSeq })
-              })
-            );
-          }
-        }
-      };
-      this.addListener(row.id, listener);
-      const timer = setTimeout(() => {
-        finish(
-          failResult(ReasonCode.WAIT_TIMEOUT, "Timed out waiting for terminal event", {
-            next_cursor: encodeCursor({ terminalId: row.id, generation: row.generation, nextSeq: fromSeq })
-          })
-        );
-      }, timeout);
-      void this.read({
-        cursor: encodeCursor({ terminalId: row.id, generation: row.generation, nextSeq: fromSeq }),
-        maxBytes: 64 * 1024,
-        maxLines: 2000,
-        format: "ansi"
-      }).then((gap) => {
-        if (done || !gap.ok || typeof gap.content !== "string" || !gap.content.length) return;
-        const next = decodeCursor(String(gap.next_cursor || ""));
-        if (next) fromSeq = next.nextSeq;
-        if (feed(gap.content)) {
-          finish(
-            okResult({
-              matched: true,
-              reason: matcher ? "pattern" : "output",
-              content: stripAnsi(gap.content).slice(0, 4000),
-              next_cursor: gap.next_cursor
-            })
-          );
-        }
-      });
+    return failResult(ReasonCode.WAIT_TIMEOUT, "Timed out waiting for terminal event", {
+      next_cursor: encodeCursor({ terminalId: row.id, generation: row.generation, nextSeq: fromSeq, byteOffset: fromOffset })
     });
   }
 
@@ -872,9 +813,10 @@ export class SessionManager {
     const resolved = await this.resolve({ id: input.id, name: input.name, projectRoot: input.projectRoot });
     if (!resolved.ok || !resolved.id) return resolved;
     if (isNativeTerminalId(resolved.id)) {
-      const native = await findNativeTerminalAsync({ id: resolved.id, refresh: true });
+      const native = await findNativeTerminalAsync({ id: resolved.id, projectRoot: input.projectRoot, refresh: true });
       if (!native) return failResult(ReasonCode.NOT_FOUND, "Codex native terminal is no longer running");
       const transcript = findTranscriptForNative({
+        projectRoot: input.projectRoot,
         name: native.name,
         childName: native.child_name,
         cwd: native.cwd,
@@ -885,7 +827,7 @@ export class SessionManager {
         : nativeHistoryLines(native);
       const hits: Array<{ line: number; text: string }> = [];
       const maxHits = clampSearchHits(input.maxHits);
-      let matcher: (text: string) => boolean = (text) => text.includes(input.query);
+      let matcher: (text: string) => boolean | Promise<boolean> = (text) => text.includes(input.query);
       if (input.regex) {
         try {
           const re = compileUserRegex(input.query);
@@ -895,7 +837,7 @@ export class SessionManager {
         }
       }
       for (let i = 0; i < lines.length && hits.length < maxHits; i += 1) {
-        if (matcher(lines[i]!)) hits.push({ line: i + 1, text: lines[i]! });
+        if (await matcher(lines[i]!)) hits.push({ line: i + 1, text: lines[i]! });
       }
       return okResult(
         { hits, count: hits.length, source: "codex_native", transcript: Boolean(transcript) },
@@ -903,24 +845,20 @@ export class SessionManager {
       );
     }
     const row = this.registry.get(resolved.id)!;
-    let matcher: ((text: string) => boolean) | undefined;
     if (input.regex) {
-      try {
-        const re = compileUserRegex(input.query);
-        matcher = (text) => re.test(text);
-      } catch (error) {
-        return failResult(ReasonCode.INVALID_NAME, error instanceof Error ? error.message : "Invalid regular expression");
-      }
+      try { compileUserRegex(input.query); }
+      catch (error) { return failResult(ReasonCode.INVALID_NAME, error instanceof Error ? error.message : "Invalid regular expression"); }
     }
     const maxHits = clampSearchHits(input.maxHits);
     const live = this.live.get(row.id);
     if (live) {
       try {
-        const remote = await live.worker.request<{ hits?: unknown[] }>("search", {
+        const remote = await live.worker.request<{ ok?: boolean; hits?: unknown[]; message?: string }>("search", {
           query: input.query,
           regex: Boolean(input.regex),
           max_hits: maxHits
         });
+        if (remote.ok === false) return failResult(ReasonCode.SEARCH_FAILED, remote.message || "Search failed");
         const hits = remote.hits ?? [];
         return okResult({ hits, count: hits.length }, hits.length ? "Matches found" : "No matches");
       } catch {
@@ -929,8 +867,12 @@ export class SessionManager {
     }
     const store = OutputStore.open(row.id, row.generation);
     if (!store) return failResult(ReasonCode.NOT_FOUND, "No retained output to search");
-    const hits = store.search({ query: input.query, regex: input.regex, maxHits, matcher });
-    return okResult({ hits, count: hits.length }, hits.length ? "Matches found" : "No matches");
+    try {
+      const hits = await store.search({ query: input.query, regex: input.regex, maxHits });
+      return okResult({ hits, count: hits.length }, hits.length ? "Matches found" : "No matches");
+    } catch (error) {
+      return failResult(ReasonCode.SEARCH_FAILED, error instanceof Error ? error.message : "Search failed");
+    }
   }
 
   prepareClaim(input: {
@@ -1109,7 +1051,7 @@ export class SessionManager {
 
   async disposeAll(): Promise<void> {
     clearInterval(this.heartbeat);
-    clearInterval(this.nativeRetain);
+    if (this.nativeRetain) clearInterval(this.nativeRetain);
     this.flushSeqUpdates();
     await this.killAllWorkers();
   }
@@ -1119,10 +1061,7 @@ export class SessionManager {
     return sweepRetention({
       maxDiskBytes: this.config.retention.max_disk_mb_total * 1024 * 1024,
       maxAgeMs: this.config.retention.max_age_days * 24 * 60 * 60 * 1000,
-      protectDirs: this.liveIds().map((id) => {
-        const row = this.registry.get(id);
-        return row ? logDirFor(id, row.generation) : "";
-      }).filter(Boolean)
+      protectDirs: listWorkerMetas().filter((meta) => processExists(meta.pid)).map((meta) => logDirFor(meta.id, meta.generation))
     });
   }
 
@@ -1134,6 +1073,7 @@ export class SessionManager {
       command?: string;
       cols?: number;
       rows?: string | number;
+      keepAwake?: boolean;
       clientId?: string;
     },
     project = normalizePath(input.projectRoot)
@@ -1154,26 +1094,16 @@ export class SessionManager {
     const existing = this.registry.findByName(project.key, input.name);
     if (existing && (existing.status === TerminalStatus.RUNNING || existing.status === TerminalStatus.DETACHED)) {
       if (!this.live.has(existing.id)) await this.reconnect(existing);
-      const live = this.live.get(existing.id);
-      if (live) {
-        return okResult(
-          { terminal: this.toSummary(existing, true), reused: true },
-          "Reusing running terminal with the same name"
-        );
-      }
+      const reused = await this.reuseLive(existing, input.keepAwake);
+      if (reused) return reused;
     }
-    if (existing && existing.status !== TerminalStatus.DELETED) {
-      await this.shutdownWorker(existing.id);
-      return this.respawn(existing, cwd.display, input);
-    }
-
-    // Respawn above reuses the existing registry slot; only genuinely new terminals
-    // count against the cap. Increment the reservation *before* reading active
-    // count so two concurrent creates cannot both pass the same snapshot.
+    // A stopped/lost terminal consumes a new active slot on respawn. An
+    // unreachable active row already counts, so exclude only that same slot.
+    const replacesActive = existing && this.registry.listActive().some((row) => row.id === existing.id);
     if (
       !tryReserveCreateSlot(
         this.createSlots,
-        this.registry.listActive().length,
+        this.registry.listActive().length - (replacesActive ? 1 : 0),
         this.config.terminal.max_total
       )
     ) {
@@ -1188,11 +1118,20 @@ export class SessionManager {
       );
     }
 
+    if (existing && existing.status !== TerminalStatus.DELETED) {
+      try {
+        await this.shutdownWorker(existing.id);
+        return await this.respawn(existing, cwd.display, input);
+      } finally {
+        this.createSlots.creating -= 1;
+      }
+    }
+
     const cols = clampPositiveInt(input.cols ?? this.config.terminal.default_cols, this.config.terminal.default_cols, 400, 20);
     const rows = clampPositiveInt(input.rows ?? this.config.terminal.default_rows, this.config.terminal.default_rows, 120, 5);
     const id = randomUUID();
     try {
-      const spawnedPid = spawnWorkerProcess({ id, generation: 1, cwd: cwd.display, cols, rows, command: input.command });
+      const spawnedPid = spawnWorkerProcess({ id, generation: 1, cwd: cwd.display, cols, rows, command: input.command, keepAwake: input.keepAwake });
       let meta;
       try {
         meta = await waitForWorker(id, 20000, 1);
@@ -1209,7 +1148,7 @@ export class SessionManager {
         worktree_root: git.worktreeRoot,
         git_common_dir: git.gitCommonDir,
         name: input.name,
-        shell: "powershell",
+        shell: meta.shellKind,
         cwd: cwd.display,
         status: TerminalStatus.RUNNING,
         generation: 1,
@@ -1230,10 +1169,8 @@ export class SessionManager {
         const again = this.registry.findByName(project.key, input.name);
         if (again) {
           if (!this.live.has(again.id)) await this.reconnect(again);
-          const live = this.live.get(again.id);
-          if (live) {
-            return okResult({ terminal: this.toSummary(again, true), reused: true }, "Reusing running terminal with the same name");
-          }
+          const reused = await this.reuseLive(again, input.keepAwake);
+          if (reused) return reused;
         }
         return failResult(ReasonCode.NAME_IN_USE, "A managed terminal with this name already exists");
       }
@@ -1245,64 +1182,10 @@ export class SessionManager {
     }
   }
 
-  private async waitByPolling(
-    row: TerminalRow,
-    fromSeq: number,
-    matcher: ((text: string) => boolean) | null,
-    exit: boolean | undefined,
-    timeout: number,
-    feed: (text: string) => boolean
-  ): Promise<ToolResult<Record<string, unknown>>> {
-    const deadline = Date.now() + timeout;
-    let seq = fromSeq;
-    const store = OutputStore.open(row.id, row.generation);
-    while (Date.now() < deadline) {
-      const latest = this.registry.get(row.id);
-      if (exit && latest?.status === TerminalStatus.EXITED) {
-        return okResult({
-          matched: true,
-          reason: "exit",
-          exit_code: latest.exit_code,
-          next_cursor: encodeCursor({ terminalId: row.id, generation: row.generation, nextSeq: seq })
-        });
-      }
-      if (store) {
-        // The worker may still be appending to disk while its pipe is down; without
-        // this refresh the polling store would never see newer segments.
-        store.refreshIndex();
-        const read = this.formatRead(
-          row,
-          "ansi",
-          store.read({
-            fromSeq: seq,
-            maxBytes: clampReadBytes(64 * 1024),
-            maxLines: clampReadLines(2000)
-          })
-        );
-        if (read.ok && typeof read.content === "string" && read.content.length) {
-          const next = decodeCursor(String(read.next_cursor || ""));
-          if (next) seq = next.nextSeq;
-          if (feed(read.content)) {
-            return okResult({
-              matched: true,
-              reason: matcher ? "pattern" : "output",
-              content: stripAnsi(read.content).slice(0, 4000),
-              next_cursor: read.next_cursor
-            });
-          }
-        }
-      }
-      await sleep(400);
-    }
-    return failResult(ReasonCode.WAIT_TIMEOUT, "Timed out waiting for terminal event", {
-      next_cursor: encodeCursor({ terminalId: row.id, generation: row.generation, nextSeq: seq })
-    });
-  }
-
   private formatRead(
     row: TerminalRow,
     format: OutputFormat,
-    slice: { events: Array<{ seq: number; ts: number; bytes: Buffer }>; nextSeq: number; truncated: boolean; gap: boolean; oldestSeq: number; latestSeq: number }
+    slice: { events: Array<{ seq: number; ts: number; bytes: Buffer }>; nextSeq: number; nextOffset?: number; requiredBytes?: number; truncated: boolean; gap: boolean; oldestSeq: number; latestSeq: number }
   ): ToolResult<Record<string, unknown>> {
     if (slice.gap) {
       return failResult(ReasonCode.OUTPUT_GAP, "Requested cursor is older than retained output", {
@@ -1313,6 +1196,10 @@ export class SessionManager {
         latest_seq: slice.latestSeq
       });
     }
+    if (slice.requiredBytes) return failResult(ReasonCode.READ_LIMIT_TOO_SMALL, "max_bytes cannot hold the next UTF-8 character", {
+      required_bytes: slice.requiredBytes,
+      next_cursor: encodeCursor({ terminalId: row.id, generation: row.generation, nextSeq: slice.nextSeq, byteOffset: slice.nextOffset })
+    });
     const raw = Buffer.concat(slice.events.map((event) => event.bytes)).toString("utf8");
     let content = raw;
     if (format === "plain") content = stripAnsi(raw);
@@ -1327,7 +1214,7 @@ export class SessionManager {
       content,
       format,
       truncated: slice.truncated,
-      next_cursor: encodeCursor({ terminalId: row.id, generation: row.generation, nextSeq: slice.nextSeq }),
+      next_cursor: encodeCursor({ terminalId: row.id, generation: row.generation, nextSeq: slice.nextSeq, byteOffset: slice.nextOffset }),
       generation: row.generation,
       latest_seq: slice.latestSeq,
       oldest_seq: slice.oldestSeq
@@ -1335,20 +1222,23 @@ export class SessionManager {
   }
 
   private async writeLive(id: string, text: string, submit: boolean): Promise<void> {
-    let live = this.live.get(id);
+    const live = this.live.get(id);
     if (!live) throw new Error("worker is not attached");
+    let result: { ok?: boolean; message?: string };
     try {
-      await live.worker.request("send", { text, submit });
+      result = await live.worker.request("send", { text, submit });
     } catch {
-      // A failed write is not proof the worker died; reconnect before giving up and
-      // never kill a live PTY from here.
-      await this.handleConnectionLost(id);
-      live = this.live.get(id);
-      if (live) {
-        await live.worker.request("send", { text, submit });
-        return;
-      }
-      throw new Error("Worker write failed");
+      // Lost acknowledgements cannot distinguish an unexecuted input from one
+      // already delivered to the PTY. Reconnect for future calls, never replay.
+      void this.handleConnectionLost(id);
+      throw Object.assign(new Error("Input may have executed; acknowledgement was lost. Inspect output before retrying."), { code: ReasonCode.INPUT_UNCONFIRMED });
+    }
+    if (result.ok === false) throw new Error(result.message || "Worker rejected input");
+  }
+
+  releaseClient(clientId: string): void {
+    for (const [id, lease] of this.leases) {
+      if (lease.clientId === clientId) this.leases.delete(id);
     }
   }
 
@@ -1388,10 +1278,35 @@ export class SessionManager {
     return { holder: lease.clientId, until: lease.until };
   }
 
+  /** Reuse used to return before spawn, so keep_awake never reached the worker.
+   *  Null means the worker is gone and the caller should spawn.
+   *
+   *  An undefined keepAwake leaves the worker's assertion exactly as it is: a
+   *  caller that reuses a terminal just to get a handle must not silently drop
+   *  the assertion someone else asked for. */
+  private async reuseLive(
+    row: TerminalRow,
+    keepAwake: boolean | undefined
+  ): Promise<ToolResult<{ terminal?: TerminalSummary; reused?: boolean }> | null> {
+    if (!this.live.has(row.id)) return null;
+    if (keepAwake !== undefined) {
+      try {
+        await this.live.get(row.id)!.worker.request("set_keep_awake", { keep_awake: keepAwake });
+      } catch {
+        await this.handleConnectionLost(row.id);
+      }
+    }
+    if (!this.live.has(row.id)) return null;
+    return okResult(
+      { terminal: this.toSummary(this.registry.get(row.id) ?? row, true), reused: true },
+      "Reusing running terminal with the same name"
+    );
+  }
+
   private async respawn(
     existing: TerminalRow,
     cwd: string,
-    input: { command?: string; cols?: number; rows?: string | number; clientId?: string }
+    input: { command?: string; cols?: number; rows?: string | number; keepAwake?: boolean; clientId?: string }
   ): Promise<ToolResult<{ terminal?: TerminalSummary; reused?: boolean }>> {
     const cols = clampPositiveInt(input.cols ?? this.config.terminal.default_cols, this.config.terminal.default_cols, 400, 20);
     const rows = clampPositiveInt(input.rows ?? this.config.terminal.default_rows, this.config.terminal.default_rows, 120, 5);
@@ -1399,7 +1314,7 @@ export class SessionManager {
     this.respawning.add(existing.id);
     let meta;
     try {
-      const spawnedPid = spawnWorkerProcess({ id: existing.id, generation, cwd, cols, rows, command: input.command });
+      const spawnedPid = spawnWorkerProcess({ id: existing.id, generation, cwd, cols, rows, command: input.command, keepAwake: input.keepAwake });
       try {
         meta = await waitForWorker(existing.id, 20000, generation);
       } catch (error) {
@@ -1413,6 +1328,7 @@ export class SessionManager {
     this.registry.update(existing.id, {
       status: TerminalStatus.RUNNING,
       generation,
+      shell: meta.shellKind,
       pid: meta.ptyPid,
       pid_started_at: meta.ptyStartedAt,
       worker_pid: meta.pid,
@@ -1521,6 +1437,10 @@ export class SessionManager {
       bodySubscribed: false
     });
     if ((this.attachListeners.get(row.id)?.size ?? 0) > 0) this.ensureBodySubscribed(row.id);
+    // Output can precede the initial connection or arrive during its handshake.
+    // Read the watermark after installing notification handlers to close that gap.
+    const watermark = await worker.request<{ durable_seq?: number }>("ping");
+    if (watermark.durable_seq) this.noteOutput(row.id, watermark.durable_seq);
   }
 
   private workerProcessAlive(id: string): boolean {
@@ -1586,6 +1506,10 @@ export class SessionManager {
       // ignore
     }
     const pid = live?.workerPid ?? meta?.pid;
+    if (live && pid) {
+      const deadline = Date.now() + 1800;
+      while (processExists(pid) && Date.now() < deadline) await sleep(25);
+    }
     if (pid) killProcessTreeIfStarted(pid, live?.workerStartedAt ?? meta?.startedAt ?? null);
     if (row?.pid) killProcessTreeIfStarted(row.pid, row.pid_started_at);
     if (meta?.ptyPid) killProcessTreeIfStarted(meta.ptyPid, meta.ptyStartedAt);
@@ -1594,6 +1518,7 @@ export class SessionManager {
   }
 
   private noteOutput(id: string, seq: number): void {
+    this.wakeOutputWaiters(id);
     const current = this.pendingSeq.get(id);
     if (current) {
       current.seq = Math.max(current.seq, seq);
@@ -1619,6 +1544,29 @@ export class SessionManager {
 
   private flushSeqUpdates(): void {
     for (const id of [...this.pendingSeq.keys()]) this.flushSeq(id);
+  }
+
+  private wakeOutputWaiters(id: string): void {
+    for (const wake of this.outputWaiters.get(id) ?? []) wake();
+  }
+
+  private waitForOutput(id: string, fromSeq: number, ms: number): Promise<void> {
+    // Subscribe before checking the watermark so output between read and wait is not missed.
+    return new Promise((resolve) => {
+      let waiters = this.outputWaiters.get(id);
+      if (!waiters) { waiters = new Set(); this.outputWaiters.set(id, waiters); }
+      const wake = () => {
+        clearTimeout(timer);
+        waiters.delete(wake);
+        if (!waiters.size) this.outputWaiters.delete(id);
+        resolve();
+      };
+      const timer = setTimeout(wake, ms);
+      waiters.add(wake);
+      const row = this.registry.get(id);
+      const seq = Math.max(row?.latest_seq ?? 0, this.pendingSeq.get(id)?.seq ?? 0);
+      if (seq >= fromSeq || !row) wake();
+    });
   }
 
   private addListener(id: string, listener: AttachListener): void {
@@ -1662,6 +1610,7 @@ export class SessionManager {
   }
 
   private forgetLive(id: string): void {
+    this.wakeOutputWaiters(id);
     const live = this.live.get(id);
     if (live) {
       live.worker.onClose = null;
@@ -1673,6 +1622,7 @@ export class SessionManager {
   }
 
   private forgetTerminalState(id: string): void {
+    this.wakeOutputWaiters(id);
     this.leases.delete(id);
     this.flushSeq(id);
     for (const listener of this.attachListeners.get(id) ?? []) {
@@ -1690,6 +1640,10 @@ export class SessionManager {
     this.beating = true;
     try {
       const lives = [...this.live.values()];
+      // macOS has no /proc, so each beatOne liveness check would otherwise spawn
+      // its own `ps`. One process-table read warms them all; pids still inside
+      // the cache window are skipped, so a warm round costs nothing.
+      refreshStartTimes(lives.map((live) => live.workerPid));
       for (let i = 0; i < lives.length; i += HEARTBEAT_CONCURRENCY) {
         const chunk = lives.slice(i, i + HEARTBEAT_CONCURRENCY);
         await Promise.all(chunk.map((live) => this.beatOne(live)));
@@ -1833,11 +1787,11 @@ export class SessionManager {
 
   private async waitNative(
     id: string,
-    input: { pattern?: string; regex?: boolean; timeoutMs?: number },
+    input: { projectRoot: string; pattern?: string; regex?: boolean; timeoutMs?: number },
     fromSeq = 0
   ): Promise<ToolResult<Record<string, unknown>>> {
     const timeout = Math.max(200, Math.min(MAX_WAIT_MS, input.timeoutMs ?? 5000));
-    let matcher: ((text: string) => boolean) | null = null;
+    let matcher: ((text: string) => boolean | Promise<boolean>) | null = null;
     if (input.pattern) {
       if (input.regex) {
         try {
@@ -1856,13 +1810,13 @@ export class SessionManager {
     // on screens that changed after that baseline.
     let baseline = fromSeq > 0 ? fromSeq : 0;
     while (Date.now() <= deadline) {
-      const native = await findNativeTerminalAsync({ id, refresh: true });
+      const native = await findNativeTerminalAsync({ id, projectRoot: input.projectRoot, refresh: true });
       if (!native) return failResult(ReasonCode.NOT_FOUND, "Codex native terminal is no longer running");
       last = native.screen_text;
       const seq = nativeSeq(native);
       if (!baseline) baseline = seq;
       const changed = seq !== baseline;
-      if (changed && (!matcher || matcher(last))) {
+      if (changed && (!matcher || await matcher(last))) {
         return okResult({
           matched: true,
           reason: matcher ? "pattern" : "output",
@@ -1879,9 +1833,10 @@ export class SessionManager {
     });
   }
 
-  private inspectNative(native: NativeTerminal): ToolResult<Record<string, unknown>> {
+  private inspectNative(native: NativeTerminal, projectRoot: string): ToolResult<Record<string, unknown>> {
     const seq = nativeSeq(native);
     const transcript = findTranscriptForNative({
+      projectRoot,
       name: native.name,
       childName: native.child_name,
       cwd: native.cwd,

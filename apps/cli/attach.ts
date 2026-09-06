@@ -1,5 +1,22 @@
+import { replayGap } from "./attach-output.js";
 import { IpcSession } from "../../packages/ipc-client/index.js";
-import { encodeCursor } from "../../packages/protocol/index.js";
+import { decodeCursor, type JsonRpcNotification } from "../../packages/protocol/index.js";
+
+// A program inside the managed terminal (vim, htop, tmux, a TUI installer) can
+// switch the *local* emulator into the alternate screen, mouse reporting,
+// bracketed paste, application cursor keys or a restricted scroll region. Those
+// modes belong to the emulator, not to the remote PTY, so detaching has to put
+// them back or the user's own shell is left with dead arrow keys and mouse
+// escape noise. Each reset is a no-op when the mode was never enabled.
+const TERMINAL_MODE_RESET = [
+  "\u001b[?1049l", // leave the alternate screen buffer
+  "\u001b[?1000l\u001b[?1002l\u001b[?1003l\u001b[?1006l\u001b[?1015l", // mouse reporting
+  "\u001b[?2004l", // bracketed paste
+  "\u001b[?1l\u001b>", // normal cursor keys and keypad
+  "\u001b[r", // full-height scroll region
+  "\u001b[?25h", // visible cursor
+  "\u001b[0m" // default attributes
+].join("");
 
 export type AttachOptions = {
   project: string;
@@ -59,14 +76,16 @@ export async function runAttach(options: AttachOptions): Promise<number> {
 
   const cols = process.stdout.columns || 120;
   const rows = process.stdout.rows || 40;
-  await session.request("terminal.resize", {
+  if (!options.readOnly) await session.request("terminal.resize", {
     id,
     generation,
     cols,
     rows,
     project_root: options.project
   });
-  const attached = await session.request<{ screen?: { visible?: string[] } }>("terminal.attach", {
+  const buffered: JsonRpcNotification[] = [];
+  session.onNotification = (note) => buffered.push(note);
+  const attached = await session.request<{ cursor?: string; screen?: { visible?: string[] } }>("terminal.attach", {
     id,
     generation,
     project_root: options.project
@@ -84,36 +103,43 @@ export async function runAttach(options: AttachOptions): Promise<number> {
 
   let serial: Promise<void> = Promise.resolve();
   const enqueue = (work: () => void | Promise<void>) => {
-    serial = serial.then(work).catch(() => {});
+    serial = serial.then(work).catch((error: unknown) => {
+      process.stderr.write(`\n[attach output recovery failed: ${error instanceof Error ? error.message : String(error)}]\n`);
+      cleanup(1);
+    });
   };
 
-  const fillGap = async (fromSeq: number) => {
-    if (!id) return;
-    const result = await session.request<{ content?: string }>("terminal.read", {
-      cursor: encodeCursor({ terminalId: id, generation, nextSeq: fromSeq }),
-      format: "ansi",
-      project_root: options.project
+  let lastSeq = (decodeCursor(attached.cursor || "")?.nextSeq ?? 1) - 1;
+  const fillGap = async (fromSeq: number, toSeq: number) => {
+    if (!id || toSeq <= lastSeq) return;
+    lastSeq = await replayGap({
+      id, generation, fromSeq: Math.max(fromSeq, lastSeq + 1), toSeq,
+      read: (cursor) => session.request("terminal.read", { cursor, format: "events", max_bytes: 64 * 1024, max_lines: 2000, project_root: options.project }),
+      write: (text) => { process.stdout.write(text); }
     });
-    if (result.ok && result.content) process.stdout.write(result.content);
   };
 
   session.onNotification = (note) => {
     if (note.method === "terminal.gap") {
       const fromSeq = Number(note.params?.from_seq);
-      if (Number.isFinite(fromSeq) && fromSeq > 0) enqueue(() => fillGap(fromSeq));
+      if (Number.isFinite(fromSeq) && fromSeq > 0) enqueue(() => fillGap(fromSeq, Number(note.params?.to_seq)));
       return;
     }
     if (note.method === "terminal.output" && typeof note.params?.data === "string") {
       const data = note.params.data;
+      const seq = Number(note.params.seq);
       enqueue(() => {
+        if (seq <= lastSeq) return;
         process.stdout.write(data);
+        if (Number.isFinite(seq)) lastSeq = seq;
       });
     }
     if (note.method === "terminal.exit") {
       process.stderr.write(`\n[process exited ${note.params?.exit_code ?? ""}]\n`);
-      cleanup(0);
+      enqueue(() => cleanup(0));
     }
   };
+  for (const note of buffered) session.onNotification(note);
 
   process.stdin.setRawMode(true);
   process.stdin.resume();
@@ -148,6 +174,11 @@ export async function runAttach(options: AttachOptions): Promise<number> {
     closed = true;
     flushInput();
     try {
+      if (process.stdout.isTTY) process.stdout.write(TERMINAL_MODE_RESET);
+    } catch {
+      // ignore
+    }
+    try {
       process.stdin.setRawMode(false);
     } catch {
       // ignore
@@ -178,6 +209,7 @@ export async function runAttach(options: AttachOptions): Promise<number> {
   });
 
   process.stdout.on("resize", () => {
+    if (options.readOnly) return;
     void session.request("terminal.resize", {
       id,
       generation,

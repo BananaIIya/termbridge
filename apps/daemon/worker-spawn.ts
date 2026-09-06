@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 
 import { repoRootFromHere } from "../../packages/ipc-client/index.js";
 import { ensureStateDirs, processExists, readWorkerMeta, workerLogPath, workerPipeName, type WorkerMeta } from "../../packages/security/index.js";
-import { killProcessTreeIfStarted } from "../../packages/windows-process/index.js";
+import { killProcessTreeIfStarted } from "../../packages/process-control/index.js";
 import { WorkerClient } from "./worker-client.js";
 
 export type SpawnWorkerInput = {
@@ -15,6 +15,7 @@ export type SpawnWorkerInput = {
   cols: number;
   rows: number;
   command?: string;
+  keepAwake?: boolean;
 };
 
 export function workerEntry(): string {
@@ -26,7 +27,7 @@ export function workerEntry(): string {
 }
 
 export function launchArgs(entry: string): string[] {
-  return entry.endsWith(".js") ? [entry] : ["--import", "tsx", entry];
+  return entry.endsWith(".js") ? [entry] : ["--import", import.meta.resolve("tsx"), entry];
 }
 
 export function killProcessIfAlive(pid?: number, startedAt?: number | null): void {
@@ -57,7 +58,8 @@ export function spawnWorkerProcess(input: SpawnWorkerInput): number | undefined 
       TERMBRIDGE_CWD: input.cwd,
       TERMBRIDGE_COLS: String(input.cols),
       TERMBRIDGE_ROWS: String(input.rows),
-      TERMBRIDGE_COMMAND: input.command ?? ""
+      TERMBRIDGE_COMMAND: input.command ?? "",
+      TERMBRIDGE_KEEP_AWAKE: input.keepAwake ? "1" : ""
     }
   });
   // spawn failures surface asynchronously; without a listener the error event would

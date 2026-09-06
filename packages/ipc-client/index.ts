@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import net from "node:net";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -15,7 +16,8 @@ import {
   type ToolResult
 } from "../protocol/index.js";
 import { DAEMON_TASK_NAME, execFileHidden, pipeNameForUser, processExists, readOrCreateToken, readPidFile, stateRoot } from "../security/index.js";
-import { startDetachedProcess } from "../windows-process/index.js";
+import { startDetachedProcess } from "../process-control/index.js";
+import { LAUNCH_AGENT_LABEL, quotePosixArg } from "../platform/index.js";
 
 export class DaemonClient {
   private readonly session: IpcSession;
@@ -244,10 +246,26 @@ export class IpcSession {
 }
 
 export function launchArgs(entry: string): string[] {
-  return entry.endsWith(".js") ? [entry] : ["--import", "tsx", entry];
+  return entry.endsWith(".js") ? [entry] : ["--import", import.meta.resolve("tsx"), entry];
 }
 
 export function startDaemonDetached(): number | undefined {
+  if (process.platform === "darwin") {
+    try {
+      const file = path.join(os.homedir(), "Library", "LaunchAgents", `${LAUNCH_AGENT_LABEL}.plist`);
+      if (fs.existsSync(file)) {
+        const installedHome = execFileHidden("/usr/bin/plutil", ["-extract", "EnvironmentVariables.TERMBRIDGE_HOME", "raw", "-o", "-", file]).trim();
+        // Installed wrappers/MCP set TERMBRIDGE_HOME too. Use the launch agent
+        // only when it manages this same instance, never an isolated test home.
+        if (path.resolve(installedHome) === stateRoot()) {
+          execFileHidden("/bin/launchctl", ["kickstart", `gui/${process.getuid!()}/${LAUNCH_AGENT_LABEL}`]);
+          return undefined;
+        }
+      }
+    } catch {
+      // No installed agent (e.g. repository development); start a detached daemon.
+    }
+  }
   if (process.platform === "win32" && !process.env.TERMBRIDGE_HOME) {
     try {
       execFileHidden("schtasks.exe", ["/Run", "/TN", DAEMON_TASK_NAME], { stdio: "ignore" });
@@ -314,6 +332,7 @@ export function claimPasteCommand(token: string): string {
 }
 
 function quoteCmdArg(value: string): string {
+  if (process.platform !== "win32") return /^[A-Za-z0-9_.:/-]+$/.test(value) ? value : quotePosixArg(value);
   if (/^[A-Za-z0-9_.:\\/-]+$/.test(value)) return value;
   return `"${value.replace(/"/g, '\\"')}"`;
 }

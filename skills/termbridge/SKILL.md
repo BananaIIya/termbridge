@@ -1,6 +1,6 @@
 ---
 name: termbridge
-description: Persistent local terminals for Codex that survive chat switches, and a reader for visible Codex native tabs. Use for long-running servers, simulations, and builds.
+description: Persistent local terminals for Codex that survive chat switches, with zsh/bash on macOS, PowerShell and native tab capture on Windows. Use for long-running servers, simulations, and builds.
 ---
 
 # TermBridge
@@ -9,8 +9,9 @@ TermBridge is additive. Keep using Codex built-in exec/shell for the current cha
 
 Use TermBridge to read visible Codex terminal tabs (grok, kimi, and other interactive shells) and for jobs that must survive chat switches.
 Default: call terminal_inspect for the current project.
-It returns managed TermBridge sessions and matching Codex native tabs.
+It returns managed TermBridge sessions, plus matching Codex native tabs on Windows. On macOS use managed zsh/bash sessions. Native screen capture is unavailable; claim-prepare starts a nested managed session without importing earlier scrollback.
 If none exists, keep using built-in tools. Call terminal_create only for persistent jobs.
+On macOS, pass `keep_awake: true` to terminal_create for a job that must survive idle sleep (a long build, a watch). It holds an idle-sleep assertion for the life of the terminal and is released automatically; closing the lid still sleeps the machine, so do not promise otherwise.
 Use terminal_read only with a cursor from inspect/read.
 Use terminal_wait to block until new output or a pattern; use terminal_search to find text.
 Use terminal_lease when two clients might write to the same managed terminal.

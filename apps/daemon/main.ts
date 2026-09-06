@@ -6,6 +6,7 @@ import { PRODUCT_VERSION } from "../../packages/protocol/index.js";
 import {
   daemonLogPath,
   ensureStateDirs,
+  launchAgentLogPath,
   pidPath,
   pipeNameForUser,
   processExists,
@@ -13,14 +14,18 @@ import {
   readWorkerMeta,
   writePidFile
 } from "../../packages/security/index.js";
-import { killProcessTreeIfStarted } from "../../packages/windows-process/index.js";
+import { killProcessTreeIfStarted, processStartTime } from "../../packages/process-control/index.js";
 import { IpcServer } from "./ipc.js";
 import { Registry } from "./registry.js";
 import { SessionManager } from "./sessions.js";
 
 const MAX_DAEMON_LOG_BYTES = 2 * 1024 * 1024;
 
-function rotateDaemonLog(file: string): void {
+// Retention only ever deletes from directories no live worker owns, so sweeping
+// more often than this buys nothing against a terminal that is actively writing.
+const RETENTION_SWEEP_MS = 60 * 1000;
+
+function rotateLog(file: string): void {
   try {
     if (!fs.existsSync(file) || fs.statSync(file).size < MAX_DAEMON_LOG_BYTES) return;
     const rotated = `${file}.1`;
@@ -39,7 +44,7 @@ function log(message: string): void {
   const line = `${new Date().toISOString()} ${message}\n`;
   try {
     const file = daemonLogPath();
-    rotateDaemonLog(file);
+    rotateLog(file);
     fs.appendFileSync(file, line);
   } catch {
     // ignore
@@ -62,6 +67,10 @@ process.on("unhandledRejection", (error) => {
 
 async function main(): Promise<void> {
   ensureStateDirs();
+  // launchd reopens this file by path on every start and never rotates it, so a
+  // crash loop would grow it without bound. Cap it here, before anything of this
+  // run is written.
+  rotateLog(launchAgentLogPath());
   const existing = readPidFile();
   if (existing && existing.pid !== process.pid && processExists(existing.pid)) {
     // A live PID is not proof the daemon still exists: Windows reuses PIDs, and a
@@ -132,9 +141,9 @@ async function main(): Promise<void> {
     if (result.deletedDirs || result.deletedSegments) {
       log(`retention removed dirs=${result.deletedDirs} segments=${result.deletedSegments}`);
     }
-  }, 10 * 60 * 1000);
+  }, RETENTION_SWEEP_MS);
   sweepTimer.unref();
-  writePidFile({ pid: process.pid, startedAt: Date.now(), pipe });
+  writePidFile({ pid: process.pid, startedAt: processStartTime(process.pid) ?? Date.now(), pipe });
   log(`termbridged ${PRODUCT_VERSION} listening on ${pipe} pid=${process.pid} ppid=${process.ppid}`);
   process.stdout.write(`${JSON.stringify({ ok: true, pid: process.pid, pipe })}\n`);
 

@@ -1,3 +1,4 @@
+import { matchRegexBatch } from "./budgeted-regex.js";
 export const PROTOCOL_VERSION = 1;
 export const CURSOR_PREFIX = "tb1";
 export const PRODUCT_VERSION = "0.1.0";
@@ -44,6 +45,9 @@ export const ReasonCode = {
   NATIVE_TERMINAL_READ_ONLY: "NATIVE_TERMINAL_READ_ONLY",
   STALE_REGISTRY: "STALE_REGISTRY",
   WORKER_UNREACHABLE: "WORKER_UNREACHABLE",
+  SEARCH_FAILED: "SEARCH_FAILED",
+  READ_LIMIT_TOO_SMALL: "READ_LIMIT_TOO_SMALL",
+  INPUT_UNCONFIRMED: "INPUT_UNCONFIRMED",
   OUTPUT_GAP: "OUTPUT_GAP",
   GENERATION_MISMATCH: "GENERATION_MISMATCH",
   CONTROL_CONFLICT: "CONTROL_CONFLICT",
@@ -115,22 +119,25 @@ export type CursorParts = {
   terminalId: string;
   generation: number;
   nextSeq: number;
+  byteOffset?: number;
 };
 
 export function encodeCursor(parts: CursorParts): string {
-  return `${CURSOR_PREFIX}:${parts.terminalId}:${parts.generation}:${parts.nextSeq}`;
+  return `${CURSOR_PREFIX}:${parts.terminalId}:${parts.generation}:${parts.nextSeq}${parts.byteOffset ? `:${parts.byteOffset}` : ""}`;
 }
 
 export function decodeCursor(cursor: string): CursorParts | null {
   const parts = cursor.split(":");
-  if (parts.length !== 4 || parts[0] !== CURSOR_PREFIX) return null;
+  if ((parts.length !== 4 && parts.length !== 5) || parts[0] !== CURSOR_PREFIX) return null;
   const [, terminalId, generationRaw, nextSeqRaw] = parts;
   if (!terminalId) return null;
   const generation = Number(generationRaw);
   const nextSeq = Number(nextSeqRaw);
   if (!Number.isInteger(generation) || generation < 1) return null;
   if (!Number.isInteger(nextSeq) || nextSeq < 1) return null;
-  return { terminalId, generation, nextSeq };
+  const byteOffset = parts.length === 5 ? Number(parts[4]) : 0;
+  if (!Number.isSafeInteger(byteOffset) || byteOffset < 0 || byteOffset > 32 * 1024 * 1024) return null;
+  return { terminalId, generation, nextSeq, ...(byteOffset ? { byteOffset } : {}) };
 }
 
 export function okResult<T extends object>(extra: T, message = "ok"): ToolResult<T> {
@@ -228,7 +235,6 @@ export class SequencedOutputWriter {
   private skipped = 0;
   private gapFrom: number | null = null;
   private gapTo: number | null = null;
-  private gapTimer: ReturnType<typeof setTimeout> | null = null;
   onGap: ((gap: OutputGapRange) => void) | null = null;
 
   constructor(
@@ -240,36 +246,31 @@ export class SequencedOutputWriter {
     if (this.socket.destroyed) return "closed";
     const maxSkipped = this.limits?.maxSkipped ?? 200;
     const maxBuffered = this.limits?.maxBuffered ?? 1024 * 1024;
-    // Always attempt the write. Windows named pipes often return false (buffer
-    // full) even though later writes succeed; treating that as "drop everything
-    // until drain" silently ate attach output when drain was late or missing.
-    const ok = this.socket.write(frame);
-    if (ok) {
-      this.paused = false;
-      this.skipped = 0;
-      return "wrote";
+    if (this.socket.writableLength > maxBuffered) {
+      this.socket.destroy();
+      return "closed";
     }
-    if (!this.paused) {
+    if (this.paused && seq != null) {
+      this.skipped += 1;
+      if (this.gapFrom == null) this.gapFrom = seq;
+      this.gapTo = seq;
+      if (this.skipped >= maxSkipped) {
+        this.socket.destroy();
+        return "closed";
+      }
+      return "skipped";
+    }
+    const ok = this.socket.write(frame);
+    if (!ok && !this.paused) {
       this.paused = true;
       this.socket.once("drain", () => {
         this.paused = false;
         this.skipped = 0;
         this.emitGap();
       });
-      // This frame was accepted by the kernel; only later frames may be skipped.
-      return "wrote";
     }
-    this.skipped += 1;
-    if (seq != null) {
-      if (this.gapFrom == null) this.gapFrom = seq;
-      this.gapTo = seq;
-    }
-    this.scheduleGapEmit();
-    if (this.skipped >= maxSkipped || this.socket.writableLength > maxBuffered) {
-      this.socket.destroy();
-      return "closed";
-    }
-    return "skipped";
+    // false still accepted this frame into the writable queue.
+    return "wrote";
   }
 
   takeGap(): OutputGapRange | null {
@@ -280,20 +281,7 @@ export class SequencedOutputWriter {
     return gap;
   }
 
-  private scheduleGapEmit(): void {
-    if (this.gapTimer) return;
-    this.gapTimer = setTimeout(() => {
-      this.gapTimer = null;
-      this.emitGap();
-    }, 0);
-    this.gapTimer.unref?.();
-  }
-
   private emitGap(): void {
-    if (this.gapTimer) {
-      clearTimeout(this.gapTimer);
-      this.gapTimer = null;
-    }
     const gap = this.takeGap();
     if (gap) this.onGap?.(gap);
   }
@@ -379,19 +367,23 @@ export function isUnsafeRegex(source: string): boolean {
   return Boolean(quantifiers && quantifiers.length > 10);
 }
 
-export function compileUserRegex(source: string, flags = "m"): RegExp {
+export function compileUserRegex(source: string, flags = "m"): { test(text: string): Promise<boolean>; batch(texts: string[], timeoutMs?: number): Promise<number[]> } {
   if (source.length > MAX_REGEX_SOURCE) {
     throw new Error(`Regular expression is longer than ${MAX_REGEX_SOURCE} characters`);
   }
   if (isUnsafeRegex(source)) {
     throw new Error("Regular expression is too complex");
   }
-  return new RegExp(source, flags);
+  new RegExp(source, flags); // syntax validation before accepting the query
+  return {
+    test: async (text) => (await matchRegexBatch(source, flags, [text])).length > 0,
+    batch: (texts, timeoutMs) => matchRegexBatch(source, flags, texts, timeoutMs)
+  };
 }
 
 export const MCP_INSTRUCTIONS = [
   "TermBridge is additive. Keep using built-in Codex exec/shell for this chat.",
-  "Call terminal_inspect for managed sessions and visible Codex native tabs.",
+  "Call terminal_inspect for managed sessions (zsh on Mac) and Windows native tabs.",
   "Native tabs are read-only; terminal_send writes managed sessions only.",
   "Use terminal_read only with a cursor from inspect/read.",
   "Use terminal_doctor when inspect fails or a visible tab is missing.",

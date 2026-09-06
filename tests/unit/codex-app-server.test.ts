@@ -363,3 +363,14 @@ test("MCP tool specs are read-only and mark conversation data as sensitive", () 
     assert.match(tool.description, /not a TermBridge terminal tool/i);
   }
 });
+
+test("app-server preserves UTF-8 characters split across stream chunks", async () => {
+  const child = new FakeChild();
+  const client = new CodexAppServerClient(child);
+  client.start();
+  const request = client.request("example", {});
+  const response = Buffer.from(JSON.stringify({ id: 1, result: { text: "你好🙂" } }) + "\n");
+  for (const byte of response) child.stdout.write(Buffer.from([byte]));
+  assert.deepEqual(await request, { text: "你好🙂" });
+  await client.close();
+});

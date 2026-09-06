@@ -1,0 +1,180 @@
+import assert from "node:assert/strict";
+import { execFileSync, spawn } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { test } from "node:test";
+
+import { launchAgentPlist } from "../../apps/cli/launch-agent.js";
+import { writeBinWrappers } from "../../apps/cli/install.js";
+import { quotePosixArg } from "../../packages/platform/index.js";
+import {
+  holdIdleSleepAssertion,
+  processMatchesStartStrict,
+  processStartTime,
+  refreshStartTimes,
+  releaseIdleSleepAssertion
+} from "../../packages/process-control/index.js";
+import {
+  excludeVolatileStateFromBackups,
+  includeVolatileStateInBackups,
+  isPathAllowed,
+  normalizePath,
+  pipeNameForUser,
+  prepareSocketDirectory,
+  processExists,
+  workerPipeName
+} from "../../packages/security/index.js";
+import { resolveShell } from "../../packages/terminal-core/index.js";
+
+const mac = { skip: process.platform !== "darwin" };
+
+test("Mac selects executable zsh by default and supports an explicit bash", mac, () => {
+  assert.equal(resolveShell({}).executable, "/bin/zsh");
+  assert.equal(resolveShell({ TERMBRIDGE_SHELL: "/bin/bash" }).kind, "bash");
+  assert.throws(() => resolveShell({ TERMBRIDGE_SHELL: "zsh; echo nope" }));
+  assert.throws(() => resolveShell({ TERMBRIDGE_SHELL: "/missing/zsh" }));
+});
+
+test("Mac process identity is stable and refuses a different start second", mac, () => {
+  const started = processStartTime(process.pid, { fresh: true });
+  assert.ok(started);
+  assert.equal(processMatchesStartStrict(process.pid, started), true);
+  assert.equal(processMatchesStartStrict(process.pid, started + 1000), false);
+});
+
+test("Mac socket paths fit sockaddr_un and live in a private directory", mac, () => {
+  for (const pipe of [pipeNameForUser(), workerPipeName("id", 2)]) {
+    assert.ok(Buffer.byteLength(pipe) < 104, pipe);
+    prepareSocketDirectory(pipe);
+    assert.equal(fs.statSync(path.dirname(pipe)).mode & 0o777, 0o700);
+  }
+});
+
+test("Mac path scope handles symlink parents, nonexistent children and filesystem roots", mac, () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "tb-path-"));
+  try {
+    fs.symlinkSync(root, path.join(root, "alias"));
+    assert.equal(isPathAllowed(path.join(root, "alias", "missing"), [root]), true);
+    assert.equal(isPathAllowed(path.join(root, "..", "different"), [root]), false);
+    assert.equal(isPathAllowed(root, ["/"]), true);
+    assert.notEqual(normalizePath(path.join(root, "New")).key, normalizePath(path.join(root, "new")).key);
+    fs.symlinkSync("/Users", path.join(root, "outside"));
+    assert.equal(isPathAllowed(path.join(root, "outside", "missing"), [root]), false);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test("POSIX quotes preserve special characters without executing substitutions", mac, () => {
+  const value = "中文 space ' \" $HOME $(echo INJECTED) `echo injected`\nnext";
+  for (const shell of ["/bin/zsh", "/bin/bash"]) {
+    const output = execFileSync(shell, ["-fc", `printf %s ${quotePosixArg(value)}`], { encoding: "utf8" });
+    assert.equal(output, value);
+  }
+});
+
+test("LaunchAgent plist parses with literal paths and restart/worker policies", mac, () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "tb-agent-"));
+  const file = path.join(root, "test.plist");
+  const special = `/Users/test/项目 & ' $x <local>`;
+  try {
+    fs.writeFileSync(file, launchAgentPlist({ executable: process.execPath, args: [`${special}/daemon.js`], cwd: special, state: root }));
+    const plist = JSON.parse(execFileSync("/usr/bin/plutil", ["-convert", "json", "-o", "-", file], { encoding: "utf8" }));
+    assert.deepEqual(plist.ProgramArguments, [process.execPath, `${special}/daemon.js`]);
+    assert.equal(plist.WorkingDirectory, special);
+    assert.equal(plist.KeepAlive.SuccessfulExit, false);
+    assert.equal(plist.AbandonProcessGroup, true);
+    // Without this launchd puts the daemon -- and every worker that inherits its
+    // band -- in a throttleable background class.
+    assert.equal(plist.ProcessType, "Interactive");
+    assert.equal(plist.StandardOutPath, path.join(root, "launch-agent.log"));
+    assert.equal(plist.StandardErrorPath, plist.StandardOutPath);
+    assert.equal(plist.EnvironmentVariables.TERMBRIDGE_HOME, root);
+    assert.match(plist.EnvironmentVariables.PATH, /opt\/homebrew\/bin/);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test("installed Unix wrapper runs from another directory with spaces in state path", mac, () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "tb-wrapper-"));
+  const old = process.env.TERMBRIDGE_HOME;
+  process.env.TERMBRIDGE_HOME = path.join(root, "中文 space ' $literal");
+  try {
+    const bin = writeBinWrappers();
+    assert.match(execFileSync(path.join(bin, "termbridge"), ["--version"], { cwd: "/tmp", encoding: "utf8" }), /0\.1\.0/);
+    assert.equal(fs.statSync(path.join(bin, "termbridge")).mode & 0o777, 0o755);
+  } finally {
+    if (old === undefined) delete process.env.TERMBRIDGE_HOME; else process.env.TERMBRIDGE_HOME = old;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Mac keeps the volatile state tree out of Time Machine and Spotlight, reversibly", mac, () => {
+  const root = fs.mkdtempSync(path.join(os.homedir(), "Library", "Application Support", "tb-tmx-"));
+  const previous = process.env.TERMBRIDGE_HOME;
+  process.env.TERMBRIDGE_HOME = root;
+  try {
+    const dir = path.join(root, "state");
+    assert.match(execFileSync("/usr/bin/tmutil", ["isexcluded", dir.replace(/\/state$/, "")], { encoding: "utf8" }), /Included/);
+
+    const result = excludeVolatileStateFromBackups();
+    assert.equal(result.spotlight, true);
+    assert.ok(fs.existsSync(path.join(dir, ".metadata_never_index")));
+    if (result.timeMachine) {
+      assert.match(execFileSync("/usr/bin/tmutil", ["isexcluded", dir], { encoding: "utf8" }), /Excluded/);
+    }
+
+    includeVolatileStateInBackups();
+    assert.equal(fs.existsSync(path.join(dir, ".metadata_never_index")), false);
+    if (result.timeMachine) {
+      assert.match(execFileSync("/usr/bin/tmutil", ["isexcluded", dir], { encoding: "utf8" }), /Included/);
+    }
+  } finally {
+    if (previous === undefined) delete process.env.TERMBRIDGE_HOME;
+    else process.env.TERMBRIDGE_HOME = previous;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Mac holds an idle-sleep assertion only while the watched process lives", mac, async () => {
+  const watched = spawn("/bin/sleep", ["30"], { detached: true, stdio: "ignore" });
+  watched.unref();
+  const assertionPid = holdIdleSleepAssertion(watched.pid!);
+  assert.ok(assertionPid, "caffeinate started");
+  await new Promise((resolve) => setTimeout(resolve, 600));
+  const assertions = execFileSync("/usr/bin/pmset", ["-g", "assertions"], { encoding: "utf8" });
+  assert.match(assertions, new RegExp(`pid ${assertionPid}\\(caffeinate\\).*PreventUserIdleSystemSleep`));
+
+  // caffeinate -w releases the assertion on its own, with no bookkeeping here.
+  process.kill(watched.pid!);
+  await new Promise((resolve) => setTimeout(resolve, 800));
+  assert.equal(processExists(assertionPid!), false, "caffeinate outlived the process it watches");
+});
+
+test("Mac can release an idle-sleep assertion without killing the watched process", mac, async () => {
+  const watched = spawn("/bin/sleep", ["30"], { detached: true, stdio: "ignore" });
+  watched.unref();
+  try {
+    const assertionPid = holdIdleSleepAssertion(watched.pid!);
+    assert.ok(assertionPid, "caffeinate started");
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    assert.equal(processExists(assertionPid!), true);
+    assert.equal(releaseIdleSleepAssertion(watched.pid!), true);
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    assert.equal(processExists(assertionPid!), false, "explicit release left caffeinate running");
+    assert.equal(processExists(watched.pid!), true, "release killed the watched process");
+    assert.equal(releaseIdleSleepAssertion(watched.pid!), true);
+  } finally {
+    try { process.kill(watched.pid!); } catch { /* already gone */ }
+  }
+});
+
+test("Mac refreshStartTimes warms many pids without changing identity answers", mac, () => {
+  const started = processStartTime(process.pid, { fresh: true });
+  assert.ok(started);
+  refreshStartTimes([process.pid]);
+  assert.equal(processStartTime(process.pid), started);
+  assert.equal(processMatchesStartStrict(process.pid, started, { fresh: false }), true);
+  // A pid that is not in the process table must fail closed, not inherit a
+  // neighbour's cached value.
+  refreshStartTimes([process.pid, 999_999]);
+  assert.equal(processMatchesStartStrict(999_999, started, { fresh: false }), false);
+});

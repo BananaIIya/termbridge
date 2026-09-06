@@ -1,3 +1,4 @@
+import { outputCommand } from "../helpers/shell.js";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -102,7 +103,7 @@ test("delete with keep_logs retains the output logs and screen checkpoints on di
   const created = await client.request<{ terminal?: { id: string } }>("terminal.create", {
     name: "kept",
     project_root: home,
-    command: "Write-Output 'kept-evidence'"
+    command: outputCommand("kept-evidence")
   });
   assert.equal(created.ok, true, created.message);
   const id = created.terminal!.id;

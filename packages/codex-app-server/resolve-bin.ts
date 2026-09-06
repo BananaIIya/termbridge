@@ -105,7 +105,7 @@ export function resolveCodexLaunch(env: NodeJS.ProcessEnv = process.env): CodexL
             },
             {
               action: "Point TermBridge at the Codex launcher",
-              suggested_command: 'set TERMBRIDGE_CODEX_BIN=C:\\path\\to\\codex'
+              suggested_command: process.platform === 'win32' ? '$env:TERMBRIDGE_CODEX_BIN="C:\\path\\to\\codex"' : 'export TERMBRIDGE_CODEX_BIN=/path/to/codex'
             }
           ]
         }

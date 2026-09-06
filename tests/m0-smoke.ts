@@ -1,3 +1,4 @@
+import { outputCommand } from "./helpers/shell.js";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -28,7 +29,7 @@ async function main(): Promise<void> {
   const created = await client.request<{ terminal?: { id: string; generation: number } }>("terminal.create", {
     name: "m0",
     project_root: home,
-    command: "Write-Output 'M0 中文 ok'"
+    command: outputCommand("M0 中文 ok")
   });
   assert.equal(created.ok, true, created.message);
 

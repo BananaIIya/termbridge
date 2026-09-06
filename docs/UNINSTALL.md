@@ -1,24 +1,15 @@
-# Uninstall TermBridge
+# 卸载
 
-```powershell
-npx tsx apps/cli/main.ts uninstall
+```sh
+termbridge uninstall
+# 或从仓库运行
+node dist/apps/cli/main.js uninstall
 ```
 
-This removes:
+卸载会先恢复已经停止的 daemon、重新接管遗留 Worker，确认 Worker、PTY 和 daemon 都已退出后，再移除 `~/Library/LaunchAgents/io.termbridge.daemon.plist`、状态目录里的 bin 脚本，以及 Codex/Grok 自身的 TermBridge MCP 配置段和 skill。其它 MCP 配置保留。同时把状态目录的 `state/` 重新纳入 Time Machine 备份和 Spotlight 索引（安装时排除的那两项）。
 
-- the `TermBridgeDaemon` logon task
-- the `[mcp_servers.termbridge]` block from `~/.codex/config.toml` and `~/.grok/config.toml`
-- `~/.codex/skills/termbridge` and `~/.grok/skills/termbridge`
-- `%LOCALAPPDATA%\TermBridge\bin` shims
+若无法确认进程清理完成，卸载会报错并保留配置和状态，不会执行 purge。
 
-It keeps logs, the SQLite registry, and the auth token so you can reinstall without losing session history.
+默认保留状态与日志。需要删除它们时使用 `uninstall --purge`。若设置过 `TERMBRIDGE_HOME`，卸载时使用相同的目录。可以手工从 `~/.zshrc` 移除为 TermBridge 添加的 PATH 行。
 
-To also delete local state:
-
-```powershell
-npx tsx apps/cli/main.ts uninstall --purge
-```
-
-`--purge` deletes `%LOCALAPPDATA%\TermBridge` (or `$env:TERMBRIDGE_HOME`).
-
-Disable the plugin in the Codex Plugins directory if you installed it from the local marketplace. Restart the desktop app after uninstall.
+Windows 使用相同的 CLI，卸载对应的 Scheduled Task。见 [WINDOWS.md](WINDOWS.md)。

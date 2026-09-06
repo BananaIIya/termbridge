@@ -21,7 +21,9 @@
     "test:m0": "tsx tests/m0-smoke.ts",
     "test:m2": "tsx tests/m2-restart.ts",
     "test:m5": "tsx tests/m5-recovery.ts",
-    "test:all": "tsx --test --test-concurrency=1 tests/unit/*.test.ts tests/integration/*.test.ts"
+    "test:all": "tsx --test --test-concurrency=1 tests/unit/*.test.ts tests/integration/*.test.ts",
+    "postinstall": "node scripts/prepare-pty.mjs",
+    "test:macos-launch-agent": "tsx tests/macos-launch-agent.ts"
   },
   "engines": {
     "node": ">=22.13.0"

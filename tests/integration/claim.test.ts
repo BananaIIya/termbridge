@@ -1,3 +1,4 @@
+import { outputCommand } from "../helpers/shell.js";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -44,7 +45,7 @@ test("prepare then complete starts a managed shell without importing history", a
   }>("terminal.claim_prepare", {
     name: "nested",
     project_root: home,
-    command: "Write-Output 'claim-after'"
+    command: outputCommand("claim-after")
   });
   assert.equal(prepared.ok, true, prepared.message);
   assert.equal(prepared.history_recoverable, false);

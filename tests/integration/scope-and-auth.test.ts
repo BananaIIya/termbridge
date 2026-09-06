@@ -1,3 +1,4 @@
+import { outputCommand } from "../helpers/shell.js";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import net from "node:net";
@@ -60,7 +61,7 @@ test("explicit id and cursor cannot reach a terminal from another project", asyn
   const sent = await stranger.request("terminal.send", {
     id,
     generation,
-    text: "Write-Output 'leak'",
+    text: outputCommand("leak"),
     submit: true,
     project_root: otherProject
   });
@@ -72,7 +73,8 @@ test("explicit id and cursor cannot reach a terminal from another project", asyn
   assert.equal(stopped.code, ReasonCode.AUTH_SCOPE_DENIED);
 
   const sameProject = await stranger.request("terminal.inspect", { id, project_root: home });
-  assert.equal(sameProject.ok, true, sameProject.message);
+  assert.ok(sameProject.ok || sameProject.code === ReasonCode.NO_OUTPUT_YET, sameProject.message);
+  assert.equal((sameProject.terminal as { id: string }).id, id);
 
   await owner.request("terminal.stop", { id, generation, force: true });
   await owner.request("terminal.delete", { id });
@@ -108,7 +110,7 @@ test("a stolen client_id cannot release another connection's lease", async () =>
   const stillHeld = await new DaemonClient().request("terminal.send", {
     id,
     generation,
-    text: "Write-Output 'stolen'",
+    text: outputCommand("stolen"),
     submit: true,
     project_root: home
   });

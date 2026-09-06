@@ -18,6 +18,11 @@ export async function runUi(port: number): Promise<void> {
       res.end("localhost only");
       return;
     }
+    if (!isLocalUiRequest(req.headers, port)) {
+      res.writeHead(403); res.end("invalid host or origin"); return;
+    }
+    res.setHeader("X-Frame-Options", "DENY");
+    res.setHeader("X-Content-Type-Options", "nosniff");
     if (req.method !== "GET") {
       res.writeHead(405);
       res.end();
@@ -56,6 +61,13 @@ export async function runUi(port: number): Promise<void> {
   };
   process.on("SIGINT", stop);
   process.on("SIGTERM", stop);
+}
+
+export function isLocalUiRequest(headers: http.IncomingHttpHeaders, port: number): boolean {
+  const hosts = [`127.0.0.1:${port}`, `localhost:${port}`, `[::1]:${port}`];
+  if (!headers.host || !hosts.includes(headers.host)) return false;
+  if (headers.origin && headers.origin !== `http://${headers.host}`) return false;
+  return headers["sec-fetch-site"] !== "cross-site";
 }
 
 function statusPage(): string {

@@ -1,3 +1,4 @@
+import { outputCommand } from "../helpers/shell.js";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -80,7 +81,7 @@ test("attach streams output, resize is recorded, detach leaves an audit trail", 
   const sent = await session.request("terminal.send", {
     id,
     generation,
-    text: "Write-Output 'attach-ok'",
+    text: outputCommand("attach-ok"),
     submit: true,
     project_root: home
   });

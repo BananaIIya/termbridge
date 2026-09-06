@@ -1,0 +1,118 @@
+/** Serial, bounded PTY journal pump. Pause the producer while storage catches up. */
+export class OutputPump {
+  private queue: Buffer[] = [];
+  private head = 0;
+  private headOffset = 0;
+  private retryBatch: Buffer | null = null;
+  private bytes = 0;
+  private task: Promise<void> | null = null;
+  private timer: NodeJS.Timeout | null = null;
+  private retryAt = 0;
+  private delay = 250;
+  private paused = false;
+  private closed = false;
+  static readonly CHUNK_BYTES = 16 * 1024;
+  static readonly HIGH_WATER_BYTES = 64 * 1024;
+
+  constructor(private readonly io: {
+    append: (data: Buffer) => Promise<unknown>;
+    durable: (data: string) => void;
+    pause: () => void;
+    resume: () => void;
+    error?: (error: unknown) => void;
+  }) {}
+
+  get pendingBytes(): number { return this.bytes; }
+  get degraded(): boolean { return this.retryAt > 0; }
+
+  push(text: string): void {
+    if (this.closed || !text) return;
+    const data = Buffer.from(text, "utf8");
+    // Split at UTF-8 character boundaries; every record decodes independently.
+    for (let start = 0; start < data.length;) {
+      let end = Math.min(data.length, start + OutputPump.CHUNK_BYTES);
+      while (end < data.length && (data[end]! & 0xc0) === 0x80) end--;
+      this.queue.push(data.subarray(start, end));
+      start = end;
+    }
+    this.bytes += data.length;
+    if (this.bytes >= OutputPump.HIGH_WATER_BYTES && !this.paused) {
+      this.paused = true;
+      this.io.pause();
+    }
+    if (this.bytes >= OutputPump.CHUNK_BYTES) void this.flush();
+    else this.schedule(50);
+  }
+
+  flush(): Promise<void> {
+    if (this.closed || Date.now() < this.retryAt) return Promise.resolve();
+    if (this.task) return this.task;
+    if (this.timer) clearTimeout(this.timer);
+    this.timer = null;
+    const task = Promise.resolve().then(() => this.drain());
+    this.task = task;
+    void task.finally(() => { if (this.task === task) this.task = null; });
+    return task;
+  }
+
+  /** Reads remain responsive even if a filesystem operation never completes. */
+  async flushWithin(ms: number): Promise<void> {
+    let timer: NodeJS.Timeout | undefined;
+    await Promise.race([this.flush(), new Promise<void>((resolve) => { timer = setTimeout(resolve, ms); })]);
+    if (timer) clearTimeout(timer);
+  }
+
+  close(): void {
+    this.closed = true;
+    if (this.timer) clearTimeout(this.timer);
+    this.timer = null;
+  }
+
+  private schedule(ms: number): void {
+    if (this.timer || this.closed) return;
+    this.timer = setTimeout(() => { this.timer = null; void this.flush(); }, ms);
+    this.timer.unref();
+  }
+
+  private takeBatch(): Buffer {
+    const parts: Buffer[] = [];
+    let size = 0;
+    while (this.head < this.queue.length && size < OutputPump.CHUNK_BYTES) {
+      const chunk = this.queue[this.head]!;
+      let end = Math.min(chunk.length, this.headOffset + OutputPump.CHUNK_BYTES - size);
+      while (end < chunk.length && end > this.headOffset && (chunk[end]! & 0xc0) === 0x80) end--;
+      if (end === this.headOffset) break;
+      parts.push(chunk.subarray(this.headOffset, end));
+      size += end - this.headOffset;
+      this.headOffset = end;
+      if (end === chunk.length) { this.head++; this.headOffset = 0; }
+    }
+    if (this.head === this.queue.length) { this.queue = []; this.head = 0; }
+    else if (this.head > 1024) { this.queue = this.queue.slice(this.head); this.head = 0; }
+    return parts.length === 1 ? parts[0]! : Buffer.concat(parts, size);
+  }
+
+  private async drain(): Promise<void> {
+    while ((this.retryBatch || this.head < this.queue.length) && !this.closed) {
+      const data = this.retryBatch ?? this.takeBatch();
+      this.retryBatch = data;
+      try { await this.io.append(data); }
+      catch (error) {
+        this.retryAt = Date.now() + this.delay;
+        this.schedule(this.delay);
+        this.delay = Math.min(5000, this.delay * 2);
+        this.io.error?.(error);
+        return;
+      }
+      this.retryAt = 0;
+      this.delay = 250;
+      this.retryBatch = null;
+      this.bytes -= data.length;
+      this.io.durable(data.toString("utf8"));
+      if (this.paused && this.bytes < OutputPump.HIGH_WATER_BYTES / 2) {
+        this.paused = false;
+        this.io.resume();
+      }
+    }
+  }
+}

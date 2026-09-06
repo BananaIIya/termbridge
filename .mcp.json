@@ -1,4 +1,12 @@
 {
+  "mcpServers": {
+    "termbridge": {
+      "command": "node",
+      "args": [
+        "./bin/termbridge-mcp.mjs"
+      ]
+    }
+  },
   "termbridge": {
     "command": "node",
     "args": [

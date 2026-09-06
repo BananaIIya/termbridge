@@ -1,7 +1,9 @@
+import { outputCommand } from "../helpers/shell.js";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { execFileSync } from "node:child_process";
 import { after, before, test } from "node:test";
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), "termbridge-it-"));
@@ -39,7 +41,7 @@ test("create, send Chinese output, inspect and read", async () => {
   const created = await client.request<{ terminal?: { id: string; generation: number } }>("terminal.create", {
     name: "simulation",
     project_root: home,
-    command: "Write-Output '你好 TermBridge'"
+    command: outputCommand("你好 TermBridge")
   });
   assert.equal(created.ok, true, created.message);
   const id = created.terminal!.id;
@@ -93,7 +95,7 @@ test("missing terminal returns NO_MANAGED_TERMINAL", async () => {
 
 test("repeating a command does not leak PSReadLine prediction frames into plain output", async () => {
   const client = new DaemonClient();
-  const command = "Write-Output 'prediction-probe'";
+  const command = outputCommand("prediction-probe");
   const created = await client.request<{ terminal?: { id: string; generation: number } }>("terminal.create", {
     name: "prediction",
     project_root: home
@@ -120,4 +122,57 @@ test("repeating a command does not leak PSReadLine prediction frames into plain 
 
   await client.request("terminal.stop", { id, generation, force: true });
   await client.request("terminal.delete", { id });
+});
+
+test("reusing a named terminal applies keep_awake to the live worker", {
+  skip: process.platform !== "darwin", timeout: 60000
+}, async () => {
+  const client = new DaemonClient();
+  const created = await client.request<{ terminal?: { id: string; generation: number; worker_pid?: number | null } }>("terminal.create", {
+    name: "keep-awake-reuse",
+    project_root: home
+  });
+  assert.equal(created.ok, true, created.message);
+  const id = created.terminal!.id;
+  const generation = created.terminal!.generation;
+  const workerPid = created.terminal!.worker_pid;
+  const assertionsFor = (pid: number) =>
+    execFileSync("/bin/ps", ["-axo", "pid=,command="], { encoding: "utf8" })
+      .split("\n")
+      .filter((line) => line.includes("caffeinate") && line.includes(`-w ${pid}`));
+  const untilAssertions = async (pid: number, count: number) => {
+    const deadline = Date.now() + 8000;
+    while (Date.now() < deadline) {
+      if (assertionsFor(pid).length === count) return;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    assert.fail(`expected ${count} caffeinate process(es) watching ${pid}`);
+  };
+  try {
+    let inspect = await client.request<{ keep_awake?: boolean }>("terminal.inspect", { id, project_root: home });
+    assert.equal(inspect.keep_awake, false);
+    const reusedOn = await client.request<{ reused?: boolean }>("terminal.create", {
+      name: "keep-awake-reuse",
+      project_root: home,
+      keep_awake: true
+    });
+    assert.equal(reusedOn.ok, true, reusedOn.message);
+    assert.equal(reusedOn.reused, true);
+    inspect = await client.request<{ keep_awake?: boolean }>("terminal.inspect", { id, project_root: home });
+    assert.equal(inspect.keep_awake, true);
+    if (workerPid) await untilAssertions(workerPid, 1);
+    const reusedOff = await client.request<{ reused?: boolean }>("terminal.create", {
+      name: "keep-awake-reuse",
+      project_root: home,
+      keep_awake: false
+    });
+    assert.equal(reusedOff.ok, true, reusedOff.message);
+    assert.equal(reusedOff.reused, true);
+    inspect = await client.request<{ keep_awake?: boolean }>("terminal.inspect", { id, project_root: home });
+    assert.equal(inspect.keep_awake, false);
+    if (workerPid) await untilAssertions(workerPid, 0);
+  } finally {
+    await client.request("terminal.stop", { id, generation, force: true });
+    await client.request("terminal.delete", { id });
+  }
 });

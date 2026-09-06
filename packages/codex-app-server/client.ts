@@ -60,6 +60,8 @@ export class CodexAppServerClient {
   start(): void {
     if (this.started) return;
     this.started = true;
+    this.child.stdout.setEncoding("utf8");
+    this.child.stderr.setEncoding("utf8");
     this.child.stdout.on("data", (chunk: Buffer | string) => {
       this.feed(typeof chunk === "string" ? chunk : chunk.toString("utf8"));
     });

@@ -38,7 +38,8 @@ test("wide CJK cells collapse to one character", () => {
   assert.equal(collapseWideChars(["共", "共", "享", "享", "A", "B"]), "共享AB");
 });
 
-test("project matching uses cwd and screen text", () => {
+test("project matching trusts only cwd, never display text", () => {
+  const project = process.platform === "win32" ? "D:\\codex_terminal_plugin" : "/Users/test/codex_terminal_plugin";
   const native: NativeTerminal = {
     id: "native-1",
     pid: 1,
@@ -51,13 +52,16 @@ test("project matching uses cwd and screen text", () => {
     cols: 80,
     rows: 24,
     cursor: { x: 0, y: 0 },
-    screen: ["yolo", "D:\\codex_terminal_plugin"],
+    screen: ["yolo", project],
     scrollback: [],
-    screen_text: "yolo\nD:\\codex_terminal_plugin",
+    screen_text: `yolo\n${project}`,
     buffer_lines: 2,
     scrollback_truncated: false
   };
-  assert.equal(matchesNativeProject(native, "D:\\codex_terminal_plugin"), true);
+  assert.equal(matchesNativeProject(native, project), false);
+  assert.equal(matchesNativeProject({ ...native, cwd: project }, project), true);
+  assert.equal(matchesNativeProject({ ...native, cwd: project + "/sub" }, project), true);
+  assert.equal(matchesNativeProject({ ...native, cwd: project + "-other" }, project), false);
   assert.equal(matchesNativeProject(native, "D:\\other_project"), false);
 });
 

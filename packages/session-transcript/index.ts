@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { normalizePath } from "../security/index.js";
+import { normalizePath, cwdInProject } from "../security/index.js";
 
 export const TRANSCRIPT_MAX_TURNS = 40;
 export const TRANSCRIPT_MAX_CHARS = 32 * 1024;
@@ -29,6 +29,7 @@ export type SessionTranscript = {
 };
 
 export type TranscriptLookup = {
+  projectRoot?: string;
   name?: string;
   childName?: string | null;
   cwd?: string | null;
@@ -55,6 +56,7 @@ export function agentKindFromNative(input: TranscriptLookup): "kimi" | "grok" | 
 }
 
 export function findTranscriptForNative(input: TranscriptLookup): SessionTranscript | null {
+  if (!input.projectRoot || !cwdInProject(input.cwd, input.projectRoot)) return null;
   const kind = agentKindFromNative(input);
   if (!kind) return null;
   const cwdKey = input.cwd ? normalizePath(input.cwd).key : "";
@@ -64,7 +66,7 @@ export function findTranscriptForNative(input: TranscriptLookup): SessionTranscr
   // project's conversation history just because it is "most recent".
   const pool = cwdKey
     ? candidates.filter((item) => item.cwd && normalizePath(item.cwd).key === cwdKey)
-    : candidates;
+    : [];
   if (!pool.length) return null;
   const ranked = [...pool].sort((a, b) => {
     const scoreDiff = scoreCandidate(b, input.screenText) - scoreCandidate(a, input.screenText);
@@ -73,7 +75,7 @@ export function findTranscriptForNative(input: TranscriptLookup): SessionTranscr
   });
   const best = ranked[0]!;
   const parsed = kind === "kimi" ? readKimiTranscript(best.path) : readGrokTranscript(best.path);
-  if (!parsed) return null;
+  if (!parsed || (parsed.cwd && normalizePath(parsed.cwd).key !== cwdKey)) return null;
   return {
     ...parsed,
     source: kind,

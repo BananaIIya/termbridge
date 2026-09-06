@@ -1,3 +1,4 @@
+import { joinedOutput } from "../helpers/shell.js";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -18,6 +19,9 @@ after(() => {
 });
 
 function rssMb(pid: number): number {
+  if (process.platform === "darwin") {
+    return Number(execFileSync("/bin/ps", ["-p", String(pid), "-o", "rss="], { encoding: "utf8" }).trim()) / 1024;
+  }
   if (process.platform !== "win32") {
     try {
       const stat = fs.readFileSync(`/proc/${pid}/status`, "utf8");
@@ -47,16 +51,18 @@ test("worker keeps flushing after the first PTY batch", { timeout: 25000 }, asyn
   const client = new WorkerClient(meta.pipe);
   try {
     await client.connect(4000);
+    const first = await client.request<{ latest_seq: number }>("inspect", {}, 4000);
+    await client.request("send", { text: joinedOutput("flush-", "ready"), submit: true });
     const deadline = Date.now() + 10000;
     let inspect: { latest_seq?: number; recent_output?: string; ok?: boolean } | undefined;
     while (Date.now() < deadline) {
       inspect = await client.request("inspect", {}, 4000);
-      if (String(inspect.recent_output || "").includes(">")) break;
+      if (String(inspect.recent_output || "").includes("flush-ready")) break;
       await new Promise((resolve) => setTimeout(resolve, 200));
     }
     assert.equal(inspect?.ok, true);
-    assert.match(String(inspect?.recent_output || ""), />/);
-    assert.ok((inspect?.latest_seq ?? 0) >= 2, `expected a second flushed batch, seq=${inspect?.latest_seq}`);
+    assert.match(String(inspect?.recent_output || ""), /flush-ready/);
+    assert.ok((inspect?.latest_seq ?? 0) > first.latest_seq, `expected a second flushed batch, seq=${inspect?.latest_seq}`);
     const pong = await client.request<{ ok?: boolean }>("ping", {}, 2000);
     assert.equal(pong.ok, true);
     const rss = rssMb(meta.pid);

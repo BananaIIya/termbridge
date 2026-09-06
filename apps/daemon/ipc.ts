@@ -1,6 +1,6 @@
+import { prepareSocketDirectory } from "../../packages/security/index.js";
 import net from "node:net";
 import fs from "node:fs";
-import path from "node:path";
 import { randomUUID } from "node:crypto";
 
 import {
@@ -17,7 +17,7 @@ import {
   type JsonRpcResponse
 } from "../../packages/protocol/index.js";
 import { loadConfig, pipeNameForUser, readOrCreateToken } from "../../packages/security/index.js";
-import { isProcessInJob } from "../../packages/windows-process/index.js";
+import { isProcessInJob } from "../../packages/process-control/index.js";
 import { buildDoctor } from "./doctor.js";
 import { independenceReport } from "./process-tree.js";
 import { Registry } from "./registry.js";
@@ -52,21 +52,11 @@ export class IpcServer {
 
   listen(pipe = pipeNameForUser()): Promise<string> {
     return new Promise((resolve, reject) => {
-      // Unix sockets live under XDG_RUNTIME_DIR / tmp; the parent directory must
-      // exist or listen() fails immediately.
-      if (process.platform !== "win32") {
-        const dir = path.dirname(pipe);
-        if (dir && dir !== pipe) {
-          try {
-            fs.mkdirSync(dir, { recursive: true });
-          } catch {
-            // ignore; listen() will surface the real error
-          }
-        }
-      }
+      if (process.platform !== "win32") prepareSocketDirectory(pipe);
       const server = net.createServer((socket) => this.onConnection(socket));
       server.on("error", reject);
       server.listen(pipe, () => {
+        if (process.platform !== "win32") fs.chmodSync(pipe, 0o600);
         this.server = server;
         resolve(pipe);
       });
@@ -105,6 +95,8 @@ export class IpcServer {
     this.connections.set(socket, state);
     const cleanup = () => {
       this.sockets.delete(socket);
+      this.connections.delete(socket);
+      this.sessions.releaseClient(state.clientId);
       const attached = this.attaches.get(socket);
       if (attached) {
         this.sessions.detach({ id: attached.id, listener: attached.listener, clientId: state.clientId });
@@ -132,6 +124,7 @@ export class IpcServer {
   }
 
   private async handle(socket: net.Socket, message: unknown, state: ConnectionState): Promise<void> {
+    if (socket.destroyed) return;
     const req = message as JsonRpcRequest & JsonRpcNotification;
     if (!req || req.jsonrpc !== "2.0" || !req.method) {
       writeResponse(socket, {
@@ -164,6 +157,8 @@ export class IpcServer {
         id: req.id,
         error: { code: RpcErrorCode.INTERNAL, message: error instanceof Error ? error.message : String(error) }
       });
+    } finally {
+      if (socket.destroyed) this.sessions.releaseClient(state.clientId);
     }
   }
 
@@ -189,6 +184,8 @@ export class IpcServer {
           command: params.command ? String(params.command) : undefined,
           cols: params.cols !== undefined ? Number(params.cols) : undefined,
           rows: params.rows !== undefined ? Number(params.rows) : undefined,
+          // Absent means "do not change it"; only an explicit false turns it off.
+          keepAwake: params.keep_awake === undefined ? undefined : params.keep_awake === true,
           clientId
         });
       case "terminal.list":

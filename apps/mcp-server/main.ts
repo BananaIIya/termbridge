@@ -2,6 +2,7 @@
 import { McpServer } from "@modelcontextprotocol/server";
 import { serveStdio } from "@modelcontextprotocol/server/stdio";
 import * as z from "zod/v4";
+import { resolveClientPaths } from "../../packages/ipc-client/paths.js";
 
 import {
   CODEX_MCP_TOOLS,
@@ -46,7 +47,7 @@ function createServer(): McpServer {
 
   async function call(method: string, params: Record<string, unknown>, timeoutMs?: number) {
     await ensureReady();
-    const result = await session.request(method, params, timeoutMs);
+    const result = await session.request(method, resolveClientPaths(params), timeoutMs);
     return {
       content: [{ type: "text" as const, text: JSON.stringify(result, null, 2) }],
       structuredContent: result
@@ -84,14 +85,20 @@ function createServer(): McpServer {
     "terminal_create",
     {
       title: "Create TermBridge terminal",
-      description: "Create a persistent PowerShell terminal that survives this chat. Use for servers, simulations, and watches.",
+      description: "Create a persistent shell terminal (zsh on macOS, PowerShell on Windows) that survives this chat. Use for servers, simulations, and watches.",
       inputSchema: z.object({
         name: z.string().describe("Stable name inside the project, e.g. simulation"),
         project_root: projectRoot,
         cwd: z.string().optional(),
         command: z.string().optional().describe("Optional first command to run"),
         cols: z.number().int().optional(),
-        rows: z.number().int().optional()
+        rows: z.number().int().optional(),
+        keep_awake: z
+          .boolean()
+          .optional()
+          .describe(
+            "macOS only: hold an idle-sleep assertion while this terminal exists, so a long build or watch is not paused by idle sleep. Closing the lid still sleeps the machine, and the display still sleeps normally. Released automatically when the terminal ends."
+          )
       }),
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false }
     },
@@ -119,17 +126,24 @@ function createServer(): McpServer {
     "terminal_send",
     {
       title: "Write to TermBridge terminal",
-      description: "Write text to a TermBridge-managed session. Codex native tabs are read-only. Must pass the current generation from inspect.",
+      description: "Run a command in a TermBridge-managed session. Codex native tabs are read-only. Must pass the current generation from inspect.",
       inputSchema: z.object({
         id: z.string(),
         generation: z.number().int(),
         text: z.string(),
-        submit: z.boolean().optional().describe("Append Enter after the text"),
+        submit: z
+          .boolean()
+          .optional()
+          .describe(
+            "Append Enter after the text. Defaults to true, so the text runs as a command. Pass false only to type raw keystrokes into a prompt the shell is already showing -- the text then sits unexecuted on the command line."
+          ),
         project_root: projectRoot
       }),
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false }
     },
-    async (args) => call("terminal.send", args)
+    // Enter is opt-out, not opt-in: a caller that omits `submit` means "run this",
+    // and the old default silently left the text sitting at the prompt.
+    async (args) => call("terminal.send", { ...args, submit: args.submit ?? true })
   );
 
   server.registerTool(

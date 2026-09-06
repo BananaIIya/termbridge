@@ -1,3 +1,4 @@
+import { outputCommand } from "../helpers/shell.js";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import net from "node:net";
@@ -52,7 +53,7 @@ test("severing the worker pipe must not kill a live terminal", async () => {
   const created = await sessions.create({
     name: "invariant",
     projectRoot: home,
-    command: "Write-Output 'ready-invariant'"
+    command: outputCommand("ready-invariant")
   });
   assert.equal(created.ok, true, created.message);
   const id = created.terminal!.id;
@@ -82,7 +83,7 @@ test("severing the worker pipe must not kill a live terminal", async () => {
   assert.ok(processExists(metaAfter.ptyPid!), "PTY must survive the pipe drop");
   assert.notEqual(registry.get(id)?.status, "LOST");
 
-  const sent = await sessions.send({ id, generation: 1, text: "Write-Output 'after-drop'", submit: true });
+  const sent = await sessions.send({ id, generation: 1, text: outputCommand("after-drop"), submit: true });
   assert.equal(sent.ok, true, sent.message);
   const afterSeq = await waitForSeq(id, firstSeq + 1, 15000);
   assert.ok(afterSeq > firstSeq, `output must keep flowing after re-adoption (before=${firstSeq}, after=${afterSeq})`);

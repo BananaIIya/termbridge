@@ -34,7 +34,6 @@ test("resolvePowerShell finds a real executable without calling where.exe", () =
 });
 
 test("processStartTime returns a unix ms timestamp for the current process", () => {
-  if (process.platform !== "win32") return;
   const started = processStartTime(process.pid);
   assert.ok(started && started > 1_000_000_000_000, String(started));
   assert.ok(started <= Date.now() + 1000);

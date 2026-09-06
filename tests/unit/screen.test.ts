@@ -3,6 +3,40 @@ import { test } from "node:test";
 
 import { ScreenModel } from "../../packages/screen-model/index.js";
 
+test("snapshot watermark describes parsed output and cached snapshots remain immutable", async () => {
+  const screen = new ScreenModel(80, 10, 500);
+  try {
+    screen.write("first\r\n", 41);
+    const first = await screen.snapshotReady();
+    assert.equal(first.version, 41);
+    const serialized = JSON.stringify(first);
+    for (let i = 42; i <= 500; i++) screen.write(`line-${i}\r\n`, i);
+    const cached = screen.snapshot();
+    assert.equal(cached.version, 41);
+    const last = await screen.snapshotReady();
+    assert.equal(last.version, 500);
+    assert.match(last.visible.join("\n"), /line-500/);
+    assert.equal(JSON.stringify(first), serialized);
+    screen.resize(40, 5);
+    const resized = await screen.snapshotWithin(5);
+    assert.equal(resized.cols, 40); assert.equal(resized.visible.length, 5);
+  } finally { screen.dispose(); }
+});
+
+test("snapshot request resolves at its captured watermark during later output", async () => {
+  const screen = new ScreenModel(80, 10);
+  try {
+    screen.write("early\r\n", 1);
+    const pending = screen.snapshotReady();
+    for (let i = 2; i <= 400; i++) screen.write("x".repeat(16382) + "\r\n", i);
+    const captured = await pending;
+    assert.ok(captured.version >= 1 && captured.version < 400);
+    const last = await screen.snapshotReady();
+    assert.equal(last.version, 400);
+    assert.equal(screen.stats().droppedBytes, 0);
+  } finally { screen.dispose(); }
+});
+
 test("screen snapshot keeps the latest overwritten progress line", async () => {
   const screen = new ScreenModel(40, 8);
   screen.write("start\n");
@@ -27,4 +61,49 @@ test("screen snapshot keeps lines that scrolled out of the viewport", async () =
   assert.match(snap.scrollback.join("\n"), /line-1/);
   assert.match(snap.visible.join("\n"), /line-20/);
   screen.dispose();
+});
+
+test("timed-out snapshotWithin cannot satisfy a later snapshotReady", async () => {
+  const screen = new ScreenModel(80, 10);
+  try {
+    const chunk = "x".repeat(64 * 1024);
+    for (let i = 1; i <= 40; i++) screen.write(chunk, i);
+    const timed = await screen.snapshotWithin(1);
+    assert.ok(timed.version < 40, `expected a timeout snapshot, got version ${timed.version}`);
+    for (let i = 41; i <= 50; i++) screen.write(`late-${i}\r\n`, i);
+    const ready = await screen.snapshotReady();
+    assert.equal(ready.version, 50);
+    assert.match(`${ready.scrollback.join("\n")}\n${ready.visible.join("\n")}`, /late-50/);
+    assert.equal(screen.stats().droppedBytes, 0);
+  } finally { screen.dispose(); }
+});
+
+test("abandoned waiter after a cap-hitting flood is not reused at the flood watermark", async () => {
+  const screen = new ScreenModel(80, 10);
+  try {
+    const chunk = "x".repeat(256 * 1024);
+    for (let i = 1; i <= 40; i++) screen.write(chunk, i);
+    await screen.snapshotWithin(1);
+    for (let i = 41; i <= 50; i++) screen.write("more\r\n", i);
+    const ready = await screen.snapshotReady();
+    assert.notEqual(ready.version, 40);
+    if (screen.stats().droppedBytes === 0) assert.equal(ready.version, 50);
+    else assert.ok(ready.version < 50, `dropped screen claimed version ${ready.version}`);
+  } finally { screen.dispose(); }
+});
+
+test("pending cap counts UTF-8 bytes and a dropped screen is never current", async () => {
+  const screen = new ScreenModel(80, 10);
+  try {
+    const chunk = "中".repeat(1024 * 1024);
+    assert.equal(chunk.length, 1024 * 1024);
+    assert.equal(Buffer.byteLength(chunk, "utf8"), 3 * 1024 * 1024);
+    for (let i = 1; i <= 5; i++) screen.write(chunk, i);
+    const stats = screen.stats();
+    assert.ok(stats.droppedBytes > 0, `UTF-16 accounting would not drop 5 MiB of CJK; got ${JSON.stringify(stats)}`);
+    assert.ok(stats.pendingBytes <= 8 * 1024 * 1024);
+    const snap = await screen.snapshotReady();
+    assert.ok(snap.version < 5, `screen that dropped ${stats.droppedBytes} bytes claimed version ${snap.version}`);
+    assert.equal((snap as { dropped_bytes?: number }).dropped_bytes, stats.droppedBytes);
+  } finally { screen.dispose(); }
 });

@@ -4,12 +4,12 @@ import path from "node:path";
 
 import pty, { type IPty } from "node-pty";
 
-import { execFileHidden } from "../security/index.js";
-import { processStartTime } from "../windows-process/index.js";
+import { execFileHidden, loadConfig } from "../security/index.js";
+import { interruptForegroundGroup, processStartTime } from "../process-control/index.js";
 
 export { processStartTime };
 
-export type ShellKind = "pwsh" | "powershell";
+export type ShellKind = "pwsh" | "powershell" | "zsh" | "bash";
 
 export type ShellLaunch = {
   executable: string;
@@ -33,7 +33,40 @@ type WindowsProxySettings = {
 
 const RUN_INITIAL_COMMAND = "$tbInitialCommand = $env:TERMBRIDGE_INITIAL_COMMAND; Remove-Item Env:TERMBRIDGE_INITIAL_COMMAND -ErrorAction SilentlyContinue; if ($tbInitialCommand) { Invoke-Expression $tbInitialCommand }; Remove-Variable tbInitialCommand -ErrorAction SilentlyContinue";
 
+/**
+ * The one line typed into a POSIX interactive shell to run the initial command.
+ * It is a fixed literal: an interactive shell records every line it reads into
+ * the user's history file, and the leading space only suppresses that when the
+ * user has zsh's HIST_IGNORE_SPACE or bash's HISTCONTROL=ignorespace set —
+ * macOS sets neither by default, so a command typed inline would persist any
+ * secret it carries to ~/.zsh_history. The command text travels in the
+ * environment instead, exactly as the PowerShell startup above does, and eval
+ * keeps its cd/exports in this session.
+ *
+ * The environment variable is cleared *before* eval and the copy is a plain
+ * shell variable, which children never inherit. Clearing it afterwards would
+ * leave a long-running initial command -- a dev server, a watch -- and every
+ * process it spawns carrying the command text in their environment, where `ps
+ * -E` can read it.
+ */
+const RUN_INITIAL_COMMAND_POSIX =
+  ' tb_init="$TERMBRIDGE_INITIAL_COMMAND"; unset TERMBRIDGE_INITIAL_COMMAND;'
+  + ' eval "$tb_init"; unset tb_init\r';
+
 let cachedLaunch: ShellLaunch | null = null;
+
+export function resolveShell(env: NodeJS.ProcessEnv = process.env): ShellLaunch {
+  if (process.platform === "win32") return resolvePowerShell();
+  // A dedicated override is predictable even when launched by launchd (no SHELL).
+  const requested = env.TERMBRIDGE_SHELL?.trim();
+  const executable = requested || (process.platform === "darwin" ? "/bin/zsh" : "/bin/bash");
+  const kind = path.basename(executable);
+  if (!path.isAbsolute(executable) || (kind !== "zsh" && kind !== "bash")) {
+    throw new Error("TERMBRIDGE_SHELL must be an absolute path to zsh or bash");
+  }
+  fs.accessSync(executable, fs.constants.X_OK);
+  return { executable, args: ["-il"], kind, encoding: "utf-8" };
+}
 
 export function resolvePowerShell(): ShellLaunch {
   if (cachedLaunch && fs.existsSync(cachedLaunch.executable)) {
@@ -80,7 +113,8 @@ export function resolvePowerShell(): ShellLaunch {
 }
 
 export function spawnManagedPty(options: SpawnTerminalOptions): { pty: IPty; launch: ShellLaunch } {
-  const launch = resolvePowerShell();
+  const launch = resolveShell(options.env ? { ...process.env, ...options.env } : process.env);
+  if (!loadConfig().security.allowed_shells.includes(launch.kind)) throw new Error(`Shell ${launch.kind} is not in security.allowed_shells`);
   const inheritedEnv = resolveManagedProxyEnvironment({
     ...process.env,
     ...options.env
@@ -89,18 +123,31 @@ export function spawnManagedPty(options: SpawnTerminalOptions): { pty: IPty; lau
     ...inheritedEnv,
     TERM: "xterm-256color",
     COLORTERM: "truecolor",
+    // Always assigned, so an inherited value can never leak into the shell.
     TERMBRIDGE_INITIAL_COMMAND: options.initialCommand ?? ""
   };
   delete env.TERMBRIDGE_COMMAND;
+  if (process.platform !== "win32") {
+    env.SHELL = launch.executable;
+    // A launch agent may have no locale. Keep valid user UTF-8 locales intact.
+    const utf8Locale = process.platform === "darwin" ? "en_US.UTF-8" : "C.UTF-8";
+    if (env.LC_ALL && !/utf-?8/i.test(env.LC_ALL)) env.LC_ALL = utf8Locale;
+    if (!/utf-?8/i.test(env.LC_ALL || env.LC_CTYPE || env.LANG || "")) env.LC_CTYPE = utf8Locale;
+  }
   const instance = pty.spawn(launch.executable, launch.args, {
     name: "xterm-256color",
     cols: options.cols,
     rows: options.rows,
     cwd: options.cwd,
     env,
-    useConpty: true,
-    useConptyDll: conptyDllAvailable()
+    ...(process.platform === "win32" ? { useConpty: true, useConptyDll: conptyDllAvailable() } : {})
   });
+  if (process.platform !== "win32" && options.initialCommand) {
+    // Queue one command in the interactive shell, after its login/rc files.
+    // A multiline command stays inside the environment variable, so the typed
+    // line is always a single line no matter what the caller passed.
+    instance.write(RUN_INITIAL_COMMAND_POSIX);
+  }
   return { pty: instance, launch };
 }
 
@@ -173,8 +220,22 @@ function normalizeProxyUrl(value: string, scheme: "http" | "socks5"): string {
   return /^[a-z][a-z0-9+.-]*:\/\//i.test(endpoint) ? endpoint : `${scheme}://${endpoint}`;
 }
 
-export function sendCtrlC(instance: IPty): void {
+/**
+ * Deliver an interrupt the way pressing Ctrl+C in a real terminal does.
+ *
+ * Writing \u0003 to the master is not enough on its own: the byte only becomes
+ * SIGINT while the line discipline has ISIG enabled, and an interactive zsh
+ * intermittently still has ZLE's editing modes installed when the byte lands.
+ * The terminal then echoes "^C" and hands the character to the foreground job as
+ * ordinary input, so the job keeps running and the shell prints no new prompt --
+ * reproduced here in roughly one soft stop out of eight. Signalling the
+ * terminal's foreground process group does what the driver would have done. The
+ * write stays so the "^C" echo and ZLE's own line abort still happen when the
+ * shell is sitting at its prompt with nothing running.
+ */
+export function sendCtrlC(instance: IPty, startedAt?: number | null): void {
   instance.write("\u0003");
+  if (process.platform !== "win32") interruptForegroundGroup(instance.pid, startedAt);
 }
 
 export function sendSubmit(instance: IPty, text: string): void {

@@ -2,12 +2,17 @@ import { createRequire } from "node:module";
 
 import type { ScreenSnapshot } from "../protocol/index.js";
 
-export const XTERM_SCROLLBACK = 5000;
+export const XTERM_SCROLLBACK = 1000;
 export const SNAPSHOT_SCROLLBACK_LINES = 500;
 // Hard cap on PTY data waiting for the (single-threaded) xterm parser. The durable log
 // is the source of truth; the screen model drops oldest chunks beyond this bound
-// instead of growing an unbounded promise chain.
+// instead of growing an unbounded promise chain. Count UTF-8 bytes, not JS string
+// length: CJK and other BMP characters are 1 UTF-16 unit but 3 UTF-8 bytes.
 const MAX_PENDING_WRITE_BYTES = 8 * 1024 * 1024;
+
+function utf8Bytes(data: string): number {
+  return Buffer.byteLength(data, "utf8");
+}
 
 const require = createRequire(import.meta.url);
 
@@ -35,33 +40,45 @@ export class ScreenModel {
   version = 0;
   private term: HeadlessTerminal | null = null;
   private fallback: string[] = [];
-  private pendingChunks: string[] = [];
+  private pendingChunks: Array<{ data: string; version: number; bytes: number }> = [];
+  private parsedVersion = 0;
+  private cached: ScreenSnapshot | null = null;
+  // One waiter per snapshotReady() call, each capturing this.version at enqueue
+  // time. Reusing a single waiter lets a timed-out snapshotWithin() satisfy a
+  // later request with a version from before the writes that arrived in between.
+  private snapshotWaiters: Array<{ target: number; resolve: (value: ScreenSnapshot) => void }> = [];
   private pendingBytes = 0;
   private droppedBytes = 0;
+  // Seq of the last hole-free parse. Frozen on the first pending drop so a
+  // snapshot that lost bytes can never report version === durable seq.
+  private trustedVersion: number | null = null;
   private pumpScheduled = false;
   private writeChain = Promise.resolve();
   cols: number;
   rows: number;
 
-  constructor(cols: number, rows: number) {
+  constructor(cols: number, rows: number, scrollback = XTERM_SCROLLBACK) {
     this.cols = cols;
     this.rows = rows;
-    this.term = createHeadless(cols, rows);
+    this.term = createHeadless(cols, rows, scrollback);
   }
 
-  write(data: string): void {
-    this.version += 1;
+  write(data: string, version = this.version + 1): void {
+    this.version = version;
     if (this.term) {
-      this.pendingChunks.push(data);
-      this.pendingBytes += data.length;
+      const bytes = utf8Bytes(data);
+      this.pendingChunks.push({ data, version, bytes });
+      this.pendingBytes += bytes;
       while (this.pendingBytes > MAX_PENDING_WRITE_BYTES && this.pendingChunks.length > 1) {
         const dropped = this.pendingChunks.shift()!;
-        this.pendingBytes -= dropped.length;
-        this.droppedBytes += dropped.length;
+        this.pendingBytes -= dropped.bytes;
+        this.droppedBytes += dropped.bytes;
+        if (this.trustedVersion === null) this.trustedVersion = this.parsedVersion;
       }
       this.schedulePump();
       return;
     }
+    this.parsedVersion = version;
     const normalized = data.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
     for (const chunk of normalized.split("\n")) {
       if (this.fallback.length === 0) this.fallback.push("");
@@ -73,12 +90,7 @@ export class ScreenModel {
     }
   }
 
-  async flush(): Promise<void> {
-    while (this.pendingChunks.length > 0 || this.pumpScheduled) {
-      this.schedulePump();
-      await this.writeChain;
-    }
-  }
+  async flush(): Promise<void> { await this.snapshotReady(); }
 
   stats(): { pendingChunks: number; pendingBytes: number; droppedBytes: number } {
     return {
@@ -95,15 +107,36 @@ export class ScreenModel {
     this.writeChain = this.writeChain
       .then(async () => {
         while (this.pendingChunks.length > 0) {
-          const merged = this.pendingChunks.join("");
-          this.pendingChunks = [];
-          this.pendingBytes = 0;
-          await new Promise<void>((resolve) => term.write(merged, () => resolve()));
+          const batches: Array<{ data: string; version: number }> = [];
+          let bytes = 0;
+          // Queue at most 1 MiB inside xterm. Its parser time budget is checked
+          // between writes, so keep each write small without awaiting a timer
+          // turn between every pair of writes.
+          while (this.pendingChunks.length && bytes < 1024 * 1024) {
+            const parts: string[] = [];
+            let size = 0;
+            let version = this.parsedVersion;
+            while (this.pendingChunks.length && size < 64 * 1024) {
+              const chunk = this.pendingChunks.shift()!;
+              parts.push(chunk.data); size += chunk.bytes; version = chunk.version;
+            }
+            bytes += size;
+            batches.push({ data: parts.join(""), version });
+          }
+          this.pendingBytes -= bytes;
+          await new Promise<void>((resolve) => {
+            for (const [i, batch] of batches.entries()) term.write(batch.data, () => {
+              this.parsedVersion = batch.version;
+              this.resolveWaiters(term, batch.version);
+              if (i === batches.length - 1) resolve();
+            });
+          });
         }
       })
       .catch(() => {})
       .finally(() => {
         this.pumpScheduled = false;
+        if (this.pendingChunks.length > 0) this.schedulePump();
       });
   }
 
@@ -111,20 +144,78 @@ export class ScreenModel {
     this.cols = cols;
     this.rows = rows;
     this.term?.resize(cols, rows);
+    this.cached = null;
   }
 
   async snapshotReady(): Promise<ScreenSnapshot> {
-    await this.flush();
-    return this.snapshot();
+    if (!this.term || this.parsedVersion >= this.version) return this.snapshot();
+    const target = this.version;
+    const promise = new Promise<ScreenSnapshot>((resolve) => {
+      this.snapshotWaiters.push({ target, resolve });
+    });
+    this.schedulePump();
+    return promise;
+  }
+
+  async snapshotWithin(ms: number): Promise<ScreenSnapshot> {
+    let timer: NodeJS.Timeout | undefined;
+    let timedOut = false;
+    let waiter: { target: number; resolve: (value: ScreenSnapshot) => void } | undefined;
+    const ready = (!this.term || this.parsedVersion >= this.version)
+      ? this.snapshot()
+      : new Promise<ScreenSnapshot>((resolve) => {
+          waiter = { target: this.version, resolve };
+          this.snapshotWaiters.push(waiter);
+          this.schedulePump();
+        });
+    const snapshot = await Promise.race([
+      ready,
+      new Promise<ScreenSnapshot>((resolve) => {
+        timer = setTimeout(() => {
+          timedOut = true;
+          resolve(this.cached ?? this.emptySnapshot());
+        }, ms);
+      })
+    ]);
+    if (timer) clearTimeout(timer);
+    // Dropping the waiter on timeout means a later snapshotReady() cannot
+    // observe this target; it captures whatever has been written since.
+    if (timedOut && waiter) this.snapshotWaiters = this.snapshotWaiters.filter((entry) => entry !== waiter);
+    return snapshot;
+  }
+
+  private snapshotVersion(): number {
+    return this.trustedVersion ?? this.parsedVersion;
+  }
+
+  private stamp(snapshot: ScreenSnapshot): ScreenSnapshot {
+    return Object.assign(snapshot, { dropped_bytes: this.droppedBytes });
+  }
+
+  private resolveWaiters(term: HeadlessTerminal, parsedVersion: number): void {
+    if (!this.snapshotWaiters.some((waiter) => parsedVersion >= waiter.target)) return;
+    this.cached = this.stamp(snapshotHeadless(term, this.snapshotVersion()));
+    const remaining: typeof this.snapshotWaiters = [];
+    for (const waiter of this.snapshotWaiters) {
+      if (parsedVersion >= waiter.target) waiter.resolve(this.cached);
+      else remaining.push(waiter);
+    }
+    this.snapshotWaiters = remaining;
+  }
+
+  private emptySnapshot(): ScreenSnapshot {
+    return this.stamp({ cols: this.cols, rows: this.rows, cursor: { x: 0, y: 0 }, alt_screen: false, visible: Array(this.rows).fill(""), scrollback: [], version: this.trustedVersion ?? 0 });
   }
 
   snapshot(): ScreenSnapshot {
     if (this.term) {
-      return snapshotHeadless(this.term, this.version);
+      if (this.parsedVersion < this.version) return this.cached ?? this.emptySnapshot();
+      this.cached = this.stamp(snapshotHeadless(this.term, this.snapshotVersion()));
+      return this.cached;
     }
     const visible = this.fallback.slice(-this.rows);
     while (visible.length < this.rows) visible.push("");
-    return {
+    return this.stamp({
       cols: this.cols,
       rows: this.rows,
       cursor: { x: 0, y: Math.max(0, visible.length - 1) },
@@ -132,16 +223,20 @@ export class ScreenModel {
       visible,
       scrollback: this.fallback.slice(0, Math.max(0, this.fallback.length - this.rows)).slice(-SNAPSHOT_SCROLLBACK_LINES),
       version: this.version
-    };
+    });
   }
 
   dispose(): void {
+    const leftover = this.snapshotWaiters;
+    this.snapshotWaiters = [];
+    const snap = this.cached ?? this.emptySnapshot();
+    for (const waiter of leftover) waiter.resolve(snap);
     this.term?.dispose?.();
     this.term = null;
   }
 }
 
-function createHeadless(cols: number, rows: number): HeadlessTerminal | null {
+function createHeadless(cols: number, rows: number, scrollback: number): HeadlessTerminal | null {
   try {
     // Lazy require keeps daemon boot working if the native-less module fails to load.
     // eslint-disable-next-line @typescript-eslint/no-require-imports
@@ -151,7 +246,7 @@ function createHeadless(cols: number, rows: number): HeadlessTerminal | null {
       cols,
       rows,
       allowProposedApi: true,
-      scrollback: XTERM_SCROLLBACK,
+      scrollback: Math.max(SNAPSHOT_SCROLLBACK_LINES, Math.min(20000, scrollback)),
       disableStdin: true
     }) as unknown as HeadlessTerminal;
   } catch {

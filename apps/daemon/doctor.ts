@@ -12,12 +12,12 @@ import {
   stateRoot,
   tokenPath
 } from "../../packages/security/index.js";
-import { resolvePowerShell } from "../../packages/terminal-core/index.js";
-import { isProcessInJob } from "../../packages/windows-process/index.js";
+import { resolveShell } from "../../packages/terminal-core/index.js";
+import { isProcessInJob } from "../../packages/process-control/index.js";
 import { listNativeTerminalsAsync } from "../../packages/native-console/index.js";
 import { independenceReport } from "./process-tree.js";
 import type { Registry } from "./registry.js";
-import type { SessionManager } from "./sessions.js";
+import { managedTerminalInScope, type SessionManager } from "./sessions.js";
 
 export type DoctorFinding = {
   id: string;
@@ -41,7 +41,7 @@ export async function buildDoctor(
   const config = loadConfig();
   let shell: { executable: string; kind: string; encoding: string } | { error: string };
   try {
-    const launch = resolvePowerShell();
+    const launch = resolveShell();
     shell = { executable: launch.executable, kind: launch.kind, encoding: launch.encoding };
   } catch (error) {
     shell = { error: error instanceof Error ? error.message : String(error) };
@@ -90,7 +90,7 @@ export async function buildDoctor(
     id: "encoding",
     ok: !("error" in shell),
     code: "error" in shell ? ReasonCode.UNSUPPORTED_SHELL : ReasonCode.OK,
-    message: "error" in shell ? shell.error : `PowerShell startup protocol is ${shell.encoding}`
+    message: "error" in shell ? shell.error : `${shell.kind} startup protocol is ${shell.encoding}`
   });
   const natives = await listNativeTerminalsAsync(project.display);
   if (!listed.ok && listed.code === ReasonCode.NO_MANAGED_TERMINAL) {
@@ -116,10 +116,14 @@ export async function buildDoctor(
     code: ReasonCode.OK,
     message: natives.length
       ? `Found ${natives.length} visible Codex native tab(s): ${natives.map((item) => item.name).join(", ")}`
-      : "No Codex native tabs matched this project"
+      : process.platform === "win32"
+        ? "No Codex native tabs matched this project"
+        : "Native Codex screen capture is unavailable on this platform. Use terminal_create or paste a claim command into a terminal; earlier scrollback is not imported."
   });
 
-  const workers = sessions.workerHealth();
+  const scopedRows = registry.listAll().filter((row) => managedTerminalInScope(row, { key: project.key, gitCommonDir: git.gitCommonDir }));
+  const scopedIds = new Set(scopedRows.map((row) => row.id));
+  const workers = sessions.workerHealth().filter((worker) => scopedIds.has(worker.id));
   const deadWorkers = workers.filter((worker) => !worker.ok);
   if (deadWorkers.length) {
     findings.push({
@@ -138,7 +142,7 @@ export async function buildDoctor(
     });
   }
 
-  const lost = registry.listAll().filter((row) => row.status === "LOST");
+  const lost = scopedRows.filter((row) => row.status === "LOST");
   if (lost.length) {
     findings.push({
       id: "lost_terminals",
@@ -153,7 +157,7 @@ export async function buildDoctor(
     || findings.find((finding) => !finding.ok && finding.code === ReasonCode.NO_MANAGED_TERMINAL)
     || findings.find((finding) => !finding.ok);
 
-  const recoveries: Recovery[] = listed.recoveries ?? [];
+  const recoveries: Recovery[] = [...(listed.recoveries ?? [])];
   if (lost.length && !recoveries.some((item) => item.action === "create")) {
     recoveries.push({
       action: "create",
@@ -195,6 +199,13 @@ export async function buildDoctor(
       startup_protocol: "utf-8",
       shell
     },
+    capabilities: {
+      platform: process.platform,
+      managed_terminals: true,
+      native_screen_capture: process.platform === "win32",
+      claim: true,
+      autostart: process.platform === "darwin" ? "launch_agent" : config.daemon.start_mode
+    },
     paths: {
       state_root: stateRoot(),
       project: project,
@@ -206,6 +217,6 @@ export async function buildDoctor(
     workers,
     // Recent lifecycle transitions answer "why is this terminal DETACHED/LOST"
     // instead of leaving the caller to guess which path flipped the status.
-    state_transitions: sessions.stateTransitions(20)
+    state_transitions: sessions.stateTransitions(200).filter((item) => scopedIds.has(item.id)).slice(-20)
   };
 }

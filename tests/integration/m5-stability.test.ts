@@ -1,3 +1,4 @@
+import { outputCommand } from "../helpers/shell.js";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -54,7 +55,7 @@ test("wait, search, lease conflict, and ui.status", async () => {
   const sent = await a.request("terminal.send", {
     id,
     generation,
-    text: "Write-Output 'wait-hit search-needle'",
+    text: outputCommand("wait-hit search-needle"),
     submit: true
   });
   assert.equal(sent.ok, true, sent.message);
@@ -77,7 +78,7 @@ test("wait, search, lease conflict, and ui.status", async () => {
   const blocked = await b.request("terminal.send", {
     id,
     generation,
-    text: "Write-Output 'nope'",
+    text: outputCommand("nope"),
     submit: true,
     project_root: home
   });
@@ -88,7 +89,7 @@ test("wait, search, lease conflict, and ui.status", async () => {
   const after = await b.request("terminal.send", {
     id,
     generation,
-    text: "Write-Output 'lease-free'",
+    text: outputCommand("lease-free"),
     submit: true,
     project_root: home
   });

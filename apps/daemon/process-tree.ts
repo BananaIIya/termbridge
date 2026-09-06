@@ -8,7 +8,7 @@ export type ProcessInfo = {
 };
 
 const FORBIDDEN_NAME = /^(codex|chatgpt|termbridge-mcp)(\.exe)?$/i;
-const FORBIDDEN_CMD = /termbridge-mcp|@openai[\\/]codex|chatgpt\.exe|\\codex\.exe/i;
+const FORBIDDEN_CMD = /\/(?:Codex|ChatGPT)\.app\/|termbridge-mcp|@openai[\\/]codex|chatgpt\.exe|\\codex\.exe/i;
 const INDEPENDENCE_CACHE_MS = 30_000;
 
 type IndependenceReport = {

@@ -1,7 +1,8 @@
+import { setImmediate as yieldTurn } from "node:timers/promises";
 import fs from "node:fs";
 import path from "node:path";
 
-import { MAX_SEARCH_HITS } from "../protocol/index.js";
+import { MAX_SEARCH_HITS, compileUserRegex } from "../protocol/index.js";
 import { atomicWriteFileAsync, atomicWriteFileSync, logsRoot } from "../security/index.js";
 
 export type OutputEvent = {
@@ -12,6 +13,7 @@ export type OutputEvent = {
 
 export type ReadOptions = {
   fromSeq: number;
+  fromOffset?: number;
   maxBytes: number;
   maxLines: number;
 };
@@ -19,13 +21,19 @@ export type ReadOptions = {
 export type ReadSlice = {
   events: OutputEvent[];
   nextSeq: number;
+  nextOffset?: number;
+  requiredBytes?: number;
   truncated: boolean;
   gap: boolean;
   oldestSeq: number;
   latestSeq: number;
 };
 
+type RecordPosition = { seq: number; offset: number };
+const POSITION_STRIDE = 16 * 1024;
+
 export type SegmentMeta = {
+  positions?: RecordPosition[];
   file: string;
   firstSeq: number;
   lastSeq: number;
@@ -47,6 +55,7 @@ export type OutputStoreOptions = {
   writable?: boolean;
   /** Load the memory tail on open. Read-only consumers (daemon read/inspect/search) pass false. */
   hydrate?: boolean;
+  retention?: { maxDiskBytes: number; maxAgeMs: number };
 };
 
 type DiskRecord = {
@@ -62,6 +71,8 @@ type DiskJob = {
   reject: (error: unknown) => void;
 };
 
+export const MAX_RECORD_BYTES = 32 * 1024 * 1024;
+
 const BIN_MAGIC = Buffer.from("TBL1");
 const INDEX_FLUSH_MS = 1000;
 
@@ -73,6 +84,7 @@ export class OutputStore {
   persistenceState: "healthy" | "degraded" = "healthy";
   oldestSeq = 1;
   readonly logDir: string;
+  private readonly retention?: { maxDiskBytes: number; maxAgeMs: number };
   private events: OutputEvent[] = [];
   private memBytes = 0;
   private readonly maxMemBytes: number;
@@ -93,6 +105,7 @@ export class OutputStore {
 
   constructor(options: OutputStoreOptions) {
     this.logDir = path.join(logsRoot(), options.terminalId, String(options.generation));
+    this.retention = options.retention;
     this.maxMemBytes = Math.max(64, options.maxMemoryBytes ?? 32 * 1024 * 1024);
     this.maxSegmentBytes = Math.max(256, options.maxSegmentBytes ?? 4 * 1024 * 1024);
     this.writable = options.writable !== false;
@@ -129,6 +142,7 @@ export class OutputStore {
    */
   appendAsync(data: Buffer): Promise<OutputEvent> {
     if (this.closed || !this.writable) return Promise.reject(new Error("OutputStore is closed"));
+    if (data.length > MAX_RECORD_BYTES) return Promise.reject(new Error(`Output record exceeds ${MAX_RECORD_BYTES} bytes`));
     const event: OutputEvent = { seq: this.latestSeq + 1, ts: Date.now(), bytes: data };
     this.latestSeq = event.seq;
     const durable = new Promise<void>((resolve, reject) => {
@@ -141,18 +155,54 @@ export class OutputStore {
   read(options: ReadOptions): ReadSlice {
     const gap = options.fromSeq < this.oldestSeq;
     const start = gap ? this.oldestSeq : options.fromSeq;
+    const events: OutputEvent[] = [];
+    let bytesLeft = options.maxBytes;
+    let linesLeft = options.maxLines;
+    let nextSeq = start;
+    let nextOffset = gap ? 0 : (options.fromOffset ?? 0);
+    let truncated = false;
+    let requiredBytes: number | undefined;
+    for (const event of this.iterateEvents(start)) {
+      const offset = event.seq === start ? nextOffset : 0;
+      let end = Math.min(event.bytes.length, offset + bytesLeft);
+      // Never return half a UTF-8 code point, even with a one-byte limit.
+      while (end > offset && end < event.bytes.length && (event.bytes[end]! & 0xc0) === 0x80) end--;
+      if (end === offset && offset < event.bytes.length) {
+        if (!events.length) {
+          let boundary = offset + 1;
+          while (boundary < event.bytes.length && (event.bytes[boundary]! & 0xc0) === 0x80) boundary++;
+          requiredBytes = boundary - offset;
+        }
+        truncated = true; break;
+      }
+      for (let i = offset; i < end; i++) {
+        if (linesLeft <= 0) { end = i; break; }
+        if (event.bytes[i] === 10 || (event.bytes[i] === 13 && event.bytes[i + 1] !== 10)) linesLeft--;
+      }
+      if (end > offset) {
+        const part = event.bytes.subarray(offset, end);
+        events.push({ ...event, bytes: part });
+        bytesLeft -= part.length;
+      }
+      if (end < event.bytes.length) {
+        nextSeq = event.seq; nextOffset = end; truncated = true; break;
+      }
+      nextSeq = event.seq + 1; nextOffset = 0;
+      if (bytesLeft <= 0 || linesLeft <= 0) { truncated = nextSeq <= this.durableSeq; break; }
+    }
+    return { events, nextSeq, nextOffset, requiredBytes, truncated, gap, oldestSeq: this.oldestSeq, latestSeq: this.durableSeq };
+  }
+
+  private *iterateEvents(start: number): Generator<OutputEvent> {
     const memOldest = this.events[0]?.seq ?? this.latestSeq + 1;
-    const collected =
-      start >= memOldest ? this.collectFromMemory(start, options) : this.collectFromDisk(start, options);
-    const nextSeq = collected.events.length ? collected.events[collected.events.length - 1]!.seq + 1 : start;
-    return {
-      events: collected.events,
-      nextSeq,
-      truncated: collected.truncated,
-      gap,
-      oldestSeq: this.oldestSeq,
-      latestSeq: this.latestSeq
-    };
+    if (start >= memOldest) {
+      for (const event of this.events) if (event.seq >= start) yield event;
+      return;
+    }
+    for (const segment of this.index.segments) {
+      if (segment.lastSeq < start) continue;
+      for (const event of iterateSegmentFile(path.join(this.logDir, segment.file), start, segment)) if (event.seq >= start) yield event;
+    }
   }
 
   recentText(maxBytes: number): string {
@@ -165,61 +215,104 @@ export class OutputStore {
         total += event.bytes.length;
         if (total >= maxBytes) break;
       }
-      parts.reverse();
-      const buf = Buffer.concat(parts);
-      return buf.subarray(Math.max(0, buf.length - maxBytes)).toString("utf8");
+      return decodeRecentTail(parts, maxBytes);
     }
-    // Read-only stores skip hydration; collect the newest bytes from disk instead.
+    // Read-only stores skip hydration; walk segments from the end and, inside
+    // each one, start at a sparse-index position near the tail so an 8 KiB
+    // inspect does not parse a multi-megabyte segment from byte 0.
     const parts: Buffer[] = [];
     let total = 0;
     outer: for (let i = this.index.segments.length - 1; i >= 0; i -= 1) {
       const segment = this.index.segments[i]!;
-      const events = readSegmentFile(path.join(this.logDir, segment.file));
+      const events = readSegmentTail(path.join(this.logDir, segment.file), segment, maxBytes - total);
       for (let j = events.length - 1; j >= 0; j -= 1) {
         parts.push(events[j]!.bytes);
         total += events[j]!.bytes.length;
         if (total >= maxBytes) break outer;
       }
     }
-    parts.reverse();
-    const buf = Buffer.concat(parts);
-    return buf.subarray(Math.max(0, buf.length - maxBytes)).toString("utf8");
+    return decodeRecentTail(parts, maxBytes);
   }
 
   lastEventTs(): number | null {
     return this.events.length ? this.events[this.events.length - 1]!.ts : null;
   }
 
-  search(input: { query: string; regex?: boolean; fromSeq?: number; maxHits?: number; matcher?: (text: string) => boolean }): Array<{
-    seq: number;
-    ts: number;
-    text: string;
-  }> {
+  async search(input: { query: string; regex?: boolean; fromSeq?: number; maxHits?: number; timeoutMs?: number }): Promise<Array<{ seq: number; ts: number; text: string }>> {
     const maxHits = Math.max(1, Math.min(MAX_SEARCH_HITS, input.maxHits ?? 20));
-    const start = input.fromSeq ?? this.oldestSeq;
-    const matcher = input.matcher ?? defaultMatcher(input.query, input.regex);
+    const regex = input.regex ? compileUserRegex(input.query) : null;
+    const deadline = Date.now() + (input.timeoutMs ?? 5000);
     const hits: Array<{ seq: number; ts: number; text: string }> = [];
-    const visit = (event: OutputEvent): boolean => {
-      if (event.seq < start) return false;
-      const text = event.bytes.toString("utf8");
-      if (!matcher(text)) return false;
-      hits.push({ seq: event.seq, ts: event.ts, text: snippetAround(text, input.query, input.regex) });
-      return hits.length >= maxHits;
+    let batch: Array<{ seq: number; ts: number; text: string }> = [];
+    let chars = 0;
+    const flush = async () => {
+      if (Date.now() >= deadline) throw new Error("Search query exceeded its execution budget");
+      const matches = regex
+        ? await regex.batch(batch.map((line) => line.text), deadline - Date.now())
+        : batch.flatMap((line, i) => line.text.includes(input.query) ? [i] : []);
+      for (const i of matches) {
+        const line = batch[i]!;
+        hits.push({ ...line, text: snippetAround(line.text, input.query, input.regex) });
+        if (hits.length >= maxHits) break;
+      }
+      batch = []; chars = 0;
+      await yieldTurn(); // disk and literal scans yield too, not just regex work
     };
-    const memOldest = this.events[0]?.seq ?? this.latestSeq + 1;
-    if (start >= memOldest) {
-      for (const event of this.events) {
-        if (visit(event)) return hits;
-      }
-      return hits;
-    }
-    for (const segment of this.index.segments) {
-      if (segment.lastSeq < start) continue;
-      for (const event of iterateSegmentFile(path.join(this.logDir, segment.file))) {
-        if (visit(event)) return hits;
+    for (const line of this.searchLines(input.fromSeq ?? this.oldestSeq, input.query.length)) {
+      batch.push(line); chars += line.text.length;
+      if (chars >= 256 * 1024 || batch.length >= 4096) {
+        await flush();
+        if (hits.length >= maxHits) return hits;
       }
     }
+    if (batch.length && hits.length < maxHits) await flush();
     return hits;
+  }
+
+  private *searchLines(start: number, queryLength: number): Generator<{ seq: number; ts: number; text: string }> {
+    let pending = "";
+    let seq = start;
+    let ts = 0;
+    const window = Math.max(64 * 1024, queryLength * 2);
+    for (const event of this.iterateEvents(start)) {
+      if (!pending) { seq = event.seq; ts = event.ts; }
+      pending += event.bytes.toString("utf8");
+      while (pending) {
+        const end = pending.indexOf("\n");
+        if (end >= 0 && end <= window) {
+          yield { seq, ts, text: pending.slice(0, end) };
+          pending = pending.slice(end + 1); seq = event.seq; ts = event.ts;
+        } else if (pending.length > window) {
+          yield { seq, ts, text: pending.slice(0, window) };
+          pending = pending.slice(window - Math.max(4096, queryLength)); seq = event.seq; ts = event.ts;
+        } else break;
+      }
+    }
+    if (pending) yield { seq, ts, text: pending };
+  }
+
+  /** Called by the owning worker; never race a daemon against its writable index. */
+  sweepRetained(): Promise<void> {
+    this.writeChain = this.writeChain.then(() => this.pruneRetainedSegments());
+    return this.writeChain;
+  }
+
+  private async pruneRetainedSegments(): Promise<void> {
+    if (!this.retention || this.closed) return;
+    await this.persistChain;
+    let bytes = this.index.segments.reduce((sum, segment) => sum + segment.bytes, 0);
+    const now = Date.now();
+    const active = this.index.segments.at(-1);
+    if (this.currentFile && active && now - active.createdAt > this.retention.maxAgeMs) {
+      await this.closeHandle();
+      this.currentFile = null;
+    }
+    if (!this.index.segments.some((s) => path.join(this.logDir, s.file) !== this.currentFile && (bytes > this.retention!.maxDiskBytes || now - s.createdAt > this.retention!.maxAgeMs))) return;
+    this.dropSegments((segment) => {
+      if (bytes <= this.retention!.maxDiskBytes && now - segment.createdAt <= this.retention!.maxAgeMs) return false;
+      bytes -= segment.bytes;
+      return true;
+    });
   }
 
   stats(): { oldestSeq: number; latestSeq: number; durableSeq: number; memEvents: number; diskBytes: number; segments: number; persistenceState: string } {
@@ -330,45 +423,6 @@ export class OutputStore {
     }
   }
 
-  private collectFromMemory(start: number, options: ReadOptions): { events: OutputEvent[]; truncated: boolean } {
-    const collected: OutputEvent[] = [];
-    let bytes = 0;
-    let lines = 0;
-    let truncated = false;
-    for (const event of this.events) {
-      if (event.seq < start) continue;
-      const added = takeEvent(collected, event, bytes, lines, options);
-      if (added === "stop") {
-        truncated = true;
-        break;
-      }
-      bytes += event.bytes.length;
-      lines += countLines(event.bytes);
-    }
-    return { events: collected, truncated };
-  }
-
-  private collectFromDisk(start: number, options: ReadOptions): { events: OutputEvent[]; truncated: boolean } {
-    const collected: OutputEvent[] = [];
-    let bytes = 0;
-    let lines = 0;
-    let truncated = false;
-    for (const segment of this.index.segments) {
-      if (segment.lastSeq < start) continue;
-      for (const event of iterateSegmentFile(path.join(this.logDir, segment.file))) {
-        if (event.seq < start) continue;
-        const added = takeEvent(collected, event, bytes, lines, options);
-        if (added === "stop") {
-          truncated = true;
-          return { events: collected, truncated };
-        }
-        bytes += event.bytes.length;
-        lines += countLines(event.bytes);
-      }
-    }
-    return { events: collected, truncated };
-  }
-
   /**
    * Serial journal drain. Exactly one batch is in flight at a time so record
    * ordering on disk matches seq ordering, and every write uses an explicit
@@ -392,6 +446,7 @@ export class OutputStore {
         if (current.firstSeq === 0) current.firstSeq = job.event.seq;
         current.lastSeq = job.event.seq;
         current.bytes = this.currentFileSize;
+        if (this.format === "bin") recordPosition(current.positions ??= [], job.event.seq, this.currentFileSize - rec.length);
         this.index.latestSeq = job.event.seq;
         if (this.index.oldestSeq < 1 || (this.index.segments.length === 1 && current.firstSeq === job.event.seq)) {
           this.index.oldestSeq = this.index.segments[0]?.firstSeq || job.event.seq;
@@ -417,6 +472,7 @@ export class OutputStore {
       return;
     }
     this.persistenceState = "healthy";
+    await this.pruneRetainedSegments();
     void this.persistIndexAsync(false);
   }
 
@@ -480,21 +536,22 @@ export class OutputStore {
       firstSeq: 0,
       lastSeq: 0,
       bytes: BIN_MAGIC.length,
-      createdAt: Date.now()
+      createdAt: Date.now(),
+      positions: []
     });
     // Persist before any record lands so a crash can never orphan a data segment.
     await this.persistIndexAsync(true);
   }
 
   private nextSegmentPath(): string {
-    const next = this.index.segments.length + 1;
+    const next = Math.max(0, ...this.index.segments.map((segment) => Number(/segment-(\d+)/.exec(segment.file)?.[1]) || 0)) + 1;
     return path.join(this.logDir, `segment-${String(next).padStart(6, "0")}.tblog`);
   }
 
   /** Async index persist used by the journal chain; serialized via persistChain. */
   private persistIndexAsync(force: boolean): Promise<void> {
     if (!this.writable) return Promise.resolve();
-    const run = (async () => {
+    const run = async () => {
       if (!force) {
         if (this.indexTimer) return;
         this.indexTimer = setTimeout(() => {
@@ -514,8 +571,8 @@ export class OutputStore {
       } catch {
         // directory may already have been deleted
       }
-    })();
-    this.persistChain = this.persistChain.then(() => run);
+    };
+    this.persistChain = this.persistChain.then(run);
     return this.persistChain;
   }
 
@@ -589,6 +646,15 @@ export function sweepRetention(options: { maxDiskBytes: number; maxAgeMs: number
   let total = 0;
   for (const dir of dirs) {
     if (!fs.existsSync(dir)) continue;
+    if (protect.has(dir)) {
+      // A live worker owns this directory and its segments are never deletion
+      // candidates. Its active segment is also permanently ahead of index.json,
+      // so loadOrRebuildIndex would re-read and re-parse the whole segment on
+      // every sweep. The bytes still count toward the global cap, so measure
+      // them with stat() instead.
+      total += segmentBytesOnDisk(dir);
+      continue;
+    }
     const index = indexFor(dir);
     for (const segment of index.segments) {
       total += segment.bytes;
@@ -601,9 +667,6 @@ export function sweepRetention(options: { maxDiskBytes: number; maxAgeMs: number
   for (const candidate of candidates) {
     if (total <= options.maxDiskBytes) break;
     if (protect.has(candidate.dir)) continue;
-    const index = indexFor(candidate.dir);
-    const last = index.segments[index.segments.length - 1];
-    if (last && last.file === candidate.segment.file) continue;
     const full = path.join(candidate.dir, candidate.segment.file);
     try {
       fs.rmSync(full, { force: true });
@@ -632,6 +695,25 @@ export function sweepRetention(options: { maxDiskBytes: number; maxAgeMs: number
   return { deletedSegments, deletedDirs, bytes: Math.max(0, total) };
 }
 
+/** Segment bytes for a directory whose index cannot be trusted (a live worker is
+ *  still appending to it), without reading or parsing any segment contents. */
+function segmentBytesOnDisk(dir: string): number {
+  let bytes = 0;
+  try {
+    for (const name of fs.readdirSync(dir)) {
+      if (!name.endsWith(".tblog")) continue;
+      try {
+        bytes += fs.statSync(path.join(dir, name)).size;
+      } catch {
+        // raced with the owning worker; skip this segment
+      }
+    }
+  } catch {
+    // directory disappeared between listing and reading
+  }
+  return bytes;
+}
+
 export function diskUsageBytes(): { bytes: number; segments: number } {
   let bytes = 0;
   let segments = 0;
@@ -644,26 +726,23 @@ export function diskUsageBytes(): { bytes: number; segments: number } {
 }
 
 function snippetAround(text: string, query: string, regex?: boolean): string {
-  let idx = query ? text.indexOf(query) : 0;
-  if (idx < 0 && regex) {
-    try {
-      const match = new RegExp(query, "m").exec(text);
-      idx = match?.index ?? 0;
-    } catch {
-      idx = 0;
+  let idx = 0;
+  if (query) {
+    if (regex) {
+      // The query is a pattern, not a literal; indexOf would miss and the
+      // snippet would fall back to the start of a (possibly long) line.
+      try {
+        idx = new RegExp(query, "m").exec(text)?.index ?? 0;
+      } catch {
+        idx = 0;
+      }
+    } else {
+      idx = text.indexOf(query);
+      if (idx < 0) idx = 0;
     }
   }
-  if (idx < 0) idx = 0;
   const start = Math.max(0, idx - 80);
   return text.slice(start, start + 500);
-}
-
-function defaultMatcher(query: string, regex?: boolean): (text: string) => boolean {
-  if (regex) {
-    const re = new RegExp(query, "m");
-    return (text) => re.test(text);
-  }
-  return (text) => text.includes(query);
 }
 
 function indexPath(dir: string): string {
@@ -756,38 +835,117 @@ function detectFormat(file: string): "bin" | "jsonl" {
   }
 }
 
-function* iterateSegmentFile(file: string): Generator<OutputEvent> {
+// Legacy journals gain an in-memory sparse index while read. Bound this cache
+// and validate file identity so retention/recreation never reuses stale offsets.
+const legacyPositions = new Map<string, { identity: string; size: number; positions: RecordPosition[] }>();
+
+function recordPosition(positions: RecordPosition[], seq: number, offset: number): void {
+  const last = positions.at(-1);
+  if (!last || (seq > last.seq && offset - last.offset >= POSITION_STRIDE)) positions.push({ seq, offset });
+}
+
+function decodeRecentTail(parts: Buffer[], maxBytes: number): string {
+  parts.reverse();
+  const buf = Buffer.concat(parts);
+  let start = Math.max(0, buf.length - maxBytes);
+  // A byte-budget cut can land on a continuation; skip it so the string never
+  // starts with a truncated UTF-8 sequence (and never exceeds maxBytes).
+  while (start > 0 && start < buf.length && (buf[start]! & 0xc0) === 0x80) start += 1;
+  return buf.subarray(start).toString("utf8");
+}
+
+function seqNearEnd(segment: SegmentMeta, neededPayload: number): number {
+  const positions = segment.positions;
+  if (!positions?.length) return segment.firstSeq || 1;
+  // One stride of extra file bytes covers record headers so a dense run of
+  // tiny records still fills `neededPayload` without scanning from seq 1.
+  const want = neededPayload + POSITION_STRIDE;
+  for (let i = positions.length - 1; i >= 0; i -= 1) {
+    const pos = positions[i]!;
+    if (i === 0 || segment.bytes - pos.offset >= want) return pos.seq;
+  }
+  return positions[0]!.seq;
+}
+
+function readSegmentTail(file: string, segment: SegmentMeta, neededPayload: number): OutputEvent[] {
+  let want = neededPayload;
+  for (;;) {
+    const startSeq = seqNearEnd(segment, want);
+    const events = [...iterateSegmentFile(file, startSeq, segment)];
+    let got = 0;
+    for (const event of events) got += event.bytes.length;
+    if (got >= neededPayload || startSeq <= (segment.firstSeq || 1) || want >= segment.bytes) return events;
+    want += POSITION_STRIDE;
+  }
+}
+
+function* iterateSegmentFile(file: string, fromSeq = 1, segment?: SegmentMeta): Generator<OutputEvent> {
   if (!fs.existsSync(file)) return;
   const fd = fs.openSync(file, "r");
   try {
     const magic = Buffer.alloc(4);
     const n = fs.readSync(fd, magic, 0, 4, 0);
     if (n >= 4 && magic.equals(BIN_MAGIC)) {
-      yield* iterateBinaryFd(fd);
+      const stat = fs.fstatSync(fd);
+      let positions = segment?.positions;
+      if (!positions?.length) {
+        const identity = `${stat.dev}:${stat.ino}:${stat.birthtimeMs}`;
+        let entry = legacyPositions.get(file);
+        if (!entry || entry.identity !== identity || stat.size < entry.size) {
+          entry = { identity, size: stat.size, positions: [] };
+        }
+        legacyPositions.delete(file);
+        if (legacyPositions.size >= 64) legacyPositions.delete(legacyPositions.keys().next().value!);
+        legacyPositions.set(file, entry);
+        entry.size = stat.size;
+        positions = entry.positions;
+        if (segment) segment.positions = positions;
+      }
+      let lo = 0, hi = positions.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (positions[mid]!.seq <= fromSeq) lo = mid + 1; else hi = mid;
+      }
+      const position = positions[Math.max(0, lo - 1)];
+      const offset = position && position.seq <= fromSeq && Number.isSafeInteger(position.offset) && position.offset >= 4 && position.offset < stat.size ? position.offset : 4;
+      yield* iterateBinaryFd(fd, fromSeq, offset, stat.size, positions);
       return;
     }
   } finally {
     fs.closeSync(fd);
   }
-  yield* readJsonlSegment(fs.readFileSync(file, "utf8"));
+  for (const event of readJsonlSegment(fs.readFileSync(file, "utf8"))) if (event.seq >= fromSeq) yield event;
 }
 
-function* iterateBinaryFd(fd: number): Generator<OutputEvent> {
-  const head = Buffer.alloc(16);
-  let offset = 4;
-  while (true) {
-    const n = fs.readSync(fd, head, 0, 16, offset);
-    if (n < 16) return;
+function* iterateBinaryFd(fd: number, fromSeq: number, offset: number, size: number, positions: RecordPosition[]): Generator<OutputEvent> {
+  const buffer = Buffer.allocUnsafe(64 * 1024);
+  let base = -1, used = 0;
+  const readAt = (position: number, length: number): Buffer | null => {
+    if (position + length > size) return null;
+    if (length > buffer.length) {
+      const bytes = Buffer.allocUnsafe(length);
+      return fs.readSync(fd, bytes, 0, length, position) === length ? bytes : null;
+    }
+    if (position < base || position + length > base + used) {
+      base = position;
+      used = fs.readSync(fd, buffer, 0, Math.min(buffer.length, size - base), base);
+    }
+    return position + length <= base + used ? buffer.subarray(position - base, position - base + length) : null;
+  };
+  while (offset + 16 <= size) {
+    const head = readAt(offset, 16);
+    if (!head) return;
     const seq = head.readUInt32LE(0);
     const ts = Number(head.readBigUInt64LE(4));
     const len = head.readUInt32LE(12);
-    if (len < 0 || len > 32 * 1024 * 1024) return;
-    const bytes = Buffer.alloc(len);
-    if (len > 0) {
-      const got = fs.readSync(fd, bytes, 0, len, offset + 16);
-      if (got < len) return;
+    if (len > MAX_RECORD_BYTES || offset + 16 + len > size) return;
+    recordPosition(positions, seq, offset);
+    if (seq >= fromSeq) {
+      const bytes = readAt(offset + 16, len);
+      if (!bytes) return;
+      // Copies must outlive the reusable read buffer and the next iterator page.
+      yield { seq, ts, bytes: Buffer.from(bytes) };
     }
-    yield { seq, ts, bytes };
     offset += 16 + len;
   }
 }
@@ -808,34 +966,4 @@ function readJsonlSegment(text: string): OutputEvent[] {
     }
   }
   return events;
-}
-
-function takeEvent(
-  collected: OutputEvent[],
-  event: OutputEvent,
-  bytes: number,
-  lines: number,
-  options: ReadOptions
-): "ok" | "stop" {
-  const eventLines = countLines(event.bytes);
-  if (collected.length > 0 && (bytes + event.bytes.length > options.maxBytes || lines + eventLines > options.maxLines)) {
-    return "stop";
-  }
-  collected.push(event);
-  return "ok";
-}
-
-function countLines(buf: Buffer): number {
-  if (buf.length === 0) return 1;
-  let n = 1;
-  for (let i = 0; i < buf.length; i += 1) {
-    const c = buf[i]!;
-    if (c === 10) {
-      n += 1;
-    } else if (c === 13) {
-      n += 1;
-      if (buf[i + 1] === 10) i += 1;
-    }
-  }
-  return n;
 }

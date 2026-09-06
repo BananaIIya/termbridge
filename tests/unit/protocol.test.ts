@@ -80,6 +80,7 @@ test("sequenced writer records a gap for frames skipped under backpressure", () 
   assert.equal(writer.write(encodeFrame({ n: 1 }), 1), "wrote");
   assert.equal(writer.write(encodeFrame({ n: 2 }), 2), "skipped");
   assert.equal(writer.write(encodeFrame({ n: 3 }), 3), "skipped");
+  assert.equal(events.length, 1, "skipped frames must never be queued on the socket");
   assert.ok(drain);
   drain!();
   assert.deepEqual(gaps, [{ fromSeq: 2, toSeq: 3 }]);
@@ -137,4 +138,22 @@ test("heartbeat requires consecutive misses before lost", () => {
   const lost = recordHeartbeatResult(misses, false);
   assert.equal(lost.declareLost, true);
   assert.equal(recordHeartbeatResult(lost.misses, true).misses, 0);
+});
+
+test("cursor preserves event byte offsets and rejects malformed offsets", () => {
+  const parts = { terminalId: "partial", generation: 1, nextSeq: 2, byteOffset: 10 };
+  assert.deepEqual(decodeCursor(encodeCursor(parts)), parts);
+  assert.equal(decodeCursor("tb1:x:1:1:-1"), null);
+});
+
+test("valid but catastrophic regex is stopped without blocking other work", async () => {
+  const re = compileUserRegex("(a|aa)+$");
+  const before = Date.now();
+  let ticks = 0;
+  const timer = setInterval(() => { ticks++; }, 10);
+  try { await assert.rejects(() => re.test("a".repeat(50000) + "!"), /budget/); }
+  finally { clearInterval(timer); }
+  assert.ok(Date.now() - before < 3000);
+  assert.ok(ticks >= 3, "regex must leave the event loop responsive");
+  assert.equal(await compileUserRegex("^ready-\\d+$").test("ready-42"), true);
 });

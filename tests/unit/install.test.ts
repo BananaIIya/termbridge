@@ -11,10 +11,13 @@ import {
   localMarketplace,
   pluginManifest,
   portableMcpConfig,
+  repairUnusableAllowedShells,
   stripTomlPrefix,
   upsertTomlBlock,
-  validatePluginLayout
+  validatePluginLayout,
+  windowsCmdWrapper
 } from "../../apps/cli/install.js";
+import { DEFAULT_CONFIG } from "../../packages/security/index.js";
 
 test("stripTomlPrefix removes only the TermBridge MCP block", () => {
   const source = `
@@ -65,10 +68,15 @@ test("committed .mcp.json is a portable shim, not a machine-absolute launch", ()
   const portable = portableMcpConfig();
   assert.equal(portable.termbridge.command, "node");
   assert.deepEqual(portable.termbridge.args, ["./bin/termbridge-mcp.mjs"]);
+  // Claude Code reads mcpServers; the Codex plugin manifest reads the bare key.
+  assert.deepEqual(portable.mcpServers.termbridge, portable.termbridge);
   const onDisk = JSON.parse(fs.readFileSync(path.join(repoRootFromTest(), ".mcp.json"), "utf8")) as {
+    mcpServers: { termbridge: { command: string; args: string[] } };
     termbridge: { command: string; args: string[] };
   };
   assert.equal(onDisk.termbridge.command, "node");
+  assert.equal(onDisk.mcpServers.termbridge.command, "node");
+  assert.deepEqual(onDisk.mcpServers.termbridge, onDisk.termbridge);
   assert.ok(onDisk.termbridge.args.every((part) => part.startsWith("./")));
   assert.ok(fs.existsSync(path.join(repoRootFromTest(), "bin", "termbridge-mcp.mjs")));
 });
@@ -78,8 +86,43 @@ test("logon task launches compiled daemon from the repo working directory", () =
   const root = repoRootFromTest();
   assert.equal(launch.workingDirectory, root);
   assert.equal(launch.execute, process.execPath);
-  assert.match(launch.argument.replaceAll("\\", "/"), /dist\/apps\/daemon\/main\.js$/);
+  assert.match(launch.argument.replaceAll("\\", "/"), /dist\/apps\/daemon\/main\.js/);
   assert.doesNotMatch(launch.argument, /--import/);
+  assert.match(launch.argument, /TERMBRIDGE_HOME/);
+});
+
+test("Windows cmd wrappers pin TERMBRIDGE_HOME without eating spaces", () => {
+  const home = "C:\\Users\\me\\App Data\\TermBridge";
+  const node = "C:\\Program Files\\nodejs\\node.exe";
+  const body = windowsCmdWrapper(node, `"cli.js"`, home);
+  assert.equal(
+    body,
+    `@echo off\r\nset "TERMBRIDGE_HOME=${home}"\r\n"${node}" "cli.js" %*\r\n`
+  );
+});
+
+test("allowed_shells repair resets only an unusable allowlist", () => {
+  const platform = DEFAULT_CONFIG.security.allowed_shells;
+  const foreign = platform.includes("zsh") ? ["powershell"] : ["zsh"];
+
+  const broken = structuredClone(DEFAULT_CONFIG);
+  broken.security.allowed_shells = foreign;
+  assert.equal(repairUnusableAllowedShells(broken), true);
+  assert.deepEqual(broken.security.allowed_shells, platform);
+
+  const empty = structuredClone(DEFAULT_CONFIG);
+  empty.security.allowed_shells = [];
+  assert.equal(repairUnusableAllowedShells(empty), true);
+  assert.deepEqual(empty.security.allowed_shells, platform);
+
+  const subset = structuredClone(DEFAULT_CONFIG);
+  subset.security.allowed_shells = [platform[0]!];
+  assert.equal(repairUnusableAllowedShells(subset), false);
+  assert.deepEqual(subset.security.allowed_shells, [platform[0]!]);
+
+  const already = structuredClone(DEFAULT_CONFIG);
+  assert.equal(repairUnusableAllowedShells(already), false);
+  assert.deepEqual(already.security.allowed_shells, platform);
 });
 
 function repoRootFromTest(): string {

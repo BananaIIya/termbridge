@@ -32,7 +32,7 @@ test("kimi wire.jsonl becomes user and assistant turns", () => {
   fs.mkdirSync(path.join(dir, "agents", "main"), { recursive: true });
   fs.writeFileSync(
     path.join(dir, "state.json"),
-    JSON.stringify({ id: "session_test", title: "perf review", cwd: "D:/proj", updatedAt: 10, lastPrompt: "请继续" })
+    JSON.stringify({ id: "session_test", title: "perf review", cwd: path.resolve("fixture-project"), updatedAt: 10, lastPrompt: "请继续" })
   );
   fs.writeFileSync(
     path.join(dir, "agents", "main", "wire.jsonl"),
@@ -122,7 +122,7 @@ test("lookup prefers the session whose title is on screen", () => {
       fs.mkdirSync(path.join(dir, "agents", "main"), { recursive: true });
       fs.writeFileSync(
         path.join(dir, "state.json"),
-        JSON.stringify({ id: path.basename(dir), title, cwd: "D:/proj", updatedAt: title === "perf review" ? 2 : 1, lastPrompt: prompt })
+        JSON.stringify({ id: path.basename(dir), title, cwd: path.resolve("fixture-project"), updatedAt: title === "perf review" ? 2 : 1, lastPrompt: prompt })
       );
       fs.writeFileSync(
         path.join(dir, "agents", "main", "wire.jsonl"),
@@ -130,14 +130,21 @@ test("lookup prefers the session whose title is on screen", () => {
       );
     }
     const found = findTranscriptForNative({
+      projectRoot: path.resolve("fixture-project"),
       name: "kimi",
       childName: "kimi.exe",
-      cwd: "D:\\proj",
+      cwd: path.resolve("fixture-project"),
       screenText: "yolo  K3\nperf review\n> "
     });
     assert.ok(found);
     assert.equal(found!.session_id, "session_bbb");
     assert.equal(found!.turns[0]!.text, "帮我看一下性能");
+    for (const cwd of [null, undefined, "", path.resolve("other-project")]) {
+      assert.equal(findTranscriptForNative({ name: "kimi", projectRoot: path.resolve("fixture-project"), cwd, screenText: "perf review session_bbb" }), null);
+    }
+    assert.equal(findTranscriptForNative({ name: "kimi", cwd: path.resolve("fixture-project"), screenText: "perf review" }), null);
+    assert.equal(findTranscriptForNative({ name: "kimi", projectRoot: path.resolve("other-project"), cwd: path.resolve("fixture-project"), screenText: "perf review" }), null);
+
   } finally {
     if (prevHome === undefined) delete process.env.KIMI_CODE_HOME;
     else process.env.KIMI_CODE_HOME = prevHome;
@@ -162,6 +169,7 @@ test("no transcript is returned when the only sessions belong to another cwd", (
     // The native tab runs in D:\proj; only a D:/other-project session exists.
     // The lookup must return nothing instead of leaking that other project's chat.
     const found = findTranscriptForNative({
+      projectRoot: path.resolve("fixture-project"),
       name: "kimi",
       childName: "kimi.exe",
       cwd: "D:\\proj",

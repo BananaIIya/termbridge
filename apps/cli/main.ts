@@ -1,14 +1,17 @@
 #!/usr/bin/env node
 import { spawn } from "node:child_process";
 import fs from "node:fs";
+import path from "node:path";
 
 import { DaemonClient, daemonEntry, startDaemonDetached } from "../../packages/ipc-client/index.js";
 import { PRODUCT_VERSION } from "../../packages/protocol/index.js";
 import { pidPath, processExists, readPidFile } from "../../packages/security/index.js";
-import { processMatchesStartStrict } from "../../packages/windows-process/index.js";
+import { processMatchesStartStrict } from "../../packages/process-control/index.js";
 import { runAttach } from "./attach.js";
 import { CODEX_CLI_HELP, runCodexCommand } from "./codex.js";
 import { agentsSnippet, runInstall, runUninstall, validatePluginLayout } from "./install.js";
+import { resultExitCode } from "./result.js";
+import { stopForUninstall } from "./uninstall-cleanup.js";
 import { runUi } from "./ui.js";
 
 function arg(flag: string, fallback?: string): string | undefined {
@@ -19,6 +22,11 @@ function arg(flag: string, fallback?: string): string | undefined {
 
 function has(flag: string): boolean {
   return process.argv.includes(flag);
+}
+
+function printResult(result: unknown, inspect = false): void {
+  process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+  process.exitCode = resultExitCode(result, inspect);
 }
 
 async function main(): Promise<void> {
@@ -53,20 +61,7 @@ async function main(): Promise<void> {
     return;
   }
   if (cmd === "uninstall") {
-    // Ask a running daemon to exit before removing state; PID killing is reserved
-    // for the explicit --purge/--force paths. Uninstall passes kill_workers so the
-    // daemon stops managed terminals and their PTYs first — otherwise detached
-    // workers would outlive every management entry point. `daemon stop` (restart)
-    // intentionally does NOT pass it: terminals must survive daemon restarts.
-    const stopClient = new DaemonClient();
-    try {
-      await stopClient.request("daemon.shutdown", { kill_workers: true }, 8000);
-      await new Promise((resolve) => setTimeout(resolve, 1500));
-    } catch {
-      // daemon not running; nothing to stop
-    } finally {
-      stopClient.close();
-    }
+    await stopForUninstall();
     const result = runUninstall({ purge: has("--purge") });
     process.stdout.write(`${JSON.stringify({ ok: true, ...result }, null, 2)}\n`);
     return;
@@ -128,8 +123,9 @@ async function main(): Promise<void> {
     const client = new DaemonClient();
     try {
       const result = await client.request("daemon.shutdown", {}, 5000);
-      process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+      printResult(result);
     } catch (error) {
+      process.exitCode = 1;
       process.stdout.write(`daemon did not answer shutdown (${error instanceof Error ? error.message : String(error)}); use --force to kill by pid\n`);
     } finally {
       client.close();
@@ -147,16 +143,16 @@ async function main(): Promise<void> {
 
 async function runClientCommand(client: DaemonClient, cmd: string, sub?: string): Promise<void> {
   await client.ensureDaemon();
-  const project = arg("--project", process.cwd())!;
+  const project = path.resolve(arg("--project", process.cwd())!);
 
   if (cmd === "doctor") {
     const result = await client.request("terminal.doctor", { project_root: project });
-    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    printResult(result);
     return;
   }
   if (cmd === "list") {
     const result = await client.request("terminal.list", { project_root: project });
-    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    printResult(result);
     return;
   }
   if (cmd === "create") {
@@ -165,10 +161,12 @@ async function runClientCommand(client: DaemonClient, cmd: string, sub?: string)
     const result = await client.request("terminal.create", {
       name,
       project_root: project,
-      cwd: arg("--cwd", project),
-      command: arg("--command")
+      cwd: path.resolve(arg("--cwd", project)!),
+      command: arg("--command"),
+      // Omitted leaves an existing terminal's assertion untouched.
+      keep_awake: has("--keep-awake") ? true : has("--no-keep-awake") ? false : undefined
     });
-    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    printResult(result);
     return;
   }
   if (cmd === "inspect") {
@@ -177,7 +175,7 @@ async function runClientCommand(client: DaemonClient, cmd: string, sub?: string)
       id: arg("--id") || (sub && !sub.startsWith("--") ? sub : undefined),
       name: arg("--name")
     });
-    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    printResult(result, true);
     return;
   }
   if (cmd === "read") {
@@ -188,7 +186,7 @@ async function runClientCommand(client: DaemonClient, cmd: string, sub?: string)
       format: arg("--format", "plain"),
       project_root: project
     });
-    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    printResult(result);
     return;
   }
   if (cmd === "send") {
@@ -203,7 +201,7 @@ async function runClientCommand(client: DaemonClient, cmd: string, sub?: string)
       submit: !has("--no-submit"),
       project_root: project
     });
-    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    printResult(result);
     return;
   }
   if (cmd === "stop") {
@@ -216,7 +214,7 @@ async function runClientCommand(client: DaemonClient, cmd: string, sub?: string)
       force: has("--force"),
       project_root: project
     });
-    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    printResult(result);
     return;
   }
   if (cmd === "delete") {
@@ -227,12 +225,12 @@ async function runClientCommand(client: DaemonClient, cmd: string, sub?: string)
       keep_logs: has("--keep-logs"),
       project_root: project
     });
-    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    printResult(result);
     return;
   }
   if (cmd === "audit") {
     const result = await client.request("audit.list", { limit: Number(arg("--limit", "50")) });
-    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    printResult(result);
     return;
   }
   if (cmd === "wait") {
@@ -251,7 +249,7 @@ async function runClientCommand(client: DaemonClient, cmd: string, sub?: string)
       },
       Math.max(timeout + 5000, 20000)
     );
-    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    printResult(result);
     return;
   }
   if (cmd === "search") {
@@ -265,7 +263,7 @@ async function runClientCommand(client: DaemonClient, cmd: string, sub?: string)
       regex: has("--regex"),
       max_hits: arg("--max") ? Number(arg("--max")) : undefined
     });
-    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    printResult(result);
     return;
   }
   if (cmd === "lease") {
@@ -280,7 +278,7 @@ async function runClientCommand(client: DaemonClient, cmd: string, sub?: string)
       ttl_ms: arg("--ttl") ? Number(arg("--ttl")) : undefined,
       project_root: project
     });
-    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    printResult(result);
     return;
   }
   if (cmd === "claim-prepare") {
@@ -289,10 +287,10 @@ async function runClientCommand(client: DaemonClient, cmd: string, sub?: string)
     const result = await client.request("terminal.claim_prepare", {
       name,
       project_root: project,
-      cwd: arg("--cwd", project),
+      cwd: path.resolve(arg("--cwd", project)!),
       command: arg("--command")
     });
-    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    printResult(result);
     return;
   }
   if (cmd === "claim") {
@@ -309,12 +307,12 @@ async function runClientCommand(client: DaemonClient, cmd: string, sub?: string)
       35000
     );
     if (!result.ok || !result.terminal) {
-      process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+      printResult(result);
       process.exitCode = 1;
       return;
     }
     if (has("--no-attach") || !process.stdin.isTTY || !process.stdout.isTTY) {
-      process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+      printResult(result);
       return;
     }
     process.exitCode = await runAttach({
@@ -345,7 +343,7 @@ async function runClientCommand(client: DaemonClient, cmd: string, sub?: string)
 }
 
 function nodeLaunchArgs(entry: string): string[] {
-  return entry.endsWith(".js") ? [entry] : ["--import", "tsx", entry];
+  return entry.endsWith(".js") ? [entry] : ["--import", import.meta.resolve("tsx"), entry];
 }
 
 function printHelp(): void {
@@ -359,7 +357,7 @@ Usage:
   termbridge daemon stop
   termbridge doctor [--project PATH]
   termbridge list [--project PATH]
-  termbridge create --name NAME [--project PATH] [--command CMD]
+  termbridge create --name NAME [--project PATH] [--command CMD] [--keep-awake|--no-keep-awake]
   termbridge inspect [--id ID|--name NAME] [--project PATH]
   termbridge read --cursor CURSOR
   termbridge send --id ID --generation N --text TEXT
