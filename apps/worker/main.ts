@@ -32,7 +32,13 @@ import {
   writeWorkerMeta
 } from "../../packages/security/index.js";
 import { processStartTime, sendCtrlC, sendSubmit, spawnManagedPty } from "../../packages/terminal-core/index.js";
-import { holdIdleSleepAssertion, killProcessTreeIfStarted, releaseIdleSleepAssertion, startKillJobHolder } from "../../packages/process-control/index.js";
+import {
+  holdIdleSleepAssertion,
+  killProcessTreeIfStarted,
+  releaseIdleSleepAssertion,
+  startKillJobHolder,
+  type PendingInterrupt
+} from "../../packages/process-control/index.js";
 import { OutputPump } from "./output-pump.js";
 
 const id = process.env.TERMBRIDGE_WORKER_ID || "";
@@ -107,6 +113,7 @@ let acceptsSend = false;
 const queuedSends: Record<string, unknown>[] = [];
 let ptyStartedAt: number | null = null;
 function stopPty(): void {
+  cancelPendingInterrupt();
   if (!spawned) return;
   if (process.platform === "win32") {
     spawned.pty.kill();
@@ -254,6 +261,27 @@ const pump = new OutputPump({
 });
 const flushOutput = () => pump.flushWithin(200);
 
+/** A soft stop can leave an interrupt waiting for a job that has not taken the
+ *  terminal yet. Anything else reaching the PTY makes that interrupt stale, so
+ *  every such path cancels it rather than letting it land on a later command. */
+let pendingInterrupt: PendingInterrupt | null = null;
+
+function cancelPendingInterrupt(): void {
+  pendingInterrupt?.cancel();
+  pendingInterrupt = null;
+}
+
+/**
+ * Signalling the foreground process group is what makes a soft stop reliable,
+ * but it bypasses the tty driver -- and the driver is what echoes "^C" when it
+ * processes the interrupt character. Nothing in the shell prints it. Synthesize
+ * it so attach and the recorded output still show the interrupt where a real
+ * terminal would have. These bytes did not come from the PTY.
+ */
+function echoInterrupt(): void {
+  pump.push("^C");
+}
+
 function requireSpawned(): Spawned {
   if (!spawned) throw new Error("worker PTY is not ready");
   return spawned;
@@ -266,6 +294,7 @@ function applySend(params: Record<string, unknown>): { ok: boolean; code?: strin
     return { ok: true, message: "Input queued until the shell is ready" };
   }
   const live = requireSpawned();
+  cancelPendingInterrupt();
   const text = String(params.text ?? "");
   if (params.submit) sendSubmit(live.pty, text);
   else live.pty.write(text);
@@ -283,6 +312,7 @@ function attachPty(live: Spawned): void {
     pump.push(data);
   });
   live.pty.onExit(({ exitCode, signal }) => {
+    cancelPendingInterrupt();
     finalizePromise = finalizeExit(signal ? null : exitCode ?? null);
   });
 }
@@ -301,6 +331,7 @@ let externalTeardown = false;
  */
 async function finalizeExit(code: number | null, options: { announce?: boolean } = {}): Promise<void> {
   if (exited) return;
+  cancelPendingInterrupt();
   const announce = options.announce ?? !externalTeardown;
   exited = { code };
   cancelCheckpointTimer();
@@ -431,7 +462,8 @@ async function reply(req: JsonRpcRequest): Promise<unknown> {
       }
     }
     case "stop": {
-      if (!params.force && spawned) sendCtrlC(spawned.pty, ptyStartedAt);
+      cancelPendingInterrupt();
+      if (!params.force && spawned) pendingInterrupt = sendCtrlC(spawned.pty, ptyStartedAt, echoInterrupt);
       if (params.force) {
         try {
           stopPty();

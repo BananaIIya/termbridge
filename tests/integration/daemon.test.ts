@@ -104,6 +104,23 @@ test("repeating a command does not leak PSReadLine prediction frames into plain 
   const id = created.terminal!.id;
   const generation = created.terminal!.generation;
 
+  // Input that reaches the pty before the shell's line editor is running is
+  // echoed twice: once by the tty in canonical mode, then again when the editor
+  // redraws the line. That is terminal behaviour, not a prediction frame, so
+  // prove the shell is reading and executing before counting echoes.
+  const ready = outputCommand("prediction-ready");
+  const readyDeadline = Date.now() + 15000;
+  let readySeen = false;
+  while (Date.now() < readyDeadline && !readySeen) {
+    await client.request("terminal.send", { id, generation, text: ready, submit: true });
+    for (let i = 0; i < 10 && !readySeen; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      const probe = await client.request<{ recent_output_plain?: string }>("terminal.inspect", { id, project_root: home });
+      readySeen = /^prediction-ready\s*$/m.test(String(probe.recent_output_plain || ""));
+    }
+  }
+  assert.ok(readySeen, "shell never became ready to read commands");
+
   for (let i = 0; i < 2; i += 1) {
     const sent = await client.request("terminal.send", { id, generation, text: command, submit: true });
     assert.equal(sent.ok, true, sent.message);

@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 
-import { execFileHidden, processExists, stateRoot } from "../security/index.js";
+import { execFileHidden, execFileHiddenAsync, processExists, stateRoot } from "../security/index.js";
 
 const JOB_HOLDER_SCRIPT = `
 param([Parameter(Mandatory=$true)][int]$ParentPid)
@@ -348,24 +348,51 @@ export type TerminalGroups = {
   foreground: number;
 };
 
+const PS_GROUP_ARGS = ["-o", "pgid=,tpgid="] as const;
+
+function parsePsGroups(text: string): TerminalGroups | null {
+  const [own, foreground] = text.trim().split(/\s+/).map(Number);
+  return own! > 0 && foreground! > 0 ? { own: own!, foreground: foreground! } : null;
+}
+
+/** Linux /proc/<pid>/stat: field 5 is pgrp and field 8 is tpgid; fields start
+ *  after the last ')' because comm can contain spaces and parens. */
+function procGroups(pid: number): TerminalGroups | null {
+  const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+  const afterComm = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+  const own = Number(afterComm[2]);
+  const foreground = Number(afterComm[5]);
+  return own > 0 && foreground > 0 ? { own, foreground } : null;
+}
+
 /** The shell's own process group and the foreground group of its terminal. */
 export function terminalProcessGroups(pid: number): TerminalGroups | null {
   if (!Number.isInteger(pid) || pid <= 0 || process.platform === "win32") return null;
   try {
     if (process.platform === "darwin") {
-      const [own, foreground] = execFileHidden("/bin/ps", ["-p", String(pid), "-o", "pgid=,tpgid="], { timeout: 2000 })
-        .trim()
-        .split(/\s+/)
-        .map(Number);
-      return own! > 0 && foreground! > 0 ? { own: own!, foreground: foreground! } : null;
+      return parsePsGroups(execFileHidden("/bin/ps", ["-p", String(pid), ...PS_GROUP_ARGS], { timeout: 2000 }));
     }
-    // Linux /proc/<pid>/stat: field 5 is pgrp and field 8 is tpgid; fields start
-    // after the last ')' because comm can contain spaces and parens.
-    const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
-    const afterComm = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
-    const own = Number(afterComm[2]);
-    const foreground = Number(afterComm[5]);
-    return own > 0 && foreground > 0 ? { own, foreground } : null;
+    return procGroups(pid);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Same reading, without blocking the event loop.
+ *
+ * On darwin this is a fork/exec of ps, which costs about 1 ms idle and 3 ms
+ * under load -- enough that polling it synchronously on the worker's loop
+ * starves the very output pump whose progress the interrupt is meant to
+ * restore. Linux reads /proc, so it stays a cheap synchronous file read.
+ */
+export async function terminalProcessGroupsAsync(pid: number): Promise<TerminalGroups | null> {
+  if (!Number.isInteger(pid) || pid <= 0 || process.platform === "win32") return null;
+  try {
+    if (process.platform === "darwin") {
+      return parsePsGroups(await execFileHiddenAsync("/bin/ps", ["-p", String(pid), ...PS_GROUP_ARGS], { timeout: 2000 }));
+    }
+    return procGroups(pid);
   } catch {
     return null;
   }
@@ -373,12 +400,18 @@ export function terminalProcessGroups(pid: number): TerminalGroups | null {
 
 /**
  * Send SIGINT to the foreground process group of `shellPid`'s terminal, which is
- * what the tty driver does for Ctrl+C while ISIG is enabled. Only a real
- * foreground job is signalled: when the shell itself holds the terminal it is
- * sitting at its prompt, where the \u0003 write is the correct interrupt and the
- * line editor handles it -- signalling an idle interactive zsh there leaves it
- * unable to read the next command. The shell's identity is verified first, and
- * node-pty puts it in its own session, so the signal never reaches the caller.
+ * what the tty driver does for Ctrl+C while ISIG is enabled.
+ *
+ * Only a group other than the shell's own is signalled, because signalling an
+ * idle interactive zsh leaves it unable to read the next command. That guard is
+ * necessary but it is not evidence of an idle shell: the shell also owns the
+ * terminal while it is running a builtin or forking the next job, and it hands
+ * the terminal over only once that child has its own process group. A caller
+ * that gets `false` here has learned nothing about which of those two states it
+ * is in -- see watchForForegroundHandoff.
+ *
+ * The shell's identity is verified first, and node-pty puts it in its own
+ * session, so the signal never reaches the caller.
  */
 export function interruptForegroundGroup(shellPid: number, startedAt?: number | null): boolean {
   if (process.platform === "win32") return false;
@@ -391,6 +424,94 @@ export function interruptForegroundGroup(shellPid: number, startedAt?: number | 
   } catch {
     return false;
   }
+}
+
+/** Bounded watch for a job that takes the terminal after the interrupt byte was
+ *  already written. 500 ms covers a fork/exec handoff without keeping a stale
+ *  interrupt alive long enough to hit a command the user typed afterwards. */
+const HANDOFF_WINDOW_MS = 500;
+/** A fork/exec handoff is not worth finer resolution than this, and each poll
+ *  costs a ps on darwin -- 1 ms idle, 3 ms under load. */
+const HANDOFF_POLL_MS = 25;
+
+export type PendingInterrupt = { cancel(): void };
+
+/**
+ * Deliver a deferred SIGINT to a job that takes the terminal foreground just
+ * after an interrupt was written.
+ *
+ * `printf x; sleep 60` reaches the terminal from the shell itself, so a stop
+ * request can arrive while the shell still owns the foreground and the job has
+ * not forked yet. The written \u0003 then interrupts the shell rather than the
+ * job, and zsh keeps waiting for the child it goes on to start: the job runs to
+ * completion and no prompt comes back. Watching for the handoff closes that
+ * window.
+ *
+ * The caller must cancel this as soon as anything else reaches the terminal --
+ * new input, an exit -- so a late interrupt can never land on an unrelated
+ * command.
+ */
+export function watchForForegroundHandoff(
+  shellPid: number,
+  startedAt?: number | null,
+  onSignalled?: () => void
+): PendingInterrupt | null {
+  if (process.platform === "win32") return null;
+  const initial = terminalProcessGroups(shellPid);
+  if (!initial) return null;
+  // The handoff already completed, in the gap between the read that declined the
+  // direct interrupt and this one. Nothing has signalled the job -- the gate saw
+  // the shell still holding the terminal, and the byte we wrote landed in the
+  // same unreliable window -- so signal it here instead of waiting for a handoff
+  // that is already behind us.
+  if (initial.foreground !== initial.own) {
+    try {
+      process.kill(-initial.foreground, "SIGINT");
+      onSignalled?.();
+    } catch {
+      // the job finished on its own
+    }
+    return null;
+  }
+  const shellGroup = initial.own;
+  const deadline = Date.now() + HANDOFF_WINDOW_MS;
+  let timer: NodeJS.Timeout | null = null;
+  let cancelled = false;
+
+  const stop = (): void => {
+    cancelled = true;
+    if (timer) clearTimeout(timer);
+    timer = null;
+  };
+
+  const poll = async (): Promise<void> => {
+    timer = null;
+    if (cancelled) return;
+    // A dead shell must never let a recycled pid redirect the signal, and the
+    // group has to still be the one we watched: same shell, same terminal.
+    if (!processMatchesStart(shellPid, startedAt)) return;
+    const groups = await terminalProcessGroupsAsync(shellPid);
+    // Reading the groups yields, so a cancel can land while ps is running. It
+    // means something else has reached the terminal and this interrupt is stale.
+    if (cancelled) return;
+    if (!groups || groups.own !== shellGroup) return;
+    if (groups.foreground !== shellGroup) {
+      try {
+        process.kill(-groups.foreground, "SIGINT");
+        onSignalled?.();
+      } catch {
+        // the job finished on its own
+      }
+      return;
+    }
+    if (Date.now() >= deadline) return;
+    timer = setTimeout(() => void poll(), HANDOFF_POLL_MS);
+    timer.unref();
+  };
+
+  timer = setTimeout(() => void poll(), HANDOFF_POLL_MS);
+  timer.unref();
+  return { cancel: stop };
 }
 
 const IN_JOB_CACHE_MS = 30_000;

@@ -5,7 +5,12 @@ import path from "node:path";
 import pty, { type IPty } from "node-pty";
 
 import { execFileHidden, loadConfig } from "../security/index.js";
-import { interruptForegroundGroup, processStartTime } from "../process-control/index.js";
+import {
+  interruptForegroundGroup,
+  processStartTime,
+  watchForForegroundHandoff,
+  type PendingInterrupt
+} from "../process-control/index.js";
 
 export { processStartTime };
 
@@ -272,9 +277,34 @@ function normalizeProxyUrl(value: string, scheme: "http" | "socks5"): string {
  * write stays so the "^C" echo and ZLE's own line abort still happen when the
  * shell is sitting at its prompt with nothing running.
  */
-export function sendCtrlC(instance: IPty, startedAt?: number | null): void {
-  if (process.platform !== "win32" && interruptForegroundGroup(instance.pid, startedAt)) return;
+/**
+ * Returns a handle whenever a deferred interrupt is still pending. The caller
+ * owns it and must cancel it once anything else reaches the terminal.
+ */
+export function sendCtrlC(
+  instance: IPty,
+  startedAt?: number | null,
+  onSignalled?: () => void
+): PendingInterrupt | null {
+  if (process.platform === "win32") {
+    instance.write("\u0003");
+    return null;
+  }
+  // A job already holding the terminal is interrupted directly; that is what the
+  // tty driver would do, and it does not depend on the line discipline still
+  // having ISIG enabled. Signalling the group bypasses the driver, so nothing
+  // echoes "^C" -- onSignalled is how a caller restores that echo.
+  if (interruptForegroundGroup(instance.pid, startedAt)) {
+    onSignalled?.();
+    return null;
+  }
+  // Otherwise the shell owns the terminal. It is either idle at its prompt --
+  // where this character is exactly right and the line editor consumes it -- or
+  // it is between commands and about to hand the terminal to a job that has not
+  // forked yet, where this character interrupts the shell instead of the job.
+  // The two are indistinguishable from here, so write it and watch for a handoff.
   instance.write("\u0003");
+  return watchForForegroundHandoff(instance.pid, startedAt, onSignalled);
 }
 
 export function sendSubmit(instance: IPty, text: string): void {
