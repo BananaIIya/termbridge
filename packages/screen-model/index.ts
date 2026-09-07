@@ -33,6 +33,7 @@ type HeadlessTerminal = {
   };
   write(data: string, cb?: () => void): void;
   resize(cols: number, rows: number): void;
+  reset?(): void;
   dispose?(): void;
 };
 
@@ -49,8 +50,8 @@ export class ScreenModel {
   private snapshotWaiters: Array<{ target: number; resolve: (value: ScreenSnapshot) => void }> = [];
   private pendingBytes = 0;
   private droppedBytes = 0;
-  // Seq of the last hole-free parse. Frozen on the first pending drop so a
-  // snapshot that lost bytes can never report version === durable seq.
+  // Seq of the last hole-free parse. Cleared after a drop so later complete
+  // parses can advance again after a terminal reset.
   private trustedVersion: number | null = null;
   private pumpScheduled = false;
   private writeChain = Promise.resolve();
@@ -69,11 +70,16 @@ export class ScreenModel {
       const bytes = utf8Bytes(data);
       this.pendingChunks.push({ data, version, bytes });
       this.pendingBytes += bytes;
+      let dropped = false;
       while (this.pendingBytes > MAX_PENDING_WRITE_BYTES && this.pendingChunks.length > 1) {
-        const dropped = this.pendingChunks.shift()!;
-        this.pendingBytes -= dropped.bytes;
-        this.droppedBytes += dropped.bytes;
-        if (this.trustedVersion === null) this.trustedVersion = this.parsedVersion;
+        const lost = this.pendingChunks.shift()!;
+        this.pendingBytes -= lost.bytes;
+        this.droppedBytes += lost.bytes;
+        dropped = true;
+      }
+      if (dropped) {
+        this.term.reset?.();
+        this.trustedVersion = null;
       }
       this.schedulePump();
       return;
@@ -125,10 +131,19 @@ export class ScreenModel {
           }
           this.pendingBytes -= bytes;
           await new Promise<void>((resolve) => {
+            const timer = setTimeout(() => {
+              this.term?.reset?.();
+              this.pumpScheduled = false;
+              resolve();
+            }, 1500);
+            timer.unref();
             for (const [i, batch] of batches.entries()) term.write(batch.data, () => {
               this.parsedVersion = batch.version;
               this.resolveWaiters(term, batch.version);
-              if (i === batches.length - 1) resolve();
+              if (i === batches.length - 1) {
+                clearTimeout(timer);
+                resolve();
+              }
             });
           });
         }

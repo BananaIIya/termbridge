@@ -18,6 +18,7 @@ import {
   MCP_INSTRUCTIONS,
   PRODUCT_VERSION
 } from "../../packages/protocol/index.js";
+import { encodeToolResult } from "./result.js";
 
 assertInstructionsBudget();
 
@@ -46,12 +47,15 @@ function createServer(): McpServer {
   }
 
   async function call(method: string, params: Record<string, unknown>, timeoutMs?: number) {
-    await ensureReady();
-    const result = await session.request(method, resolveClientPaths(params), timeoutMs);
-    return {
-      content: [{ type: "text" as const, text: JSON.stringify(result, null, 2) }],
-      structuredContent: result
-    };
+    try {
+      await ensureReady();
+      const result = await session.request(method, resolveClientPaths(params), timeoutMs);
+      return encodeToolResult(result, { slimInspect: method === "terminal.inspect" });
+    } catch (error) {
+      ready = null;
+      try { session.close(); } catch { /* ignore */ }
+      throw error;
+    }
   }
 
   server.registerTool(
@@ -59,7 +63,7 @@ function createServer(): McpServer {
     {
       title: "Inspect TermBridge terminal",
       description:
-        "First tool for checking a terminal. Reads TermBridge sessions and visible Codex native tabs, including off-screen console scrollback when available. Keep using built-in exec/shell for this chat.",
+        "First tool for checking a terminal. Reads TermBridge sessions and visible Codex native tabs. Returns the visible screen, a short scrollback tail, and recent plain output; use terminal_read for older history. Keep using built-in exec/shell for this chat.",
       inputSchema: z.object({
         id: optionalId,
         name: z.string().optional().describe("Terminal name in the current project"),
@@ -269,10 +273,7 @@ function createServer(): McpServer {
         projectRoot: args.project_root || process.cwd(),
         limit: args.limit
       });
-      return {
-        content: [{ type: "text" as const, text: JSON.stringify(result, null, 2) }],
-        structuredContent: result
-      };
+      return encodeToolResult(result);
     }
   );
 
@@ -300,10 +301,7 @@ function createServer(): McpServer {
         latest: args.latest,
         limit: args.limit
       });
-      return {
-        content: [{ type: "text" as const, text: JSON.stringify(result, null, 2) }],
-        structuredContent: result
-      };
+      return encodeToolResult(result);
     }
   );
 

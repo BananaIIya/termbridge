@@ -1,3 +1,5 @@
+import path from "node:path";
+
 import { execFileHidden } from "../../packages/security/index.js";
 
 export type ProcessInfo = {
@@ -86,7 +88,9 @@ function unixAncestry(pid: number, depth: number): ProcessInfo[] {
       const stat = execFileHidden("ps", ["-o", "pid=,ppid=,comm=,args=", "-p", String(current)]).trim();
       const match = stat.match(/^\s*(\d+)\s+(\d+)\s+(\S+)\s+(.*)$/);
       if (!match) break;
-      const info = { pid: Number(match[1]), ppid: Number(match[2]), name: match[3] || "", cmd: match[4] || "" };
+      const args = match[4] || "";
+      const name = path.basename((args.split(/\s+/)[0] || match[3] || "").replace(/:$/, ""));
+      const info = { pid: Number(match[1]), ppid: Number(match[2]), name, cmd: args };
       chain.push(info);
       current = info.ppid;
     } catch {

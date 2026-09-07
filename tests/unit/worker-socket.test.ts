@@ -83,10 +83,10 @@ async function accepts(sockPath: string): Promise<boolean> {
 
 async function spawnReady(generation = 1) {
   const id = randomUUID();
-  const pid = spawnWorkerProcess({ id, generation, cwd: home, cols: 40, rows: 10 });
-  assert.ok(pid && processExists(pid), "worker process started");
-  const meta = await waitForWorker(id, 15000, generation);
-  return { id, pid, meta };
+  const spawned = spawnWorkerProcess({ id, generation, cwd: home, cols: 40, rows: 10 });
+  assert.ok(spawned.pid && processExists(spawned.pid), "worker process started");
+  const meta = await waitForWorker(id, 15000, generation, spawned.child);
+  return { id, pid: spawned.pid, meta };
 }
 
 async function waitDead(pid: number, ms: number): Promise<boolean> {

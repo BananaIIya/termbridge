@@ -36,7 +36,7 @@ export class OutputPump {
       start = end;
     }
     this.bytes += data.length;
-    if (this.bytes >= OutputPump.HIGH_WATER_BYTES && !this.paused) {
+    if (this.bytes >= OutputPump.HIGH_WATER_BYTES && !this.paused && this.retryAt === 0) {
       this.paused = true;
       this.io.pause();
     }
@@ -45,7 +45,9 @@ export class OutputPump {
   }
 
   flush(): Promise<void> {
-    if (this.closed || Date.now() < this.retryAt) return Promise.resolve();
+    if (this.closed) return Promise.resolve();
+    if (this.retryAt && Date.now() + 60_000 < this.retryAt) this.retryAt = 0;
+    if (Date.now() < this.retryAt) return Promise.resolve();
     if (this.task) return this.task;
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
@@ -70,7 +72,7 @@ export class OutputPump {
 
   private schedule(ms: number): void {
     if (this.timer || this.closed) return;
-    this.timer = setTimeout(() => { this.timer = null; void this.flush(); }, ms);
+    this.timer = setTimeout(() => { this.timer = null; this.retryAt = 0; void this.flush(); }, ms);
     this.timer.unref();
   }
 
@@ -102,13 +104,21 @@ export class OutputPump {
         this.schedule(this.delay);
         this.delay = Math.min(5000, this.delay * 2);
         this.io.error?.(error);
+        if (this.paused) {
+          this.paused = false;
+          this.io.resume();
+        }
         return;
       }
       this.retryAt = 0;
       this.delay = 250;
       this.retryBatch = null;
       this.bytes -= data.length;
-      this.io.durable(data.toString("utf8"));
+      try {
+        this.io.durable(data.toString("utf8"));
+      } catch {
+        // Screen/socket side effects must not leave the PTY paused.
+      }
       if (this.paused && this.bytes < OutputPump.HIGH_WATER_BYTES / 2) {
         this.paused = false;
         this.io.resume();

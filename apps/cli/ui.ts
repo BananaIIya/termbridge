@@ -23,6 +23,7 @@ export async function runUi(port: number): Promise<void> {
     }
     res.setHeader("X-Frame-Options", "DENY");
     res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'");
     if (req.method !== "GET") {
       res.writeHead(405);
       res.end();

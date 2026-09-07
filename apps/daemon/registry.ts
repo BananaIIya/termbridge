@@ -50,6 +50,7 @@ export class Registry {
     this.db.exec("PRAGMA temp_store = MEMORY");
     this.db.exec("PRAGMA foreign_keys = ON");
     this.migrate();
+    this.db.exec("PRAGMA user_version = 1");
   }
 
   private migrate(): void {

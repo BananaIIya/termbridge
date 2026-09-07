@@ -19,6 +19,24 @@ import {
 } from "../../apps/cli/install.js";
 import { DEFAULT_CONFIG } from "../../packages/security/index.js";
 
+test("stripTomlPrefix removes spaced tables and inline TermBridge blocks", () => {
+  const source = `
+[general]
+model = "x"
+
+[ mcp_servers.termbridge ]
+command = "old"
+
+mcp_servers.termbridge.extra = { command = "inline" }
+
+[mcp_servers.other]
+command = "keep"
+`;
+  const stripped = stripTomlPrefix(source, "mcp_servers.termbridge");
+  assert.match(stripped, /mcp_servers\.other/);
+  assert.doesNotMatch(stripped, /mcp_servers\.termbridge/);
+});
+
 test("stripTomlPrefix removes only the TermBridge MCP block", () => {
   const source = `
 [general]

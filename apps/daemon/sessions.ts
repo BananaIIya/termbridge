@@ -9,6 +9,8 @@ import {
   clampReadLines,
   clampSearchHits,
   compileUserRegex,
+  MAX_REGEX_BATCH_CHARS,
+  MAX_REGEX_BATCH_LINES,
   decodeCursor,
   DEFAULT_READ_BYTES,
   DEFAULT_READ_LINES,
@@ -111,6 +113,33 @@ const HEARTBEAT_CONCURRENCY = 4;
 const READOPT_BATCH = 8;
 const SEQ_FLUSH_MS = 200;
 const NATIVE_RETAIN_MS = 10_000;
+
+async function nativeRegexHits(
+  re: { batch(texts: string[], timeoutMs?: number): Promise<number[]> },
+  lines: string[],
+  maxHits: number
+): Promise<Array<{ line: number; text: string }>> {
+  const hits: Array<{ line: number; text: string }> = [];
+  for (let offset = 0; offset < lines.length && hits.length < maxHits; ) {
+    let end = Math.min(lines.length, offset + MAX_REGEX_BATCH_LINES);
+    let chars = 0;
+    for (let i = offset; i < end; i += 1) {
+      chars += lines[i]!.length;
+      if (chars > MAX_REGEX_BATCH_CHARS) {
+        end = i > offset ? i : offset + 1;
+        break;
+      }
+    }
+    const chunk = lines.slice(offset, end);
+    const indexes = await re.batch(chunk);
+    for (const index of indexes) {
+      hits.push({ line: offset + index + 1, text: chunk[index]! });
+      if (hits.length >= maxHits) break;
+    }
+    offset = end;
+  }
+  return hits;
+}
 
 /**
  * Reserve a create slot before spawn. The increment is synchronous and happens
@@ -323,6 +352,9 @@ export class SessionManager {
       oldestSeq = disk?.oldestSeq ?? row.oldest_seq;
     }
     const generation = row.generation;
+    // The worker stamps dropped_bytes onto the snapshot itself, so this reads the
+    // same for a live worker and for a checkpoint loaded from disk.
+    const screenDroppedBytes = Number((screen as { dropped_bytes?: number } | null)?.dropped_bytes ?? 0);
     const cursor = encodeCursor({ terminalId: row.id, generation, nextSeq: (latestSeq || 0) + 1 || 1 });
     const fresh = this.registry.get(row.id) ?? row;
     const reachable = Boolean(this.live.get(row.id));
@@ -330,7 +362,10 @@ export class SessionManager {
       terminal: this.toSummary(fresh, reachable),
       screen,
       screen_seq: screen?.version ?? 0,
-      screen_stale: (screen?.version ?? 0) < durableSeq,
+      // A screen that lost bytes is stale even when its version reached the
+      // durable seq: after a drop the model resets and parses forward again, so
+      // the version alone no longer proves the screen is complete.
+      screen_stale: (screen?.version ?? 0) < durableSeq || screenDroppedBytes > 0,
       recent_output: recent,
       recent_output_plain: stripAnsi(recent),
       generation,
@@ -500,6 +535,13 @@ export class SessionManager {
     if (!gate.ok) return;
     const live = this.live.get(input.id);
     live?.worker.notify("send", { text: input.text, submit: Boolean(input.submit) });
+    this.registry.audit({
+      clientId: input.clientId,
+      terminalId: input.id,
+      action: "send",
+      argumentDigest: digest(input.text),
+      resultCode: ReasonCode.OK
+    });
   }
 
   async resize(input: {
@@ -825,19 +867,25 @@ export class SessionManager {
       const lines = transcript
         ? formatTranscript(transcript).split(/\r?\n/)
         : nativeHistoryLines(native);
-      const hits: Array<{ line: number; text: string }> = [];
       const maxHits = clampSearchHits(input.maxHits);
-      let matcher: (text: string) => boolean | Promise<boolean> = (text) => text.includes(input.query);
+      let hits: Array<{ line: number; text: string }>;
       if (input.regex) {
+        let re: ReturnType<typeof compileUserRegex>;
         try {
-          const re = compileUserRegex(input.query);
-          matcher = (text) => re.test(text);
+          re = compileUserRegex(input.query);
         } catch (error) {
           return failResult(ReasonCode.INVALID_NAME, error instanceof Error ? error.message : "Invalid regular expression");
         }
-      }
-      for (let i = 0; i < lines.length && hits.length < maxHits; i += 1) {
-        if (await matcher(lines[i]!)) hits.push({ line: i + 1, text: lines[i]! });
+        try {
+          hits = await nativeRegexHits(re, lines, maxHits);
+        } catch (error) {
+          return failResult(ReasonCode.SEARCH_FAILED, error instanceof Error ? error.message : "Search failed");
+        }
+      } else {
+        hits = [];
+        for (let i = 0; i < lines.length && hits.length < maxHits; i += 1) {
+          if (lines[i]!.includes(input.query)) hits.push({ line: i + 1, text: lines[i]! });
+        }
       }
       return okResult(
         { hits, count: hits.length, source: "codex_native", transcript: Boolean(transcript) },
@@ -1058,11 +1106,14 @@ export class SessionManager {
 
   sweepLogs(): { deletedSegments: number; deletedDirs: number; bytes: number } {
     this.registry.pruneAudit();
-    return sweepRetention({
+    const live = listWorkerMetas().filter((meta) => processExists(meta.pid));
+    const result = sweepRetention({
       maxDiskBytes: this.config.retention.max_disk_mb_total * 1024 * 1024,
       maxAgeMs: this.config.retention.max_age_days * 24 * 60 * 60 * 1000,
-      protectDirs: listWorkerMetas().filter((meta) => processExists(meta.pid)).map((meta) => logDirFor(meta.id, meta.generation))
+      protectDirs: live.map((meta) => logDirFor(meta.id, meta.generation))
     });
+    sweepScreenCheckpoints(new Set(live.map((meta) => meta.id)));
+    return result;
   }
 
   private async createUnlocked(
@@ -1090,8 +1141,10 @@ export class SessionManager {
     if (!isPathAllowed(cwd.display, this.config.security.allowed_roots)) {
       return failResult(ReasonCode.PATH_NOT_ALLOWED, "cwd is outside allowed_roots");
     }
-    const git = detectGitRoots(cwd.display);
     const existing = this.registry.findByName(project.key, input.name);
+    const git = existing && existing.project_root_key === project.key
+      ? { worktreeRoot: existing.worktree_root, gitCommonDir: existing.git_common_dir }
+      : detectGitRoots(cwd.display);
     if (existing && (existing.status === TerminalStatus.RUNNING || existing.status === TerminalStatus.DETACHED)) {
       if (!this.live.has(existing.id)) await this.reconnect(existing);
       const reused = await this.reuseLive(existing, input.keepAwake);
@@ -1131,13 +1184,13 @@ export class SessionManager {
     const rows = clampPositiveInt(input.rows ?? this.config.terminal.default_rows, this.config.terminal.default_rows, 120, 5);
     const id = randomUUID();
     try {
-      const spawnedPid = spawnWorkerProcess({ id, generation: 1, cwd: cwd.display, cols, rows, command: input.command, keepAwake: input.keepAwake });
+      const spawned = spawnWorkerProcess({ id, generation: 1, cwd: cwd.display, cols, rows, command: input.command, keepAwake: input.keepAwake });
       let meta;
       try {
-        meta = await waitForWorker(id, 20000, 1);
+        meta = await waitForWorker(id, 20000, 1, spawned.child);
       } catch (error) {
         await this.shutdownWorker(id);
-        killProcessIfAlive(spawnedPid, readWorkerMeta(id)?.startedAt ?? null);
+        killProcessIfAlive(spawned.pid, readWorkerMeta(id)?.startedAt ?? null);
         return failResult(ReasonCode.WORKER_UNREACHABLE, error instanceof Error ? error.message : "Worker failed to start");
       }
       const now = Date.now();
@@ -1165,7 +1218,7 @@ export class SessionManager {
         this.registry.insert(row, input.command ?? null);
       } catch {
         await this.shutdownWorker(id);
-        killProcessIfAlive(spawnedPid, meta.startedAt);
+        killProcessIfAlive(spawned.pid, meta.startedAt);
         const again = this.registry.findByName(project.key, input.name);
         if (again) {
           if (!this.live.has(again.id)) await this.reconnect(again);
@@ -1314,12 +1367,12 @@ export class SessionManager {
     this.respawning.add(existing.id);
     let meta;
     try {
-      const spawnedPid = spawnWorkerProcess({ id: existing.id, generation, cwd, cols, rows, command: input.command, keepAwake: input.keepAwake });
+      const spawned = spawnWorkerProcess({ id: existing.id, generation, cwd, cols, rows, command: input.command, keepAwake: input.keepAwake });
       try {
-        meta = await waitForWorker(existing.id, 20000, generation);
+        meta = await waitForWorker(existing.id, 20000, generation, spawned.child);
       } catch (error) {
         await this.shutdownWorker(existing.id);
-        killProcessIfAlive(spawnedPid, readWorkerMeta(existing.id)?.startedAt ?? null);
+        killProcessIfAlive(spawned.pid, readWorkerMeta(existing.id)?.startedAt ?? null);
         return failResult(ReasonCode.WORKER_UNREACHABLE, error instanceof Error ? error.message : "Worker failed to start");
       }
     } finally {
@@ -1383,8 +1436,8 @@ export class SessionManager {
     workerStartedAt: number | null = null
   ): Promise<void> {
     const worker = new WorkerClient(pipe);
-    await worker.connect();
-    const identity = await worker.request<{ generation?: number; pid?: number }>("ping");
+    await worker.connect(3000);
+    const identity = await worker.request<{ generation?: number; pid?: number }>("ping", {}, 2500);
     if (identity.generation !== undefined && identity.generation !== row.generation) {
       worker.close();
       throw new Error(`worker generation mismatch: expected ${row.generation}, found ${identity.generation}`);
@@ -1693,7 +1746,10 @@ export class SessionManager {
   }
 
   private sweepOrphans(): void {
-    const known = new Set(this.registry.listActive().map((row) => row.id));
+    const active = this.registry.listActive();
+    // An empty registry after a reset/corruption must not massacre live workers.
+    if (active.length === 0) return;
+    const known = new Set(active.map((row) => row.id));
     for (const meta of listWorkerMetas()) {
       if (known.has(meta.id)) continue;
       killProcessTreeIfStarted(meta.pid, meta.startedAt);
@@ -1973,6 +2029,19 @@ function unmanagedRecoveries(command?: string | null, name?: string) {
     claimRecovery(name),
     { action: "use_builtin", tool: "exec", history_recoverable: false as const }
   ];
+}
+
+function sweepScreenCheckpoints(protectIds: Set<string>): void {
+  const root = screensRoot();
+  if (!fs.existsSync(root)) return;
+  for (const id of fs.readdirSync(root)) {
+    if (protectIds.has(id)) continue;
+    try {
+      fs.rmSync(path.join(root, id), { recursive: true, force: true });
+    } catch {
+      // ignore
+    }
+  }
 }
 
 function digest(text: string): string {

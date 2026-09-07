@@ -45,9 +45,9 @@ function rssMb(pid: number): number {
 
 test("worker keeps flushing after the first PTY batch", { timeout: 25000 }, async () => {
   const id = randomUUID();
-  const pid = spawnWorkerProcess({ id, generation: 1, cwd: home, cols: 80, rows: 24 });
-  assert.ok(pid && processExists(pid), "worker process started");
-  const meta = await waitForWorker(id, 15000, 1);
+  const spawned = spawnWorkerProcess({ id, generation: 1, cwd: home, cols: 80, rows: 24 });
+  assert.ok(spawned.pid && processExists(spawned.pid), "worker process started");
+  const meta = await waitForWorker(id, 15000, 1, spawned.child);
   const client = new WorkerClient(meta.pipe);
   try {
     await client.connect(4000);

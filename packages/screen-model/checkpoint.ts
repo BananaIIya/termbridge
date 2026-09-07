@@ -16,7 +16,7 @@ export async function writeScreenCheckpoint(
 ): Promise<string> {
   const file = checkpointPath(terminalId, generation);
   await fs.promises.mkdir(path.dirname(file), { recursive: true });
-  await atomicWriteFileAsync(file, `${JSON.stringify(snapshot)}\n`);
+  await atomicWriteFileAsync(file, `${JSON.stringify(snapshot)}\n`, { fsync: false });
   return file;
 }
 

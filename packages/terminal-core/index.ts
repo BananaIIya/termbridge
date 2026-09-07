@@ -112,7 +112,7 @@ export function resolvePowerShell(): ShellLaunch {
   return cachedLaunch;
 }
 
-export function spawnManagedPty(options: SpawnTerminalOptions): { pty: IPty; launch: ShellLaunch } {
+export function spawnManagedPty(options: SpawnTerminalOptions): { pty: IPty; launch: ShellLaunch; initialCommandReady: Promise<void> } {
   const launch = resolveShell(options.env ? { ...process.env, ...options.env } : process.env);
   if (!loadConfig().security.allowed_shells.includes(launch.kind)) throw new Error(`Shell ${launch.kind} is not in security.allowed_shells`);
   const inheritedEnv = resolveManagedProxyEnvironment({
@@ -120,9 +120,11 @@ export function spawnManagedPty(options: SpawnTerminalOptions): { pty: IPty; lau
     ...options.env
   });
   const env: NodeJS.ProcessEnv = {
-    ...inheritedEnv,
+    ...sanitizeManagedEnv(inheritedEnv),
     TERM: "xterm-256color",
     COLORTERM: "truecolor",
+    TERM_PROGRAM: "termbridge",
+    SHELL_SESSIONS_DISABLE: "1",
     // Always assigned, so an inherited value can never leak into the shell.
     TERMBRIDGE_INITIAL_COMMAND: options.initialCommand ?? ""
   };
@@ -132,7 +134,13 @@ export function spawnManagedPty(options: SpawnTerminalOptions): { pty: IPty; lau
     // A launch agent may have no locale. Keep valid user UTF-8 locales intact.
     const utf8Locale = process.platform === "darwin" ? "en_US.UTF-8" : "C.UTF-8";
     if (env.LC_ALL && !/utf-?8/i.test(env.LC_ALL)) env.LC_ALL = utf8Locale;
-    if (!/utf-?8/i.test(env.LC_ALL || env.LC_CTYPE || env.LANG || "")) env.LC_CTYPE = utf8Locale;
+    if (!/utf-?8/i.test(env.LC_ALL || env.LC_CTYPE || env.LANG || "")) {
+      env.LANG = utf8Locale;
+      env.LC_CTYPE = utf8Locale;
+    } else if (!env.LANG) {
+      env.LANG = env.LC_ALL || env.LC_CTYPE || utf8Locale;
+    }
+    process.umask(0o022);
   }
   const instance = pty.spawn(launch.executable, launch.args, {
     name: "xterm-256color",
@@ -142,13 +150,44 @@ export function spawnManagedPty(options: SpawnTerminalOptions): { pty: IPty; lau
     env,
     ...(process.platform === "win32" ? { useConpty: true, useConptyDll: conptyDllAvailable() } : {})
   });
-  if (process.platform !== "win32" && options.initialCommand) {
-    // Queue one command in the interactive shell, after its login/rc files.
-    // A multiline command stays inside the environment variable, so the typed
-    // line is always a single line no matter what the caller passed.
-    instance.write(RUN_INITIAL_COMMAND_POSIX);
+  const initialCommandReady = process.platform !== "win32" && options.initialCommand
+    ? queueInitialCommand(instance)
+    : Promise.resolve();
+  return { pty: instance, launch, initialCommandReady };
+}
+
+const MANAGED_ENV_DENY = /^(TERM_PROGRAM|TERM_SESSION_ID|ITERM_|TMUX|STY|ZDOTDIR|VSCODE_|CURSOR_|GIT_ASKPASS|XPC_|VIRTUAL_ENV|CONDA_|__CFBundleIdentifier)(=|$)/;
+
+function sanitizeManagedEnv(source: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(source)) {
+    if (value === undefined || MANAGED_ENV_DENY.test(key)) continue;
+    env[key] = value;
   }
-  return { pty: instance, launch };
+  const home = source.TERMBRIDGE_HOME;
+  const zdotdir = source.TERMBRIDGE_ZDOTDIR
+    || (home && source.ZDOTDIR?.startsWith(home) ? source.ZDOTDIR : undefined);
+  if (zdotdir) env.ZDOTDIR = zdotdir;
+  return env;
+}
+
+function queueInitialCommand(instance: IPty): Promise<void> {
+  return new Promise((resolve) => {
+    let written = false;
+    const write = (): void => {
+      if (written) return;
+      written = true;
+      instance.write(RUN_INITIAL_COMMAND_POSIX);
+      resolve();
+    };
+    const timer = setTimeout(write, 2500);
+    timer.unref();
+    const disposable = instance.onData(() => {
+      disposable.dispose();
+      clearTimeout(timer);
+      setTimeout(write, 50).unref();
+    });
+  });
 }
 
 export function parseWindowsProxyServer(value: string): NodeJS.ProcessEnv {
@@ -234,8 +273,8 @@ function normalizeProxyUrl(value: string, scheme: "http" | "socks5"): string {
  * shell is sitting at its prompt with nothing running.
  */
 export function sendCtrlC(instance: IPty, startedAt?: number | null): void {
+  if (process.platform !== "win32" && interruptForegroundGroup(instance.pid, startedAt)) return;
   instance.write("\u0003");
-  if (process.platform !== "win32") interruptForegroundGroup(instance.pid, startedAt);
 }
 
 export function sendSubmit(instance: IPty, text: string): void {

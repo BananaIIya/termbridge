@@ -61,7 +61,13 @@ async function main(): Promise<void> {
     return;
   }
   if (cmd === "uninstall") {
-    await stopForUninstall();
+    try {
+      await stopForUninstall({ force: has("--force") });
+    } catch (error) {
+      process.exitCode = 1;
+      process.stdout.write(`uninstall stop failed (${error instanceof Error ? error.message : String(error)}); use --force to continue\n`);
+      return;
+    }
     const result = runUninstall({ purge: has("--purge") });
     process.stdout.write(`${JSON.stringify({ ok: true, ...result }, null, 2)}\n`);
     return;
@@ -325,7 +331,13 @@ async function runClientCommand(client: DaemonClient, cmd: string, sub?: string)
     return;
   }
   if (cmd === "ui") {
-    await runUi(Number(arg("--port", "17890")));
+    const port = Number(arg("--port", "17890"));
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      process.stderr.write("invalid --port; expected an integer 1-65535\n");
+      process.exitCode = 2;
+      return;
+    }
+    await runUi(port);
     return;
   }
   if (cmd === "attach" || cmd === "attach-or-create") {
@@ -351,7 +363,7 @@ function printHelp(): void {
 
 Usage:
   termbridge install
-  termbridge uninstall [--purge]
+  termbridge uninstall [--purge] [--force]
   termbridge plugin validate
   termbridge daemon start [--foreground]
   termbridge daemon stop

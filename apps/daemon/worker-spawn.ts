@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -18,6 +18,11 @@ export type SpawnWorkerInput = {
   keepAwake?: boolean;
 };
 
+export type SpawnedWorker = {
+  pid?: number;
+  child: ChildProcess;
+};
+
 export function workerEntry(): string {
   const root = repoRootFromHere();
   const compiled = path.join(root, "dist", "apps", "worker", "main.js");
@@ -34,7 +39,7 @@ export function killProcessIfAlive(pid?: number, startedAt?: number | null): voi
   killProcessTreeIfStarted(pid, startedAt ?? null);
 }
 
-export function spawnWorkerProcess(input: SpawnWorkerInput): number | undefined {
+export function spawnWorkerProcess(input: SpawnWorkerInput): SpawnedWorker {
   const entry = workerEntry();
   ensureStateDirs();
   let stdio: "ignore" | Array<"ignore" | number> = "ignore";
@@ -79,13 +84,29 @@ export function spawnWorkerProcess(input: SpawnWorkerInput): number | undefined 
     }
   }
   child.unref();
-  return child.pid;
+  return { pid: child.pid, child };
 }
 
-export async function waitForWorker(id: string, timeoutMs = 20000, generation?: number): Promise<WorkerMeta> {
+export async function waitForWorker(
+  id: string,
+  timeoutMs = 20000,
+  generation?: number,
+  child?: ChildProcess
+): Promise<WorkerMeta> {
   const deadline = Date.now() + timeoutMs;
   let lastError: unknown;
+  let exitError: Error | undefined;
+  if (child) {
+    if (child.exitCode != null || child.signalCode != null) {
+      exitError = new Error(`worker process exited before handshake code=${child.exitCode} signal=${child.signalCode}`);
+    } else {
+      child.once("exit", (code, signal) => {
+        exitError = new Error(`worker process exited during handshake code=${code} signal=${signal}`);
+      });
+    }
+  }
   while (Date.now() < deadline) {
+    if (exitError) throw withWorkerLog(id, exitError);
     const meta = readWorkerMeta(id);
     const generationOk = generation === undefined || meta?.generation === generation;
     if (meta && generationOk && meta.pipe === workerPipeName(id, meta.generation) && processExists(meta.pid)) {
@@ -110,7 +131,23 @@ export async function waitForWorker(id: string, timeoutMs = 20000, generation?: 
       await sleep(80);
     }
   }
-  throw lastError instanceof Error ? lastError : new Error("worker handshake timed out");
+  throw withWorkerLog(id, exitError ?? (lastError instanceof Error ? lastError : new Error("worker handshake timed out")));
+}
+
+function withWorkerLog(id: string, error: Error): Error {
+  const tail = workerLogTail(id);
+  if (!tail) return error;
+  error.message = `${error.message}\n--- worker log ---\n${tail}`;
+  return error;
+}
+
+function workerLogTail(id: string, max = 4000): string {
+  try {
+    const text = fs.readFileSync(workerLogPath(id), "utf8");
+    return text.slice(-max);
+  } catch {
+    return "";
+  }
 }
 
 function sleep(ms: number): Promise<void> {

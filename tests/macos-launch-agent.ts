@@ -13,7 +13,7 @@ if (process.platform !== "darwin") {
 const home = fs.mkdtempSync(path.join(os.tmpdir(), "tb-launchd-"));
 process.env.TERMBRIDGE_HOME = home;
 const { DaemonClient } = await import("../packages/ipc-client/index.js");
-const { launchAgentPlist } = await import("../apps/cli/launch-agent.js");
+const { escapePlistXml, launchAgentPlist } = await import("../apps/cli/launch-agent.js");
 const { processExists, readPidFile } = await import("../packages/security/index.js");
 const { killHomeWorkers } = await import("./helpers/cleanup.js");
 const { LAUNCH_AGENT_LABEL } = await import("../packages/platform/index.js");
@@ -30,7 +30,7 @@ try {
     args: [path.resolve("dist/apps/daemon/main.js")], cwd: process.cwd(), state: home,
     env: { ...process.env, TERMBRIDGE_SHELL: "/bin/zsh" } }).replaceAll(LAUNCH_AGENT_LABEL, label).replace("<integer>10</integer>", "<integer>1</integer>");
   // Isolate interactive startup files for workers in this temporary service.
-  plist = plist.replace("<key>PATH</key>", `<key>ZDOTDIR</key><string>${process.env.ZDOTDIR}</string><key>PATH</key>`);
+  plist = plist.replace("<key>PATH</key>", `<key>ZDOTDIR</key><string>${escapePlistXml(process.env.ZDOTDIR ?? "")}</string><key>PATH</key>`);
   fs.writeFileSync(file, plist, { mode: 0o600 });
   ctl("bootstrap", domain, file);
   loaded = true;

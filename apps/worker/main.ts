@@ -27,6 +27,7 @@ import {
   processExists,
   readOrCreateToken,
   removeWorkerMeta,
+  tokensEqual,
   workerPipeName,
   writeWorkerMeta
 } from "../../packages/security/index.js";
@@ -42,14 +43,26 @@ const rows = Number(process.env.TERMBRIDGE_ROWS || "40");
 const initialCommand = process.env.TERMBRIDGE_COMMAND || "";
 const token = readOrCreateToken();
 const config = loadConfig();
-const workerStartedAt = processStartTime(process.pid) ?? Date.now();
+const workerStartedAt = processStartTime(process.pid);
+let processDegraded = false;
 
 if (!id) {
   process.stderr.write("TERMBRIDGE_WORKER_ID is required\n");
   process.exit(2);
 }
 
+if (process.env.TERMBRIDGE_HOME) {
+  const homeCheck = setInterval(() => {
+    if (!fs.existsSync(process.env.TERMBRIDGE_HOME!)) {
+      process.stderr.write("worker home directory is gone; exiting\n");
+      process.exit(0);
+    }
+  }, 30_000);
+  homeCheck.unref();
+}
+
 process.on("uncaughtException", (error) => {
+  processDegraded = true;
   try {
     process.stderr.write(`worker uncaught ${error instanceof Error ? error.stack || error.message : String(error)}\n`);
   } catch {
@@ -88,9 +101,13 @@ function setKeepAwake(enabled: boolean): boolean {
   return keepAwakeActive();
 }
 
-const spawned = spawnManagedPty({ cwd, cols, rows, initialCommand });
-const ptyStartedAt = processStartTime(spawned.pty.pid);
+type Spawned = ReturnType<typeof spawnManagedPty>;
+let spawned: Spawned | undefined;
+let acceptsSend = false;
+const queuedSends: Record<string, unknown>[] = [];
+let ptyStartedAt: number | null = null;
 function stopPty(): void {
+  if (!spawned) return;
   if (process.platform === "win32") {
     spawned.pty.kill();
     return;
@@ -221,8 +238,8 @@ function flushSeqNote(): void {
 
 const pump = new OutputPump({
   append: (data) => store.appendAsync(data),
-  pause: () => spawned.pty.pause(),
-  resume: () => spawned.pty.resume(),
+  pause: () => spawned?.pty.pause(),
+  resume: () => spawned?.pty.resume(),
   durable: (data) => {
     screen.write(data, store.durableSeq);
     scheduleCheckpoint();
@@ -237,32 +254,63 @@ const pump = new OutputPump({
 });
 const flushOutput = () => pump.flushWithin(200);
 
+function requireSpawned(): Spawned {
+  if (!spawned) throw new Error("worker PTY is not ready");
+  return spawned;
+}
+
 function applySend(params: Record<string, unknown>): { ok: boolean; code?: string; message: string } {
   if (exited) return { ok: false, code: ReasonCode.TERMINAL_EXITED, message: "Worker shell has exited" };
+  if (!acceptsSend) {
+    queuedSends.push(params);
+    return { ok: true, message: "Input queued until the shell is ready" };
+  }
+  const live = requireSpawned();
   const text = String(params.text ?? "");
-  if (params.submit) sendSubmit(spawned.pty, text);
-  else spawned.pty.write(text);
+  if (params.submit) sendSubmit(live.pty, text);
+  else live.pty.write(text);
   return { ok: true, message: "Input written" };
 }
 
-spawned.pty.onData((data: string) => {
-  pump.push(data);
-});
+function flushQueuedSends(): void {
+  acceptsSend = true;
+  const queued = queuedSends.splice(0);
+  for (const params of queued) applySend(params);
+}
 
-spawned.pty.onExit(({ exitCode }) => {
-  finalizePromise = finalizeExit(exitCode ?? null);
-});
+function attachPty(live: Spawned): void {
+  live.pty.onData((data: string) => {
+    pump.push(data);
+  });
+  live.pty.onExit(({ exitCode, signal }) => {
+    finalizePromise = finalizeExit(signal ? null : exitCode ?? null);
+  });
+}
 
-async function finalizeExit(code: number | null): Promise<void> {
+/** Set when something outside this worker is tearing it down, so neither the
+ *  forced finalize nor the PTY's own onExit can announce a clean shell exit. */
+let externalTeardown = false;
+
+/**
+ * Flush, checkpoint and close the journal, then announce the exit.
+ *
+ * `announce` is what tells the daemon the shell finished: it records EXITED,
+ * which means the output is complete. When the worker is killed out from under
+ * a running shell, the shell did not finish, so we stay silent and let the
+ * daemon notice the dropped connection and mark the terminal LOST instead.
+ */
+async function finalizeExit(code: number | null, options: { announce?: boolean } = {}): Promise<void> {
   if (exited) return;
+  const announce = options.announce ?? !externalTeardown;
   exited = { code };
   cancelCheckpointTimer();
+  try { spawned?.pty.resume(); } catch { /* ignore */ }
   await flushOutput();
   // The exit path is the last chance to report the true final seq; bypass the
   // throttle so the daemon registry is not left behind by up to SEQ_NOTE_MS.
   flushSeqNote();
   try {
-    await writeScreenCheckpoint(id, generation, await screen.snapshotReady());
+    await writeScreenCheckpoint(id, generation, await screen.snapshotWithin(500));
   } catch {
     // ignore
   }
@@ -276,7 +324,7 @@ async function finalizeExit(code: number | null): Promise<void> {
   };
   const frame = encodeFrame(note);
   const pendingWrites: Promise<void>[] = [];
-  for (const socket of clients) {
+  for (const socket of announce ? clients : []) {
     if (socket.destroyed) continue;
     pendingWrites.push(
       new Promise((resolve) => {
@@ -313,9 +361,10 @@ async function reply(req: JsonRpcRequest): Promise<unknown> {
         pid: process.pid,
         worker_started_at: workerStartedAt,
         generation,
-        ptyPid: spawned.pty.pid,
+        ptyPid: spawned?.pty.pid,
         durable_seq: store.durableSeq,
         keep_awake: keepAwakeActive(),
+        degraded: processDegraded,
         exited
       };
     case "inspect": {
@@ -324,7 +373,7 @@ async function reply(req: JsonRpcRequest): Promise<unknown> {
       const droppedBytes = screen.stats().droppedBytes;
       return {
         ok: true,
-        pid: spawned.pty.pid,
+        pid: requireSpawned().pty.pid,
         worker_pid: process.pid,
         generation,
         latest_seq: store.durableSeq,
@@ -332,8 +381,8 @@ async function reply(req: JsonRpcRequest): Promise<unknown> {
         persistence_state: pump.pendingBytes && pump.degraded ? "degraded" : store.persistenceState,
         pending_bytes: pump.pendingBytes,
         oldest_seq: store.oldestSeq,
-        encoding: spawned.launch.encoding,
-        shell: spawned.launch.kind,
+        encoding: requireSpawned().launch.encoding,
+        shell: requireSpawned().launch.kind,
         screen: snapshot,
         screen_seq: snapshot.version,
         dropped_bytes: droppedBytes,
@@ -365,7 +414,7 @@ async function reply(req: JsonRpcRequest): Promise<unknown> {
     case "resize": {
       const nextCols = Math.max(20, Math.min(400, Number(params.cols)));
       const nextRows = Math.max(5, Math.min(120, Number(params.rows)));
-      spawned.pty.resize(nextCols, nextRows);
+      requireSpawned().pty.resize(nextCols, nextRows);
       screen.resize(nextCols, nextRows);
       return { ok: true, cols: nextCols, rows: nextRows };
     }
@@ -382,7 +431,7 @@ async function reply(req: JsonRpcRequest): Promise<unknown> {
       }
     }
     case "stop": {
-      if (!params.force) sendCtrlC(spawned.pty, ptyStartedAt);
+      if (!params.force && spawned) sendCtrlC(spawned.pty, ptyStartedAt);
       if (params.force) {
         try {
           stopPty();
@@ -403,7 +452,14 @@ async function reply(req: JsonRpcRequest): Promise<unknown> {
       // the process disappears.
       setTimeout(
         () => {
-          void waitForFinalize(1500).finally(() => process.exit(0));
+          void (async () => {
+            try { spawned?.pty.resume(); } catch { /* ignore */ }
+            // A shutdown RPC is the daemon stopping us on purpose, so this one
+            // still reports an exit rather than looking like a lost worker.
+            if (!finalizePromise) finalizePromise = finalizeExit(null, { announce: true });
+            await waitForFinalize(1500);
+            process.exit(0);
+          })();
         },
         100
       );
@@ -436,7 +492,7 @@ const server = net.createServer((socket) => {
     }
     for (const message of messages) {
       const req = message as JsonRpcRequest;
-      if (!req || req.jsonrpc !== "2.0" || req.auth !== token) {
+      if (!req || req.jsonrpc !== "2.0" || typeof req.auth !== "string" || !tokensEqual(req.auth, token)) {
         if (req?.id !== undefined) {
           socket.write(
             encodeFrame({
@@ -476,6 +532,7 @@ const server = net.createServer((socket) => {
 
 server.on("error", (error) => {
   process.stderr.write(`worker listen failed: ${error instanceof Error ? error.message : String(error)}\n`);
+  try { stopPty(); } catch { /* ignore */ }
   process.exit(1);
 });
 
@@ -500,16 +557,16 @@ function unlinkListenPath(): void {
   }
 }
 
-function socketHasListener(sockPath: string, ms = 40): Promise<boolean> {
+function socketHasListener(sockPath: string, ms = 200): Promise<boolean | null> {
   return new Promise((resolve) => {
     const sock = net.connect(sockPath);
-    const finish = (live: boolean) => {
+    const finish = (live: boolean | null) => {
       sock.removeAllListeners();
       sock.on("error", () => {});
       sock.destroy();
       resolve(live);
     };
-    const timer = setTimeout(() => finish(true), ms);
+    const timer = setTimeout(() => finish(null), ms);
     timer.unref();
     sock.once("connect", () => {
       clearTimeout(timer);
@@ -529,7 +586,7 @@ async function unlinkDeadSocket(sockPath: string): Promise<void> {
   } catch {
     return;
   }
-  if (await socketHasListener(sockPath)) return;
+  if ((await socketHasListener(sockPath)) !== false) return;
   try {
     const st = fs.lstatSync(sockPath);
     if (!st.isSocket()) return;
@@ -573,41 +630,54 @@ if (process.platform !== "win32") {
   prepareSocketDirectory(pipe);
   await unlinkDeadSocket(pipe);
 }
-server.listen(pipe, () => {
-  if (process.platform !== "win32") {
-    try {
-      fs.chmodSync(pipe, 0o600);
-      const st = fs.lstatSync(pipe);
-      listenDev = st.dev;
-      listenIno = st.ino;
-      listenOwned = true;
-    } catch {
-      listenOwned = true;
-    }
-  } else {
+await new Promise<void>((resolve, reject) => {
+  server.once("error", reject);
+  server.listen(pipe, () => {
+    server.removeListener("error", reject);
+    resolve();
+  });
+});
+if (process.platform !== "win32") {
+  try {
+    fs.chmodSync(pipe, 0o600);
+    const st = fs.lstatSync(pipe);
+    listenDev = st.dev;
+    listenIno = st.ino;
+    listenOwned = true;
+  } catch {
     listenOwned = true;
   }
-  writeWorkerMeta({
-    id,
-    generation,
-    pid: process.pid,
-    startedAt: workerStartedAt,
-    pipe,
-    ptyPid: spawned.pty.pid,
-    ptyStartedAt,
-    encoding: spawned.launch.encoding,
-    shellKind: spawned.launch.kind
-  });
-  void sweepDeadWorkerSockets().catch(() => {});
+} else {
+  listenOwned = true;
+}
+
+spawned = spawnManagedPty({ cwd, cols, rows, initialCommand });
+ptyStartedAt = processStartTime(spawned.pty.pid);
+attachPty(spawned);
+void spawned.initialCommandReady.then(flushQueuedSends);
+writeWorkerMeta({
+  id,
+  generation,
+  pid: process.pid,
+  startedAt: workerStartedAt,
+  pipe,
+  ptyPid: spawned.pty.pid,
+  ptyStartedAt,
+  encoding: spawned.launch.encoding,
+  shellKind: spawned.launch.kind
 });
+void sweepDeadWorkerSockets().catch(() => {});
 
 process.on("SIGTERM", () => {
+  externalTeardown = true;
   void (async () => {
+    try { spawned?.pty.resume(); } catch { /* ignore */ }
     try {
       stopPty();
     } catch {
       // ignore
     }
+    if (!finalizePromise) finalizePromise = finalizeExit(null);
     await waitForFinalize(1500);
     try {
       jobHolder?.stdin.end();

@@ -354,12 +354,28 @@ function readJson(file: string): Record<string, unknown> | null {
   }
 }
 
+const MAX_JSONL_TAIL = 8 * 1024 * 1024;
+
 function readJsonl(file: string): Record<string, unknown>[] {
   if (!fs.existsSync(file)) return [];
   const records: Record<string, unknown>[] = [];
   let raw = "";
   try {
-    raw = fs.readFileSync(file, "utf8");
+    const size = fs.statSync(file).size;
+    if (size > MAX_JSONL_TAIL) {
+      const fd = fs.openSync(file, "r");
+      try {
+        const buf = Buffer.alloc(MAX_JSONL_TAIL);
+        fs.readSync(fd, buf, 0, MAX_JSONL_TAIL, size - MAX_JSONL_TAIL);
+        raw = buf.toString("utf8");
+        const nl = raw.indexOf("\n");
+        if (nl >= 0) raw = raw.slice(nl + 1);
+      } finally {
+        fs.closeSync(fd);
+      }
+    } else {
+      raw = fs.readFileSync(file, "utf8");
+    }
   } catch {
     return [];
   }

@@ -266,6 +266,22 @@ test("idle active segments expire without losing the next sequence number", asyn
   assert.equal(reader.recentText(100), "new");
 });
 
+test("recent writes keep an old createdAt segment until lastWriteAt ages", async () => {
+  const store = new OutputStore({ terminalId: "age-write", generation: 1, retention: { maxDiskBytes: 10000, maxAgeMs: 20 } });
+  await store.appendAsync(Buffer.from("keep-me"));
+  const idx = path.join(logsRoot(), "age-write", "1", "index.json");
+  await store.closeAsync();
+  const parsed = JSON.parse(fs.readFileSync(idx, "utf8")) as { segments: Array<{ createdAt: number; lastWriteAt?: number }> };
+  parsed.segments[0]!.createdAt = Date.now() - 60_000;
+  parsed.segments[0]!.lastWriteAt = Date.now();
+  fs.writeFileSync(idx, JSON.stringify(parsed));
+  const reopened = new OutputStore({ terminalId: "age-write", generation: 1, retention: { maxDiskBytes: 10000, maxAgeMs: 20 } });
+  await reopened.appendAsync(Buffer.from("-still-here"));
+  await reopened.sweepRetained();
+  assert.match(reopened.recentText(100), /keep-me-still-here/);
+  await reopened.closeAsync();
+});
+
 function expectedRecentText(chunks: Buffer[], maxBytes: number): string {
   const buf = Buffer.concat(chunks);
   let start = Math.max(0, buf.length - maxBytes);

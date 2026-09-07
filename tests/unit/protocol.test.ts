@@ -156,4 +156,8 @@ test("valid but catastrophic regex is stopped without blocking other work", asyn
   assert.ok(Date.now() - before < 3000);
   assert.ok(ticks >= 3, "regex must leave the event loop responsive");
   assert.equal(await compileUserRegex("^ready-\\d+$").test("ready-42"), true);
+  // Same pattern that used to fail at the 1 MiB / 4096-line API cap under a 100ms fuse.
+  const heavy = compileUserRegex(".*NOPE.*NOPE");
+  const lines = Array.from({ length: 4096 }, () => "a".repeat(250));
+  assert.equal((await heavy.batch(lines)).length, 0);
 });

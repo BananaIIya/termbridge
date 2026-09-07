@@ -1,4 +1,5 @@
 import { matchRegexBatch } from "./budgeted-regex.js";
+export { MAX_REGEX_BATCH_CHARS, MAX_REGEX_BATCH_LINES } from "./budgeted-regex.js";
 export const PROTOCOL_VERSION = 1;
 export const CURSOR_PREFIX = "tb1";
 export const PRODUCT_VERSION = "0.1.0";
@@ -339,6 +340,9 @@ export class FrameParser {
       const remain = this.length - offset;
       if (remain > 0) this.buf.copyWithin(0, offset, this.length);
       this.length = remain;
+    }
+    if (this.length === 0 && this.buf.length > 64 * 1024) {
+      this.buf = Buffer.alloc(64 * 1024);
     }
     return messages;
   }

@@ -7,8 +7,18 @@ import { createRequire } from "node:module";
 if (process.platform === "darwin") {
   const require = createRequire(import.meta.url);
   const root = path.dirname(require.resolve("node-pty/package.json"));
-  for (const relative of [`prebuilds/darwin-${process.arch}/spawn-helper`, "build/Release/spawn-helper"]) {
-    const file = path.join(root, relative);
-    if (fs.existsSync(file)) fs.chmodSync(file, 0o755);
+  for (const arch of ["arm64", "x64", process.arch]) {
+    const helpers = [
+      `prebuilds/darwin-${arch}/spawn-helper`,
+      "build/Release/spawn-helper"
+    ];
+    for (const relative of helpers) {
+      const file = path.join(root, relative);
+      try {
+        if (fs.existsSync(file)) fs.chmodSync(file, 0o755);
+      } catch {
+        // ignore unreadable or already-correct helpers
+      }
+    }
   }
 }

@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import fs from "node:fs";
+import path from "node:path";
 
 import { DaemonClient } from "../../packages/ipc-client/index.js";
 import { PRODUCT_VERSION } from "../../packages/protocol/index.js";
@@ -12,9 +13,10 @@ import {
   processExists,
   readPidFile,
   readWorkerMeta,
+  stateRoot,
   writePidFile
 } from "../../packages/security/index.js";
-import { killProcessTreeIfStarted, processStartTime } from "../../packages/process-control/index.js";
+import { killProcessTreeIfStarted, processMatchesStart, processStartTime } from "../../packages/process-control/index.js";
 import { IpcServer } from "./ipc.js";
 import { Registry } from "./registry.js";
 import { SessionManager } from "./sessions.js";
@@ -70,22 +72,27 @@ async function main(): Promise<void> {
   // launchd reopens this file by path on every start and never rotates it, so a
   // crash loop would grow it without bound. Cap it here, before anything of this
   // run is written.
-  rotateLog(launchAgentLogPath());
+  truncateFile(launchAgentLogPath());
+  maybeStopCrashLoop();
   const existing = readPidFile();
-  if (existing && existing.pid !== process.pid && processExists(existing.pid)) {
-    // A live PID is not proof the daemon still exists: Windows reuses PIDs, and a
-    // reused PID must not block startup forever. The named pipe is the real
-    // singleton lock (bound below); only trust the pid file when a daemon answers.
-    if (await daemonAlreadyResponding()) {
-      log(`already running pid=${existing.pid}`);
-      process.stdout.write(`${JSON.stringify({ ok: true, already_running: true, pid: existing.pid })}\n`);
-      process.exit(0);
-    }
-    log(`stale pid file pid=${existing.pid}; no daemon answers on the pipe, continuing startup`);
-    try {
-      fs.rmSync(pidPath(), { force: true });
-    } catch {
-      // ignore; it will be overwritten after listen anyway
+  if (existing && existing.pid !== process.pid) {
+    if (processExists(existing.pid) && processMatchesStart(existing.pid, existing.startedAt)) {
+      if (await daemonAlreadyResponding()) {
+        if (process.env.TERMBRIDGE_LAUNCHD === "1") {
+          log(`launchd taking over from pid=${existing.pid}`);
+          await requestPeerShutdown();
+        } else {
+          log(`already running pid=${existing.pid}`);
+          process.stdout.write(`${JSON.stringify({ ok: true, already_running: true, pid: existing.pid })}\n`);
+          process.exit(0);
+        }
+      }
+    } else if (!processExists(existing.pid)) {
+      try {
+        fs.rmSync(pidPath(), { force: true });
+      } catch {
+        // ignore; it will be overwritten after listen anyway
+      }
     }
   }
 
@@ -100,11 +107,20 @@ async function main(): Promise<void> {
     pipe = await ipc.listen(pipeNameForUser());
   } catch (error) {
     if (await daemonAlreadyResponding()) {
-      log("another daemon owns the pipe and answers ping");
-      process.stdout.write(`${JSON.stringify({ ok: true, already_running: true })}\n`);
-      process.exit(0);
-    }
-    if (process.platform !== "win32") {
+      if (process.env.TERMBRIDGE_LAUNCHD === "1") {
+        log("another daemon owns the pipe; launchd requesting shutdown then retrying");
+        await requestPeerShutdown();
+        try {
+          pipe = await ipc.listen(pipeNameForUser());
+        } catch {
+          throw error;
+        }
+      } else {
+        log("another daemon owns the pipe and answers ping");
+        process.stdout.write(`${JSON.stringify({ ok: true, already_running: true })}\n`);
+        process.exit(0);
+      }
+    } else if (process.platform !== "win32") {
       // A crashed daemon can leave a stale unix socket behind; retry once after cleanup.
       try {
         fs.rmSync(pipeNameForUser(), { force: true });
@@ -120,6 +136,7 @@ async function main(): Promise<void> {
       throw error;
     }
   }
+  writePidFile({ pid: process.pid, startedAt: processStartTime(process.pid) ?? Date.now(), pipe });
 
   const recovered = await sessions.recover();
   if (recovered) log(`reconnected ${recovered} worker(s)`);
@@ -143,7 +160,6 @@ async function main(): Promise<void> {
     }
   }, RETENTION_SWEEP_MS);
   sweepTimer.unref();
-  writePidFile({ pid: process.pid, startedAt: processStartTime(process.pid) ?? Date.now(), pipe });
   log(`termbridged ${PRODUCT_VERSION} listening on ${pipe} pid=${process.pid} ppid=${process.ppid}`);
   process.stdout.write(`${JSON.stringify({ ok: true, pid: process.pid, pipe })}\n`);
 
@@ -165,6 +181,56 @@ async function main(): Promise<void> {
   ipc.onShutdownRequest = (options) => void shutdown("rpc", options);
   process.on("SIGINT", () => void shutdown("SIGINT"));
   process.on("SIGTERM", () => void shutdown("SIGTERM"));
+}
+
+function truncateFile(file: string): void {
+  try {
+    fs.writeFileSync(file, "");
+  } catch {
+    // ignore
+  }
+}
+
+function maybeStopCrashLoop(): void {
+  if (process.env.TERMBRIDGE_LAUNCHD !== "1") return;
+  const marker = path.join(stateRoot(), "run", "starts.json");
+  let times: number[] = [];
+  try {
+    times = JSON.parse(fs.readFileSync(marker, "utf8")) as number[];
+    if (!Array.isArray(times)) times = [];
+  } catch {
+    times = [];
+  }
+  const now = Date.now();
+  times = times.filter((stamp) => now - stamp < 60_000).concat(now);
+  try {
+    fs.mkdirSync(path.dirname(marker), { recursive: true });
+    fs.writeFileSync(marker, JSON.stringify(times));
+  } catch {
+    // ignore
+  }
+  if (times.length >= 6) {
+    log("crash loop detected; exiting 0 so launchd stops restarting");
+    process.exit(0);
+  }
+}
+
+async function requestPeerShutdown(): Promise<void> {
+  try {
+    const client = new DaemonClient();
+    try {
+      await client.request("daemon.shutdown", {}, 8000);
+    } finally {
+      client.close();
+    }
+  } catch {
+    // peer may already be gone
+  }
+  const deadline = Date.now() + 8000;
+  while (Date.now() < deadline) {
+    if (!(await daemonAlreadyResponding())) return;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
 }
 
 async function daemonAlreadyResponding(): Promise<boolean> {

@@ -1,5 +1,5 @@
 import { execFile, execFileSync, type ExecFileSyncOptions } from "node:child_process";
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -14,6 +14,26 @@ export function execFileHidden(file: string, args: readonly string[] = [], optio
     windowsHide: true,
     stdio: options.stdio ?? ["ignore", "pipe", "ignore"]
   });
+}
+
+export function execFileCaptured(
+  file: string,
+  args: readonly string[] = [],
+  options: { timeout?: number; env?: NodeJS.ProcessEnv } = {}
+): { stdout: string; stderr: string; status: number | null } {
+  try {
+    const stdout = execFileSync(file, args, {
+      encoding: "utf8",
+      windowsHide: true,
+      timeout: options.timeout,
+      env: options.env,
+      stdio: ["ignore", "pipe", "pipe"]
+    });
+    return { stdout, stderr: "", status: 0 };
+  } catch (error) {
+    const err = error as { stdout?: string; stderr?: string; status?: number | null };
+    return { stdout: err.stdout ?? "", stderr: err.stderr ?? "", status: err.status ?? 1 };
+  }
 }
 
 export async function execFileHiddenAsync(
@@ -89,24 +109,49 @@ export type GitRoots = {
 
 const GIT_CACHE_MS = 10_000;
 const gitCache = new Map<string, { at: number; value: GitRoots }>();
+let gitBinary: string | null | undefined;
 
 export const DAEMON_TASK_NAME = "TermBridgeDaemon";
+
+export function resolveGitBinary(): string | null {
+  if (gitBinary !== undefined) return gitBinary;
+  if (process.platform === "darwin") {
+    const brew = "/opt/homebrew/bin/git";
+    if (fs.existsSync(brew)) {
+      gitBinary = brew;
+      return gitBinary;
+    }
+    try {
+      execFileHidden("/usr/bin/xcode-select", ["-p"], { timeout: 2000, stdio: "ignore" });
+    } catch {
+      gitBinary = null;
+      return null;
+    }
+  }
+  gitBinary = "git";
+  return gitBinary;
+}
 
 export function detectGitRoots(dir: string): GitRoots {
   const key = normalizePath(dir).key;
   const cached = gitCache.get(key);
   if (cached && Date.now() - cached.at < GIT_CACHE_MS) return cached.value;
+  const git = resolveGitBinary();
   let value: GitRoots;
-  try {
-    const top = execFileHidden("git", ["-C", dir, "rev-parse", "--show-toplevel"]).trim();
-    const commonRaw = execFileHidden("git", ["-C", dir, "rev-parse", "--git-common-dir"]).trim();
-    const commonAbs = path.isAbsolute(commonRaw) ? commonRaw : path.resolve(dir, commonRaw);
-    value = {
-      worktreeRoot: normalizePath(top).display,
-      gitCommonDir: normalizePath(commonAbs).display
-    };
-  } catch {
+  if (!git) {
     value = { worktreeRoot: null, gitCommonDir: null };
+  } else {
+    try {
+      const top = execFileHidden(git, ["-C", dir, "rev-parse", "--show-toplevel"]).trim();
+      const commonRaw = execFileHidden(git, ["-C", dir, "rev-parse", "--git-common-dir"]).trim();
+      const commonAbs = path.isAbsolute(commonRaw) ? commonRaw : path.resolve(dir, commonRaw);
+      value = {
+        worktreeRoot: normalizePath(top).display,
+        gitCommonDir: normalizePath(commonAbs).display
+      };
+    } catch {
+      value = { worktreeRoot: null, gitCommonDir: null };
+    }
   }
   gitCache.set(key, { at: Date.now(), value });
   return value;
@@ -114,6 +159,13 @@ export function detectGitRoots(dir: string): GitRoots {
 
 export function generateToken(): string {
   return randomBytes(32).toString("hex");
+}
+
+export function tokensEqual(left: string, right: string): boolean {
+  const a = Buffer.from(left);
+  const b = Buffer.from(right);
+  if (a.length !== b.length) return false;
+  return timingSafeEqual(a, b);
 }
 
 let cachedSid: string | null = null;
@@ -158,9 +210,31 @@ export function pipeNameForUser(sid = currentUserSid()): string {
  * each other. prepareSocketDirectory() is what makes /tmp safe -- it refuses a
  * directory that is a symlink or not owned by this user.
  */
+let cachedSocketDirectory: string | null = null;
+
+function socketDirUsable(dir: string): boolean {
+  try {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const stat = fs.lstatSync(dir);
+    return stat.isDirectory() && !stat.isSymbolicLink() && stat.uid === os.userInfo().uid;
+  } catch {
+    return false;
+  }
+}
+
 export function socketDirectory(): string {
-  const root = process.env.XDG_RUNTIME_DIR || (process.platform === "darwin" ? "/tmp" : os.tmpdir());
-  return path.join(root, `termbridge-${currentUserSid()}`);
+  if (cachedSocketDirectory) return cachedSocketDirectory;
+  const preferred = path.join(process.env.XDG_RUNTIME_DIR || (process.platform === "darwin" ? "/tmp" : os.tmpdir()), `termbridge-${currentUserSid()}`);
+  if (socketDirUsable(preferred)) {
+    cachedSocketDirectory = preferred;
+    return preferred;
+  }
+  const fallback = path.join(stateRoot(), "run");
+  if (!socketDirUsable(fallback)) {
+    throw new Error(`IPC directory is not owned by the current user: ${preferred}`);
+  }
+  cachedSocketDirectory = fallback;
+  return fallback;
 }
 
 export function prepareSocketDirectory(pipe: string): void {
@@ -247,7 +321,7 @@ export type WorkerMeta = {
   id: string;
   generation: number;
   pid: number;
-  startedAt: number;
+  startedAt: number | null;
   pipe: string;
   ptyPid: number | null;
   ptyStartedAt: number | null;
@@ -274,12 +348,12 @@ function tempPathFor(file: string): string {
   return `${file}.${process.pid}.${Date.now()}.${tempFileCounter}.tmp`;
 }
 
-export function atomicWriteFileSync(file: string, data: string): void {
+export function atomicWriteFileSync(file: string, data: string, options?: { fsync?: boolean }): void {
   const tmp = tempPathFor(file);
   const fd = fs.openSync(tmp, "w", 0o600);
   try {
     fs.writeSync(fd, data);
-    fs.fsyncSync(fd);
+    if (options?.fsync !== false) fs.fsyncSync(fd);
   } finally {
     fs.closeSync(fd);
   }
@@ -296,13 +370,13 @@ export function atomicWriteFileSync(file: string, data: string): void {
 }
 
 /** Async counterpart of atomicWriteFileSync for callers on the hot path. */
-export async function atomicWriteFileAsync(file: string, data: string): Promise<void> {
+export async function atomicWriteFileAsync(file: string, data: string, options?: { fsync?: boolean }): Promise<void> {
   const fsp = fs.promises;
   const tmp = tempPathFor(file);
   const handle = await fsp.open(tmp, "w", 0o600);
   try {
     await handle.write(data, null, "utf8");
-    await handle.sync();
+    if (options?.fsync !== false) await handle.sync();
   } finally {
     await handle.close();
   }
@@ -541,14 +615,14 @@ export function includeVolatileStateInBackups(): void {
   }
 }
 
-export function writePidFile(info: { pid: number; startedAt: number; pipe: string }): void {
+export function writePidFile(info: { pid: number; startedAt: number | null; pipe: string }): void {
   ensureStateDirs();
   atomicWriteFileSync(pidPath(), `${JSON.stringify(info)}\n`);
 }
 
-export function readPidFile(): { pid: number; startedAt: number; pipe: string } | null {
+export function readPidFile(): { pid: number; startedAt: number | null; pipe: string } | null {
   try {
-    const raw = JSON.parse(fs.readFileSync(pidPath(), "utf8")) as { pid: number; startedAt: number; pipe: string };
+    const raw = JSON.parse(fs.readFileSync(pidPath(), "utf8")) as { pid: number; startedAt: number | null; pipe: string };
     if (!raw.pid) return null;
     return raw;
   } catch {

@@ -1,10 +1,13 @@
 import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 
 import { diskUsageBytes } from "../../packages/output-store/index.js";
 import { ReasonCode, type ReasonCode as Code, type Recovery, type ToolResult } from "../../packages/protocol/index.js";
 import {
   dbPath,
   detectGitRoots,
+  execFileCaptured,
   loadConfig,
   normalizePath,
   pipeNameForUser,
@@ -14,6 +17,7 @@ import {
 } from "../../packages/security/index.js";
 import { resolveShell } from "../../packages/terminal-core/index.js";
 import { isProcessInJob } from "../../packages/process-control/index.js";
+import { LAUNCH_AGENT_LABEL } from "../../packages/platform/index.js";
 import { listNativeTerminalsAsync } from "../../packages/native-console/index.js";
 import { independenceReport } from "./process-tree.js";
 import type { Registry } from "./registry.js";
@@ -65,14 +69,60 @@ export async function buildDoctor(
         : "Daemon is not parented by Codex or termbridge-mcp"
     });
   }
-  findings.push({
-    id: "job_object",
-    // Job membership is informational: it does not by itself mean the daemon can
-    // be killed with its parent (breakaway is configured at spawn time).
-    ok: true,
-    code: ReasonCode.OK,
-    message: inJob ? "Process is a member of a Windows Job Object" : "Process is not in a Job Object"
-  });
+  if (process.platform === "win32") {
+    findings.push({
+      id: "job_object",
+      // Job membership is informational: it does not by itself mean the daemon can
+      // be killed with its parent (breakaway is configured at spawn time).
+      ok: true,
+      code: ReasonCode.OK,
+      message: inJob ? "Process is a member of a Windows Job Object" : "Process is not in a Job Object"
+    });
+  }
+  if (process.platform === "darwin") {
+    const service = `gui/${process.getuid!()}/${LAUNCH_AGENT_LABEL}`;
+    const launchd = execFileCaptured("/bin/launchctl", ["print", service]);
+    findings.push({
+      id: "launchd",
+      ok: true,
+      code: ReasonCode.OK,
+      message: launchd.status === 0 ? `LaunchAgent ${LAUNCH_AGENT_LABEL} is loaded` : "LaunchAgent is not loaded"
+    });
+    const cellar = /\/Cellar\/node\//.test(process.execPath);
+    findings.push({
+      id: "node_path",
+      ok: true,
+      code: ReasonCode.OK,
+      message: cellar
+        ? `Node is a Homebrew Cellar path that breaks on upgrade: ${process.execPath}`
+        : `Node ${process.execPath}`
+    });
+    const previous = process.umask();
+    process.umask(previous);
+    findings.push({
+      id: "umask",
+      ok: true,
+      code: ReasonCode.OK,
+      message: previous === 0o077
+        ? "Process umask is 077 (inherited from a locked-down LaunchAgent)"
+        : `Process umask ${previous.toString(8).padStart(3, "0")}`
+    });
+    const tccDir = path.join(os.homedir(), "Library", "Application Support");
+    let tccOk = true;
+    try {
+      fs.readdirSync(tccDir);
+    } catch {
+      tccOk = false;
+    }
+    findings.push({
+      id: "tcc",
+      ok: tccOk,
+      code: tccOk ? ReasonCode.OK : ReasonCode.PATH_NOT_ALLOWED,
+      message: tccOk
+        ? "Application Support is readable"
+        : "Cannot read Application Support; check Full Disk Access"
+    });
+  }
   findings.push({
     id: "ipc",
     ok: ipcListening,

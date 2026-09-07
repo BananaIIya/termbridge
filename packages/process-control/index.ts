@@ -107,19 +107,29 @@ export function killProcessTree(pid?: number | null): void {
   // still compares against data read after the snapshot -- so a pid recycled in
   // between is refused -- without spawning `ps` once per descendant.
   const refreshed = primeStartTimes(descendants.map((child) => child.pid));
-  for (const child of descendants.reverse()) {
-    if (!processMatchesStartStrict(child.pid, child.startedAt, { fresh: !refreshed })) continue;
-    try { process.kill(child.pid, "SIGKILL"); } catch { /* already exited */ }
-  }
-  try {
-    process.kill(-pid, "SIGKILL");
-  } catch {
-    try {
-      process.kill(pid, "SIGKILL");
-    } catch {
-      // ignore
+  const youngestFirst = descendants.slice().reverse();
+  const signalTree = (signal: NodeJS.Signals): void => {
+    for (const child of youngestFirst) {
+      if (!processMatchesStartStrict(child.pid, child.startedAt, { fresh: !refreshed })) continue;
+      try { process.kill(child.pid, signal); } catch { /* already exited */ }
     }
-  }
+    try {
+      process.kill(-pid, signal);
+    } catch {
+      try {
+        process.kill(pid, signal);
+      } catch {
+        // ignore
+      }
+    }
+  };
+  signalTree("SIGTERM");
+  sleepSync(1500);
+  signalTree("SIGKILL");
+}
+
+function sleepSync(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
 type ProcessTableRow = { pid: number; ppid: number; startedAt: number | null };
@@ -132,18 +142,17 @@ type ProcessTableRow = { pid: number; ppid: number; startedAt: number | null };
 function readProcessTable(): ProcessTableRow[] {
   const darwin = process.platform === "darwin";
   const output = execFileHidden(darwin ? "/bin/ps" : "ps", ["-axo", darwin ? "pid=,ppid=,lstart=" : "pid=,ppid="], {
-    env: { ...process.env, LC_ALL: "C" },
+    env: { ...process.env, LC_ALL: "C", TZ: "UTC" },
     timeout: 2000
   });
   const rows: ProcessTableRow[] = [];
   for (const line of output.trim().split(/\r?\n/)) {
     const match = /^\s*(\d+)\s+(\d+)\s*(.*)$/.exec(line);
     if (!match) continue;
-    const started = Date.parse(match[3]!.trim());
     rows.push({
       pid: Number(match[1]),
       ppid: Number(match[2]),
-      startedAt: Number.isFinite(started) ? started : null
+      startedAt: parsePsLstartUtc(match[3]!.trim())
     });
   }
   return rows;
@@ -183,7 +192,7 @@ function primeStartTimes(pids: number[]): boolean {
   let output: string;
   try {
     output = execFileHidden("/bin/ps", ["-axo", "pid=,lstart="], {
-      env: { ...process.env, LC_ALL: "C" },
+      env: { ...process.env, LC_ALL: "C", TZ: "UTC" },
       timeout: 2000
     });
   } catch {
@@ -197,8 +206,7 @@ function primeStartTimes(pids: number[]): boolean {
     if (!match) continue;
     const id = Number(match[1]);
     if (!wanted.has(id)) continue;
-    const started = Date.parse(match[2]!.trim());
-    startTimeCache.set(id, { at, value: Number.isFinite(started) ? started : null });
+    rememberStartTime(id, parsePsLstartUtc(match[2]!.trim()));
     found.add(id);
   }
   // A pid that has left the table already exited. Cache it as unknown so the
@@ -212,8 +220,32 @@ function primeStartTimes(pids: number[]): boolean {
 // Windows reuses PIDs quickly, so a live PID is not proof it is still our process.
 // The process start time is the cheap identity check used before every kill.
 const START_TIME_CACHE_MS = 60_000;
-const START_TIME_TOLERANCE_MS = process.platform === "win32" ? 10_000 : 0;
+const START_TIME_CACHE_MAX = 4096;
+const START_TIME_TOLERANCE_MS = process.platform === "win32" ? 10_000 : process.platform === "darwin" ? 1500 : 0;
 const startTimeCache = new Map<number, { at: number; value: number | null }>();
+
+function rememberStartTime(pid: number, value: number | null): number | null {
+  const now = Date.now();
+  if (startTimeCache.size >= START_TIME_CACHE_MAX) {
+    for (const [id, entry] of startTimeCache) {
+      if (now - entry.at >= START_TIME_CACHE_MS) startTimeCache.delete(id);
+    }
+    if (startTimeCache.size >= START_TIME_CACHE_MAX) {
+      const oldest = startTimeCache.keys().next().value;
+      if (oldest !== undefined) startTimeCache.delete(oldest);
+    }
+  }
+  startTimeCache.set(pid, { at: now, value });
+  return value;
+}
+
+/** Parse `ps -o lstart=` when the process ran with TZ=UTC. */
+export function parsePsLstartUtc(text: string): number | null {
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+  const ms = Date.parse(`${trimmed} GMT`);
+  return Number.isFinite(ms) ? ms : null;
+}
 
 export function processStartTime(pid: number, options?: { fresh?: boolean }): number | null {
   if (!Number.isInteger(pid) || pid <= 0) return null;
@@ -221,9 +253,7 @@ export function processStartTime(pid: number, options?: { fresh?: boolean }): nu
     const cached = startTimeCache.get(pid);
     if (cached && Date.now() - cached.at < START_TIME_CACHE_MS) return cached.value;
   }
-  const value = readProcessStartTime(pid);
-  startTimeCache.set(pid, { at: Date.now(), value });
-  return value;
+  return rememberStartTime(pid, readProcessStartTime(pid));
 }
 
 /** Linux /proc/<pid>/stat field 22 is ticks since boot; convert to wall-clock ms. */
@@ -247,10 +277,9 @@ function readProcessStartTime(pid: number): number | null {
   if (process.platform === "darwin") {
     try {
       const output = execFileHidden("/bin/ps", ["-p", String(pid), "-o", "lstart="], {
-        env: { ...process.env, LC_ALL: "C" }, timeout: 2000
+        env: { ...process.env, LC_ALL: "C", TZ: "UTC" }, timeout: 2000
       }).trim();
-      const ms = Date.parse(output);
-      return Number.isFinite(ms) ? ms : null;
+      return parsePsLstartUtc(output);
     } catch {
       return null;
     }

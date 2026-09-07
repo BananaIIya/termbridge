@@ -10,6 +10,8 @@ import {
   failResult,
   FrameParser,
   ReasonCode,
+  RpcErrorCode,
+  type JsonRpcFailure,
   type JsonRpcNotification,
   type JsonRpcRequest,
   type JsonRpcResponse,
@@ -210,28 +212,33 @@ export class IpcSession {
       auth: this.token,
       client_id: this.clientId
     };
-    const raw = await new Promise<JsonRpcResponse>((resolve, reject) => {
-      const entry = { socket, resolve };
-      const timer = setTimeout(() => {
-        if (this.pending.get(id) === entry) this.pending.delete(id);
-        reject(new Error("IPC timeout"));
-      }, timeoutMs);
-      entry.resolve = (value) => {
-        clearTimeout(timer);
-        resolve(value);
-      };
-      this.pending.set(id, entry);
-      try {
-        socket.write(encodeFrame(payload));
-      } catch (error) {
-        clearTimeout(timer);
-        this.pending.delete(id);
-        reject(error);
-      }
-    });
+    let raw: JsonRpcResponse;
+    try {
+      raw = await new Promise<JsonRpcResponse>((resolve, reject) => {
+        const entry = { socket, resolve };
+        const timer = setTimeout(() => {
+          if (this.pending.get(id) === entry) this.pending.delete(id);
+          reject(new Error("IPC timeout"));
+        }, timeoutMs);
+        entry.resolve = (value) => {
+          clearTimeout(timer);
+          resolve(value);
+        };
+        this.pending.set(id, entry);
+        try {
+          socket.write(encodeFrame(payload));
+        } catch (error) {
+          clearTimeout(timer);
+          this.pending.delete(id);
+          reject(error);
+        }
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      return failResult(ReasonCode.DAEMON_UNAVAILABLE, message) as ToolResult<T>;
+    }
     if ("error" in raw) {
-      const code = (raw.error.data as { code?: string } | undefined)?.code;
-      return failResult((code as typeof ReasonCode.AUTH_FAILED) || ReasonCode.DAEMON_UNAVAILABLE, raw.error.message) as ToolResult<T>;
+      return mapRpcError(raw) as ToolResult<T>;
     }
     return raw.result as ToolResult<T>;
   }
@@ -243,6 +250,23 @@ export class IpcSession {
     this.socket?.destroy();
     this.socket = null;
   }
+}
+
+function mapRpcError(raw: JsonRpcFailure): ReturnType<typeof failResult> {
+  const dataCode = (raw.error.data as { code?: string } | undefined)?.code;
+  if (dataCode === ReasonCode.AUTH_FAILED) return failResult(ReasonCode.AUTH_FAILED, raw.error.message);
+  if (dataCode && dataCode !== ReasonCode.DAEMON_UNAVAILABLE) {
+    return failResult(dataCode as typeof ReasonCode.INVALID_ARGUMENT, raw.error.message);
+  }
+  if (raw.error.code === RpcErrorCode.AUTH) return failResult(ReasonCode.AUTH_FAILED, raw.error.message);
+  if (raw.error.code === RpcErrorCode.METHOD_NOT_FOUND || raw.error.code === RpcErrorCode.INTERNAL) {
+    return failResult(ReasonCode.INVALID_ARGUMENT, raw.error.message);
+  }
+  const message = raw.error.message || "";
+  if (/IPC (closed|timeout)|not connected/i.test(message)) {
+    return failResult(ReasonCode.DAEMON_UNAVAILABLE, message);
+  }
+  return failResult(ReasonCode.INVALID_ARGUMENT, raw.error.message);
 }
 
 export function launchArgs(entry: string): string[] {

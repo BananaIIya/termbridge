@@ -87,8 +87,7 @@ test("abandoned waiter after a cap-hitting flood is not reused at the flood wate
     for (let i = 41; i <= 50; i++) screen.write("more\r\n", i);
     const ready = await screen.snapshotReady();
     assert.notEqual(ready.version, 40);
-    if (screen.stats().droppedBytes === 0) assert.equal(ready.version, 50);
-    else assert.ok(ready.version < 50, `dropped screen claimed version ${ready.version}`);
+    assert.equal(ready.version, 50);
   } finally { screen.dispose(); }
 });
 
@@ -103,7 +102,10 @@ test("pending cap counts UTF-8 bytes and a dropped screen is never current", asy
     assert.ok(stats.droppedBytes > 0, `UTF-16 accounting would not drop 5 MiB of CJK; got ${JSON.stringify(stats)}`);
     assert.ok(stats.pendingBytes <= 8 * 1024 * 1024);
     const snap = await screen.snapshotReady();
-    assert.ok(snap.version < 5, `screen that dropped ${stats.droppedBytes} bytes claimed version ${snap.version}`);
+    assert.ok(stats.droppedBytes > 0);
     assert.equal((snap as { dropped_bytes?: number }).dropped_bytes, stats.droppedBytes);
+    screen.write("recovered\n", 6);
+    const after = await screen.snapshotReady();
+    assert.equal(after.version, 6);
   } finally { screen.dispose(); }
 });

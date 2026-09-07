@@ -1,4 +1,4 @@
-import { prepareSocketDirectory } from "../../packages/security/index.js";
+import { prepareSocketDirectory, tokensEqual } from "../../packages/security/index.js";
 import net from "node:net";
 import fs from "node:fs";
 import { randomUUID } from "node:crypto";
@@ -6,6 +6,7 @@ import { randomUUID } from "node:crypto";
 import {
   encodeCursor,
   encodeFrame,
+  failResult,
   FrameParser,
   PROTOCOL_VERSION,
   PRODUCT_VERSION,
@@ -40,6 +41,7 @@ export class IpcServer {
   private readonly attaches = new WeakMap<net.Socket, SocketAttach>();
   private readonly connections = new WeakMap<net.Socket, ConnectionState>();
   private readonly sockets = new Set<net.Socket>();
+  private readonly inflight = new WeakMap<net.Socket, number>();
   /** Invoked (out of band) after a successful daemon.shutdown request. */
   onShutdownRequest: ((options?: { killWorkers?: boolean }) => void) | null = null;
 
@@ -134,7 +136,7 @@ export class IpcServer {
       });
       return;
     }
-    if (req.auth !== this.token) {
+    if (typeof req.auth !== "string" || !tokensEqual(req.auth, this.token)) {
       if (req.id !== undefined) {
         writeResponse(socket, {
           jsonrpc: "2.0",
@@ -145,6 +147,18 @@ export class IpcServer {
       return;
     }
     const isNotification = req.id === undefined;
+    const running = (this.inflight.get(socket) ?? 0) + 1;
+    if (running > 32) {
+      if (!isNotification) {
+        writeResponse(socket, {
+          jsonrpc: "2.0",
+          id: req.id,
+          error: { code: RpcErrorCode.INTERNAL, message: "too many in-flight requests", data: { code: ReasonCode.INVALID_ARGUMENT } }
+        });
+      }
+      return;
+    }
+    this.inflight.set(socket, running);
     try {
       // client_id on the wire is ignored: the connection-scoped id is the only
       // principal used for lease, audit and attach. Callers cannot impersonate.
@@ -152,12 +166,18 @@ export class IpcServer {
       if (!isNotification) writeResponse(socket, { jsonrpc: "2.0", id: req.id, result });
     } catch (error) {
       if (isNotification) return;
+      const rpcCode = (error as { rpcCode?: number }).rpcCode ?? RpcErrorCode.INTERNAL;
       writeResponse(socket, {
         jsonrpc: "2.0",
         id: req.id,
-        error: { code: RpcErrorCode.INTERNAL, message: error instanceof Error ? error.message : String(error) }
+        error: {
+          code: rpcCode,
+          message: error instanceof Error ? error.message : String(error),
+          data: { code: ReasonCode.INVALID_ARGUMENT }
+        }
       });
     } finally {
+      this.inflight.set(socket, Math.max(0, (this.inflight.get(socket) ?? 1) - 1));
       if (socket.destroyed) this.sessions.releaseClient(state.clientId);
     }
   }
@@ -170,6 +190,10 @@ export class IpcServer {
     isNotification: boolean
   ): Promise<unknown> {
     const clientId = state.clientId;
+    const rawProject = params.project_root ?? params.projectRoot;
+    if (WRITE_METHODS.has(method) && !(typeof rawProject === "string" && rawProject.trim()) && !state.projectRoot) {
+      return failResult(ReasonCode.INVALID_ARGUMENT, "project_root is required");
+    }
     const projectRoot = bindProjectRoot(state, params);
     switch (method) {
       case "ping":
@@ -398,6 +422,17 @@ function writeResponse(socket: net.Socket, response: JsonRpcResponse): void {
   if (socket.destroyed) return;
   socket.write(encodeFrame(response));
 }
+
+const WRITE_METHODS = new Set([
+  "terminal.create",
+  "terminal.send",
+  "terminal.stop",
+  "terminal.delete",
+  "terminal.resize",
+  "terminal.attach",
+  "terminal.lease",
+  "terminal.claim_prepare"
+]);
 
 /** Remember project_root on the connection so later id-only calls stay scoped. */
 function bindProjectRoot(state: ConnectionState, params: Record<string, unknown>): string {

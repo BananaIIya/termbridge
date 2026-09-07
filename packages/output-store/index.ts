@@ -39,7 +39,12 @@ export type SegmentMeta = {
   lastSeq: number;
   bytes: number;
   createdAt: number;
+  lastWriteAt?: number;
 };
+
+function segmentWrittenAt(segment: SegmentMeta): number {
+  return segment.lastWriteAt ?? segment.createdAt;
+}
 
 export type StoreIndex = {
   oldestSeq: number;
@@ -177,7 +182,7 @@ export class OutputStore {
       }
       for (let i = offset; i < end; i++) {
         if (linesLeft <= 0) { end = i; break; }
-        if (event.bytes[i] === 10 || (event.bytes[i] === 13 && event.bytes[i + 1] !== 10)) linesLeft--;
+        if (event.bytes[i] === 10) linesLeft--;
       }
       if (end > offset) {
         const part = event.bytes.subarray(offset, end);
@@ -273,22 +278,39 @@ export class OutputStore {
     let pending = "";
     let seq = start;
     let ts = 0;
+    let offset = 0;
     const window = Math.max(64 * 1024, queryLength * 2);
+    const overlap = Math.max(4096, queryLength);
+    const seen = new Set<string>();
+    const emit = (nextSeq: number, nextTs: number, text: string, at: number): { seq: number; ts: number; text: string } | null => {
+      const key = `${nextSeq}:${at}`;
+      if (seen.has(key)) return null;
+      seen.add(key);
+      return { seq: nextSeq, ts: nextTs, text };
+    };
     for (const event of this.iterateEvents(start)) {
-      if (!pending) { seq = event.seq; ts = event.ts; }
+      if (!pending) { seq = event.seq; ts = event.ts; offset = 0; }
       pending += event.bytes.toString("utf8");
       while (pending) {
         const end = pending.indexOf("\n");
         if (end >= 0 && end <= window) {
-          yield { seq, ts, text: pending.slice(0, end) };
+          const hit = emit(seq, ts, pending.slice(0, end), offset);
+          offset += end + 1;
           pending = pending.slice(end + 1); seq = event.seq; ts = event.ts;
+          if (hit) yield hit;
         } else if (pending.length > window) {
-          yield { seq, ts, text: pending.slice(0, window) };
-          pending = pending.slice(window - Math.max(4096, queryLength)); seq = event.seq; ts = event.ts;
+          const hit = emit(seq, ts, pending.slice(0, window), offset);
+          pending = pending.slice(window - overlap);
+          offset += window - overlap;
+          seq = event.seq; ts = event.ts;
+          if (hit) yield hit;
         } else break;
       }
     }
-    if (pending) yield { seq, ts, text: pending };
+    if (pending) {
+      const hit = emit(seq, ts, pending, offset);
+      if (hit) yield hit;
+    }
   }
 
   /** Called by the owning worker; never race a daemon against its writable index. */
@@ -303,13 +325,13 @@ export class OutputStore {
     let bytes = this.index.segments.reduce((sum, segment) => sum + segment.bytes, 0);
     const now = Date.now();
     const active = this.index.segments.at(-1);
-    if (this.currentFile && active && now - active.createdAt > this.retention.maxAgeMs) {
+    if (this.currentFile && active && now - segmentWrittenAt(active) > this.retention.maxAgeMs) {
       await this.closeHandle();
       this.currentFile = null;
     }
-    if (!this.index.segments.some((s) => path.join(this.logDir, s.file) !== this.currentFile && (bytes > this.retention!.maxDiskBytes || now - s.createdAt > this.retention!.maxAgeMs))) return;
+    if (!this.index.segments.some((s) => path.join(this.logDir, s.file) !== this.currentFile && (bytes > this.retention!.maxDiskBytes || now - segmentWrittenAt(s) > this.retention!.maxAgeMs))) return;
     this.dropSegments((segment) => {
-      if (bytes <= this.retention!.maxDiskBytes && now - segment.createdAt <= this.retention!.maxAgeMs) return false;
+      if (bytes <= this.retention!.maxDiskBytes && now - segmentWrittenAt(segment) <= this.retention!.maxAgeMs) return false;
       bytes -= segment.bytes;
       return true;
     });
@@ -445,6 +467,7 @@ export class OutputStore {
         const current = this.index.segments[this.index.segments.length - 1]!;
         if (current.firstSeq === 0) current.firstSeq = job.event.seq;
         current.lastSeq = job.event.seq;
+        current.lastWriteAt = job.event.ts;
         current.bytes = this.currentFileSize;
         if (this.format === "bin") recordPosition(current.positions ??= [], job.event.seq, this.currentFileSize - rec.length);
         this.index.latestSeq = job.event.seq;
@@ -478,6 +501,10 @@ export class OutputStore {
 
   private encodeRecord(event: OutputEvent): Buffer {
     if (this.format === "bin") {
+      if (event.seq > 0xfffffff0) {
+        this.persistenceState = "degraded";
+        throw new Error("Output sequence number is near the journal limit; rotate the terminal generation");
+      }
       const rec = Buffer.allocUnsafe(16 + event.bytes.length);
       rec.writeUInt32LE(event.seq, 0);
       rec.writeBigUInt64LE(BigInt(event.ts), 4);
@@ -526,17 +553,24 @@ export class OutputStore {
     // "w" truncates a possible empty orphan from a crash between creation and
     // index persist (records are only written after the index knows the segment).
     const handle = await fs.promises.open(file, "w");
-    await handle.write(BIN_MAGIC, 0, BIN_MAGIC.length, 0);
+    try {
+      await handle.write(BIN_MAGIC, 0, BIN_MAGIC.length, 0);
+    } catch (error) {
+      await handle.close().catch(() => {});
+      throw error;
+    }
     this.currentHandle = handle;
     this.currentFile = file;
     this.currentFileSize = BIN_MAGIC.length;
     this.format = "bin";
+    const now = Date.now();
     this.index.segments.push({
       file: path.basename(file),
       firstSeq: 0,
       lastSeq: 0,
       bytes: BIN_MAGIC.length,
-      createdAt: Date.now(),
+      createdAt: now,
+      lastWriteAt: now,
       positions: []
     });
     // Persist before any record lands so a crash can never orphan a data segment.
@@ -567,7 +601,7 @@ export class OutputStore {
       }
       if (this.closed && !fs.existsSync(this.logDir)) return;
       try {
-        await atomicWriteFileAsync(indexPath(this.logDir), `${JSON.stringify(this.index)}\n`);
+        await atomicWriteFileAsync(indexPath(this.logDir), `${JSON.stringify(this.index)}\n`, { fsync: false });
       } catch {
         // directory may already have been deleted
       }
@@ -585,7 +619,7 @@ export class OutputStore {
     }
     if (this.closed && !fs.existsSync(this.logDir)) return;
     try {
-      atomicWriteFileSync(indexPath(this.logDir), `${JSON.stringify(this.index)}\n`);
+      atomicWriteFileSync(indexPath(this.logDir), `${JSON.stringify(this.index)}\n`, { fsync: false });
     } catch {
       // directory may already have been deleted
     }
@@ -633,7 +667,7 @@ export function sweepRetention(options: { maxDiskBytes: number; maxAgeMs: number
   for (const dir of dirs) {
     if (protect.has(dir)) continue;
     const index = indexFor(dir);
-    const newest = index.segments[index.segments.length - 1]?.createdAt ?? 0;
+    const newest = index.segments[index.segments.length - 1] ? segmentWrittenAt(index.segments[index.segments.length - 1]!) : 0;
     if (newest && now - newest > options.maxAgeMs) {
       fs.rmSync(dir, { recursive: true, force: true });
       indexes.delete(dir);
@@ -641,7 +675,7 @@ export function sweepRetention(options: { maxDiskBytes: number; maxAgeMs: number
     }
   }
 
-  type Candidate = { dir: string; segment: SegmentMeta; createdAt: number };
+  type Candidate = { dir: string; segment: SegmentMeta; writtenAt: number };
   const candidates: Candidate[] = [];
   let total = 0;
   for (const dir of dirs) {
@@ -658,10 +692,10 @@ export function sweepRetention(options: { maxDiskBytes: number; maxAgeMs: number
     const index = indexFor(dir);
     for (const segment of index.segments) {
       total += segment.bytes;
-      candidates.push({ dir, segment, createdAt: segment.createdAt });
+      candidates.push({ dir, segment, writtenAt: segmentWrittenAt(segment) });
     }
   }
-  candidates.sort((a, b) => a.createdAt - b.createdAt);
+  candidates.sort((a, b) => a.writtenAt - b.writtenAt);
   // Delete segments first, then rewrite each directory index exactly once.
   const removedByDir = new Map<string, Set<string>>();
   for (const candidate of candidates) {
@@ -687,7 +721,7 @@ export function sweepRetention(options: { maxDiskBytes: number; maxAgeMs: number
     index.segments = index.segments.filter((segment) => !files.has(segment.file));
     index.oldestSeq = index.segments[0]?.firstSeq ?? index.latestSeq + 1;
     try {
-      atomicWriteFileSync(indexPath(dir), `${JSON.stringify(index)}\n`);
+      atomicWriteFileSync(indexPath(dir), `${JSON.stringify(index)}\n`, { fsync: false });
     } catch {
       // directory may have been removed concurrently
     }
@@ -779,6 +813,7 @@ function refreshStaleIndex(dir: string, parsed: StoreIndex): StoreIndex {
   if (!fs.existsSync(full)) return rebuildIndex(dir);
   const events = readSegmentFile(full);
   last.bytes = fs.statSync(full).size;
+  last.lastWriteAt = fs.statSync(full).mtimeMs;
   if (events.length) {
     last.firstSeq = events[0]!.seq;
     last.lastSeq = events[events.length - 1]!.seq;
@@ -808,7 +843,8 @@ function rebuildIndex(dir: string): StoreIndex {
       firstSeq: first?.seq ?? 0,
       lastSeq: last?.seq ?? 0,
       bytes: stat.size,
-      createdAt: stat.mtimeMs
+      createdAt: stat.mtimeMs,
+      lastWriteAt: stat.mtimeMs
     });
     if (first && (!oldestSeq || first.seq < oldestSeq)) oldestSeq = first.seq;
     if (last && last.seq > latestSeq) latestSeq = last.seq;

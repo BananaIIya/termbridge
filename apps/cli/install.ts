@@ -6,6 +6,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { quoteWindowsArg } from "../../packages/process-control/index.js";
 import { quotePosixArg } from "../../packages/platform/index.js";
 import { installLaunchAgent, uninstallLaunchAgent } from "./launch-agent.js";
+import { resolveStableNodePath, unixNodeResolverPreamble } from "./node-path.js";
 
 import { MCP_INSTRUCTIONS } from "../../packages/protocol/index.js";
 import { daemonEntry } from "../../packages/ipc-client/index.js";
@@ -19,7 +20,9 @@ import {
   loadConfig,
   lockDownStateTree,
   saveConfig,
+  socketDirectory,
   stateRoot,
+  atomicWriteFileSync,
   type TermBridgeConfig
 } from "../../packages/security/index.js";
 
@@ -73,7 +76,7 @@ export function windowsDaemonArgs(entry: string, home: string): string[] {
 export function writeBinWrappers(): string {
   ensureStateDirs();
   const binDir = path.join(stateRoot(), "bin");
-  const node = process.execPath;
+  const node = resolveStableNodePath();
   const cliJs = path.join(repoRoot(), "dist", "apps", "cli", "main.js");
   const cliTs = path.join(repoRoot(), "apps", "cli", "main.ts");
   const cliEntry = fs.existsSync(cliJs) ? cliJs : cliTs;
@@ -89,7 +92,10 @@ export function writeBinWrappers(): string {
     fs.writeFileSync(path.join(binDir, "termbridge-mcp.cmd"), windowsCmdWrapper(node, mcpArgs, home));
     fs.writeFileSync(path.join(binDir, "termbridged.cmd"), windowsCmdWrapper(node, daemonArgs, home));
   } else {
-    const wrapper = (entry: string) => `#!/bin/sh\nexport TERMBRIDGE_HOME=${quotePosixArg(stateRoot())}\nexec ${[node, ...nodeArgsFor(entry)].map(quotePosixArg).join(" ")} "$@"\n`;
+    const wrapper = (entry: string) => `#!/bin/sh
+export TERMBRIDGE_HOME=${quotePosixArg(stateRoot())}
+${unixNodeResolverPreamble()}exec "$NODE" ${nodeArgsFor(entry).map(quotePosixArg).join(" ")} "$@"
+`;
     for (const [name, entry] of [["termbridge", cliEntry], ["termbridge-mcp", mcp], ["termbridged", daemon]]) {
       const file = path.join(binDir, name!);
       fs.writeFileSync(file, wrapper(entry!), { mode: 0o755 });
@@ -107,7 +113,8 @@ export function windowsCmdWrapper(node: string, args: string, home: string): str
 
 export function installLogonTask(): string {
   if (process.platform === "darwin") {
-    return installLaunchAgent(process.execPath, nodeArgsFor(installedDaemonEntry()), repoRoot());
+    const wrapper = path.join(stateRoot(), "bin", "termbridged");
+    return installLaunchAgent(wrapper, [], repoRoot());
   }
   if (process.platform !== "win32") {
     return "skipped (autostart is implemented for macOS and Windows)";
@@ -141,11 +148,10 @@ export function writeCodexConfig(): string {
   const home = path.join(os.homedir(), ".codex");
   fs.mkdirSync(home, { recursive: true });
   const file = path.join(home, "config.toml");
-  const node = JSON.stringify(process.execPath).slice(1, -1);
-  const args = nodeArgsFor(mcpEntry()).map((part) => JSON.stringify(part)).join(", ");
-  const block = mcpConfigBlock(node, args) + `\n\n[mcp_servers.termbridge.env]\nTERMBRIDGE_HOME = ${JSON.stringify(stateRoot())}\n`;
+  const command = installedMcpWrapper();
+  const block = mcpConfigBlock(tomlEscape(command), "") + `\n\n[mcp_servers.termbridge.env]\nTERMBRIDGE_HOME = ${JSON.stringify(stateRoot())}\n`;
   const existing = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
-  fs.writeFileSync(file, upsertTomlBlock(existing, "mcp_servers.termbridge", block), "utf8");
+  writeTomlAtomic(file, upsertTomlBlock(existing, "mcp_servers.termbridge", block));
   return file;
 }
 
@@ -156,15 +162,14 @@ export function grokConfigPath(): string {
 export function writeGrokConfig(): string {
   const file = grokConfigPath();
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  const node = JSON.stringify(process.execPath).slice(1, -1);
-  const args = nodeArgsFor(mcpEntry()).map((part) => JSON.stringify(part)).join(", ");
-  const block = grokMcpConfigBlock(node, args) + `\n\n[mcp_servers.termbridge.env]\nTERMBRIDGE_HOME = ${JSON.stringify(stateRoot())}\n`;
+  const command = installedMcpWrapper();
+  const block = grokMcpConfigBlock(tomlEscape(command), "") + `\n\n[mcp_servers.termbridge.env]\nTERMBRIDGE_HOME = ${JSON.stringify(stateRoot())}\n`;
   const existing = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
   let next = upsertTomlBlock(existing, "mcp_servers.termbridge", block);
   if (!/(?:^|\n)\[mcp\](?:\n|$)/.test(next) && !/(?:^|\n)max_output_bytes\s*=/.test(next)) {
     next = `${next.trim()}\n\n[mcp]\nmax_output_bytes = 200000\n`;
   }
-  fs.writeFileSync(file, next.endsWith("\n") ? next : `${next}\n`, "utf8");
+  writeTomlAtomic(file, next);
   return file;
 }
 
@@ -172,8 +177,7 @@ export function removeGrokConfig(): string | null {
   const file = grokConfigPath();
   if (!fs.existsSync(file)) return null;
   const existing = fs.readFileSync(file, "utf8");
-  const next = stripTomlPrefix(existing, "mcp_servers.termbridge").trim() + "\n";
-  fs.writeFileSync(file, next, "utf8");
+  writeTomlAtomic(file, stripTomlPrefix(existing, "mcp_servers.termbridge").trim() + "\n");
   return file;
 }
 
@@ -181,8 +185,7 @@ export function removeCodexConfig(): string | null {
   const file = path.join(os.homedir(), ".codex", "config.toml");
   if (!fs.existsSync(file)) return null;
   const existing = fs.readFileSync(file, "utf8");
-  const next = stripTomlPrefix(existing, "mcp_servers.termbridge").trim() + "\n";
-  fs.writeFileSync(file, next, "utf8");
+  writeTomlAtomic(file, stripTomlPrefix(existing, "mcp_servers.termbridge").trim() + "\n");
   return file;
 }
 
@@ -223,8 +226,29 @@ export function upsertTomlBlock(source: string, prefix: string, block: string): 
 export function stripTomlPrefix(source: string, prefix: string): string {
   const escaped = prefix.replace(/\./g, "\\.");
   const normalized = source.replace(/\r\n/g, "\n");
-  const pattern = new RegExp(`(?:^|\\n)\\[${escaped}(?:\\.[^\\]]+)?\\][\\s\\S]*?(?=\\n\\[|\\n*$)`, "g");
-  return normalized.replace(pattern, "\n");
+  const table = new RegExp(`(?:^|\\n)\\[\\s*${escaped}(?:\\.[^\\]]+)?\\s*\\][\\s\\S]*?(?=\\n\\[|\\n*$)`, "g");
+  const inline = new RegExp(`(?:^|\\n)${escaped}(?:\\.[A-Za-z0-9_-]+)?\\s*=\\s*\\{[\\s\\S]*?\\}(?=\\n|$)`, "g");
+  return normalized.replace(table, "\n").replace(inline, "\n");
+}
+
+function tomlEscape(value: string): string {
+  return JSON.stringify(value).slice(1, -1);
+}
+
+function installedMcpWrapper(): string {
+  return path.join(stateRoot(), "bin", process.platform === "win32" ? "termbridge-mcp.cmd" : "termbridge-mcp");
+}
+
+function writeTomlAtomic(file: string, next: string): void {
+  const body = next.endsWith("\n") ? next : `${next}\n`;
+  if (fs.existsSync(file)) {
+    try {
+      fs.copyFileSync(file, `${file}.bak`);
+    } catch {
+      // keep going; a missing backup is better than aborting install
+    }
+  }
+  atomicWriteFileSync(file, body);
 }
 
 export function writeUserSkill(): string {
@@ -254,6 +278,8 @@ export function removeGrokSkill(): void {
 }
 
 export function skillMarkdown(): string {
+  const file = path.join(repoRoot(), "skills", "termbridge", "SKILL.md");
+  if (fs.existsSync(file)) return fs.readFileSync(file, "utf8");
   return `---
 name: termbridge
 description: Persistent local terminals for Codex that survive chat switches. Use for long-running servers, simulations, and builds.
@@ -517,6 +543,14 @@ export function runUninstall(options: { purge?: boolean } = {}): Record<string, 
   fs.rmSync(binDir, { recursive: true, force: true });
   if (options.purge) {
     fs.rmSync(stateRoot(), { recursive: true, force: true });
+    if (process.platform !== "win32") {
+      try {
+        fs.rmSync(socketDirectory(), { recursive: true, force: true });
+      } catch {
+        // ignore
+      }
+    }
+    fs.rmSync(path.join(repoRoot(), ".agents", "plugins", "marketplace.json"), { force: true });
   }
   return {
     taskRemoved: true,

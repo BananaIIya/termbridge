@@ -3,13 +3,14 @@ import os from "node:os";
 import path from "node:path";
 
 import { LAUNCH_AGENT_LABEL } from "../../packages/platform/index.js";
-import { execFileHidden, launchAgentLogPath, stateRoot } from "../../packages/security/index.js";
+import { execFileCaptured, launchAgentLogPath, stateRoot } from "../../packages/security/index.js";
+import { sanitizedLaunchPath } from "./node-path.js";
 
 export function launchAgentPath(): string {
   return path.join(os.homedir(), "Library", "LaunchAgents", `${LAUNCH_AGENT_LABEL}.plist`);
 }
 
-function xml(value: string): string {
+export function escapePlistXml(value: string): string {
   return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;").replace(/'/g, "&apos;");
 }
@@ -24,8 +25,9 @@ export function launchAgentPlist(input: {
   executable: string; args: string[]; cwd: string; state: string; env?: NodeJS.ProcessEnv;
 }): string {
   const env: Record<string, string> = {
-    PATH: input.env?.PATH || "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
-    TERMBRIDGE_HOME: input.state
+    PATH: sanitizedLaunchPath(),
+    TERMBRIDGE_HOME: input.state,
+    TERMBRIDGE_LAUNCHD: "1"
   };
   // Keep only the settings needed at login; do not persist arbitrary credentials.
   for (const key of ["TERMBRIDGE_SHELL", "TERMBRIDGE_CODEX_BIN", "TERMBRIDGE_CODEX_TRANSPORT", "LANG", "LC_CTYPE", "LC_ALL"]) {
@@ -38,17 +40,16 @@ export function launchAgentPlist(input: {
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
 <key>Label</key><string>${LAUNCH_AGENT_LABEL}</string>
-<key>ProgramArguments</key><array>${[input.executable, ...input.args].map((v) => `<string>${xml(v)}</string>`).join("")}</array>
-<key>WorkingDirectory</key><string>${xml(input.cwd)}</string>
-<key>EnvironmentVariables</key><dict>${Object.entries(env).map(([k, v]) => `<key>${xml(k)}</key><string>${xml(v)}</string>`).join("")}</dict>
+<key>ProgramArguments</key><array>${[input.executable, ...input.args].map((v) => `<string>${escapePlistXml(v)}</string>`).join("")}</array>
+<key>WorkingDirectory</key><string>${escapePlistXml(input.cwd)}</string>
+<key>EnvironmentVariables</key><dict>${Object.entries(env).map(([k, v]) => `<key>${escapePlistXml(k)}</key><string>${escapePlistXml(v)}</string>`).join("")}</dict>
 <key>RunAtLoad</key><true/>
 <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
 <key>AbandonProcessGroup</key><true/>
 <key>ProcessType</key><string>Interactive</string>
 <key>ThrottleInterval</key><integer>10</integer>
-<key>Umask</key><integer>63</integer>
-<key>StandardOutPath</key><string>${xml(logFile)}</string>
-<key>StandardErrorPath</key><string>${xml(logFile)}</string>
+<key>StandardOutPath</key><string>${escapePlistXml(logFile)}</string>
+<key>StandardErrorPath</key><string>${escapePlistXml(logFile)}</string>
 </dict></plist>
 `;
 }
@@ -57,13 +58,16 @@ function sleepSync(ms: number): void {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
-function serviceLoaded(service: string): boolean {
-  try {
-    execFileHidden("/bin/launchctl", ["print", service], { stdio: "ignore" });
-    return true;
-  } catch {
-    return false;
+function launchctl(args: string[]): void {
+  const result = execFileCaptured("/bin/launchctl", args);
+  if (result.status !== 0) {
+    const detail = [result.stderr, result.stdout].filter(Boolean).join("\n").trim();
+    throw new Error(`launchctl ${args.join(" ")} failed${detail ? `: ${detail}` : ""}`);
   }
+}
+
+function serviceLoaded(service: string): boolean {
+  return execFileCaptured("/bin/launchctl", ["print", service]).status === 0;
 }
 
 /**
@@ -76,7 +80,7 @@ function serviceLoaded(service: string): boolean {
  */
 function reloadLaunchAgent(domain: string, service: string, file: string): void {
   try {
-    execFileHidden("/bin/launchctl", ["bootout", service]);
+    launchctl(["bootout", service]);
   } catch {
     // Not loaded, or already going away.
   }
@@ -86,7 +90,8 @@ function reloadLaunchAgent(domain: string, service: string, file: string): void 
   let lastError: unknown;
   for (let attempt = 0; attempt < 10; attempt += 1) {
     try {
-      execFileHidden("/bin/launchctl", ["bootstrap", domain, file]);
+      launchctl(["bootstrap", domain, file]);
+      try { launchctl(["enable", service]); } catch { /* enable is best-effort */ }
       return;
     } catch (error) {
       lastError = error;
@@ -99,16 +104,28 @@ function reloadLaunchAgent(domain: string, service: string, file: string): void 
 export function installLaunchAgent(executable: string, args: string[], cwd: string): string {
   const file = launchAgentPath();
   fs.mkdirSync(path.dirname(file), { recursive: true });
+  const previous = fs.existsSync(file) ? fs.readFileSync(file) : null;
   fs.writeFileSync(file, launchAgentPlist({ executable, args, cwd, state: stateRoot(), env: process.env }), { mode: 0o600 });
-  execFileHidden("/usr/bin/plutil", ["-lint", file]);
+  const lint = execFileCaptured("/usr/bin/plutil", ["-lint", file]);
+  if (lint.status !== 0) {
+    if (previous) fs.writeFileSync(file, previous);
+    else fs.rmSync(file, { force: true });
+    throw new Error(lint.stderr || lint.stdout || "plutil lint failed");
+  }
   const domain = `gui/${process.getuid!()}`;
-  reloadLaunchAgent(domain, `${domain}/${LAUNCH_AGENT_LABEL}`, file);
+  try {
+    reloadLaunchAgent(domain, `${domain}/${LAUNCH_AGENT_LABEL}`, file);
+  } catch (error) {
+    if (previous) fs.writeFileSync(file, previous);
+    else fs.rmSync(file, { force: true });
+    throw error;
+  }
   return file;
 }
 
 export function uninstallLaunchAgent(): void {
   try {
-    execFileHidden("/bin/launchctl", ["bootout", `gui/${process.getuid!()}/${LAUNCH_AGENT_LABEL}`]);
+    launchctl(["bootout", `gui/${process.getuid!()}/${LAUNCH_AGENT_LABEL}`]);
   } catch { /* not loaded */ }
   fs.rmSync(launchAgentPath(), { force: true });
 }

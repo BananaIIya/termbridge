@@ -96,7 +96,9 @@ export async function runAttach(options: AttachOptions): Promise<number> {
     return 1;
   }
 
-  process.stderr.write(options.banner || `Attached to ${id}. Ctrl+] detaches. Ctrl+C goes to the shell.\n`);
+  process.stderr.write(options.banner || (options.readOnly
+    ? `Attached to ${id} (read-only). Ctrl+] or Ctrl+C detaches.\n`
+    : `Attached to ${id}. Ctrl+] detaches. Ctrl+C goes to the shell.\n`));
   if (attached.screen?.visible) {
     process.stdout.write(attached.screen.visible.join("\r\n") + "\r\n");
   }
@@ -199,7 +201,9 @@ export async function runAttach(options: AttachOptions): Promise<number> {
   };
 
   process.stdin.on("data", (chunk: string) => {
-    if (chunk === "\u001d") {
+    const sep = chunk.indexOf("\u001d");
+    if (sep >= 0) {
+      if (!options.readOnly && sep > 0) queueInput(chunk.slice(0, sep));
       process.stderr.write("\nDetached.\n");
       cleanup(0);
       return;
@@ -208,15 +212,20 @@ export async function runAttach(options: AttachOptions): Promise<number> {
     queueInput(chunk);
   });
 
+  let resizeTimer: NodeJS.Timeout | null = null;
   process.stdout.on("resize", () => {
     if (options.readOnly) return;
-    void session.request("terminal.resize", {
-      id,
-      generation,
-      cols: process.stdout.columns || cols,
-      rows: process.stdout.rows || rows,
-      project_root: options.project
-    });
+    if (resizeTimer) clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(() => {
+      resizeTimer = null;
+      void session.request("terminal.resize", {
+        id,
+        generation,
+        cols: process.stdout.columns || cols,
+        rows: process.stdout.rows || rows,
+        project_root: options.project
+      });
+    }, 50);
   });
 
   process.stdout.on("error", () => cleanup(0));
@@ -236,8 +245,14 @@ export async function runAttach(options: AttachOptions): Promise<number> {
   // Raw mode must be restored on every exit path, not just Ctrl+] and Ctrl+C.
   process.on("SIGTERM", () => cleanup(0));
   process.on("SIGHUP", () => cleanup(0));
-  process.on("uncaughtException", () => cleanup(1));
-  process.on("unhandledRejection", () => cleanup(1));
+  process.on("uncaughtException", (error) => {
+    process.stderr.write(`\n[attach crashed: ${error instanceof Error ? error.message : String(error)}]\n`);
+    cleanup(1);
+  });
+  process.on("unhandledRejection", (error) => {
+    process.stderr.write(`\n[attach failed: ${error instanceof Error ? error.message : String(error)}]\n`);
+    cleanup(1);
+  });
   // Daemon restart or pipe error: leave raw mode instead of hanging silently.
   session.onClose = () => {
     process.stderr.write("\n[connection lost]\n");

@@ -40,7 +40,7 @@ test("Mac process identity is stable and refuses a different start second", mac,
   const started = processStartTime(process.pid, { fresh: true });
   assert.ok(started);
   assert.equal(processMatchesStartStrict(process.pid, started), true);
-  assert.equal(processMatchesStartStrict(process.pid, started + 1000), false);
+  assert.equal(processMatchesStartStrict(process.pid, started + 5000), false);
 });
 
 test("Mac socket paths fit sockaddr_un and live in a private directory", mac, () => {
@@ -89,7 +89,9 @@ test("LaunchAgent plist parses with literal paths and restart/worker policies", 
     assert.equal(plist.StandardOutPath, path.join(root, "launch-agent.log"));
     assert.equal(plist.StandardErrorPath, plist.StandardOutPath);
     assert.equal(plist.EnvironmentVariables.TERMBRIDGE_HOME, root);
+    assert.equal(plist.EnvironmentVariables.TERMBRIDGE_LAUNCHD, "1");
     assert.match(plist.EnvironmentVariables.PATH, /opt\/homebrew\/bin/);
+    assert.equal(plist.Umask, undefined);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 

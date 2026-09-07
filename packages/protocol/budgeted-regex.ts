@@ -10,12 +10,25 @@ let active: Job | null = null;
 let ready = false;
 let timer: NodeJS.Timeout | null = null;
 let idle: NodeJS.Timeout | null = null;
-const BATCH_BUDGET_MS = 100;
+
+export const MAX_REGEX_BATCH_LINES = 4096;
+export const MAX_REGEX_BATCH_CHARS = 1024 * 1024;
+/** Floor so a one-line ReDoS still has a short fuse. */
+const MIN_BATCH_BUDGET_MS = 100;
+/** Parent kill only after the worker has had a chance to abort cooperatively. */
+const KILL_GRACE_MS = 100;
+
+function batchBudgetMs(texts: string[], remaining: number): number {
+  const chars = texts.reduce((n, text) => n + text.length, 0);
+  // ~2ms/KiB: a full 1 MiB batch gets ~2s, a 256 KiB store.search slice ~512ms.
+  const scaled = Math.max(MIN_BATCH_BUDGET_MS, Math.ceil(chars / 512));
+  return Math.max(1, Math.min(remaining, scaled));
+}
 
 /** One bounded batch per message; the caller's event loop never waits synchronously. */
 export function matchRegexBatch(source: string, flags: string, texts: string[], timeoutMs = 5000): Promise<number[]> {
   if (jobs.length >= 64) return Promise.reject(new Error("Too many queued regex queries"));
-  if (texts.length > 4096 || texts.reduce((n, text) => n + text.length, 0) > 1024 * 1024) {
+  if (texts.length > MAX_REGEX_BATCH_LINES || texts.reduce((n, text) => n + text.length, 0) > MAX_REGEX_BATCH_CHARS) {
     return Promise.reject(new Error("Regex batch exceeds its size budget"));
   }
   return new Promise((resolve, reject) => {
@@ -37,13 +50,19 @@ function schedule(): void {
     const worker = new Worker(`
       const { parentPort } = require('node:worker_threads');
       const cache = new Map();
-      parentPort.on('message', ({ source, flags, texts }) => {
+      parentPort.on('message', ({ source, flags, texts, deadline }) => {
         try {
           const key = source + '\\0' + flags;
           let re = cache.get(key);
           if (!re) { re = new RegExp(source, flags); if (cache.size >= 32) cache.clear(); cache.set(key, re); }
           const matches = [];
-          for (let i = 0; i < texts.length; i++) { re.lastIndex = 0; if (re.test(texts[i])) matches.push(i); }
+          for (let i = 0; i < texts.length; i++) {
+            if (deadline && Date.now() >= deadline) {
+              parentPort.postMessage({ error: 'Regular expression exceeded its execution budget' });
+              return;
+            }
+            re.lastIndex = 0; if (re.test(texts[i])) matches.push(i);
+          }
           parentPort.postMessage({ matches });
         } catch (error) { parentPort.postMessage({ error: error.message }); }
       });
@@ -73,8 +92,9 @@ function schedule(): void {
   if (remaining <= 0) { job.reject(new Error("Regex query exceeded its execution budget")); schedule(); return; }
   active = job;
   const worker = runner;
-  timer = setTimeout(() => failWorker(worker, new Error("Regular expression exceeded its execution budget")), Math.min(BATCH_BUDGET_MS, remaining));
-  worker.postMessage({ source: job.source, flags: job.flags, texts: job.texts });
+  const budget = batchBudgetMs(job.texts, remaining);
+  timer = setTimeout(() => failWorker(worker, new Error("Regular expression exceeded its execution budget")), budget + KILL_GRACE_MS);
+  worker.postMessage({ source: job.source, flags: job.flags, texts: job.texts, deadline: Date.now() + budget });
 }
 
 function failWorker(worker: Worker, error: Error): void {

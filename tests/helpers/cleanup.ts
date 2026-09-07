@@ -3,7 +3,7 @@ process.env.TERMBRIDGE_DISABLE_NATIVE = "1";
 import fs from "node:fs";
 import path from "node:path";
 
-import { processExists, workersDir } from "../../packages/security/index.js";
+import { execFileHidden, processExists, workersDir } from "../../packages/security/index.js";
 import { killProcessTree } from "../../packages/windows-process/index.js";
 
 export function killHomeWorkers(): void {
@@ -24,5 +24,23 @@ export function killHomeWorkers(): void {
     } catch {
       // ignore
     }
+  }
+  if (process.platform === "win32") return;
+  const home = process.env.TERMBRIDGE_HOME;
+  if (!home) return;
+  try {
+    const args = process.platform === "darwin"
+      ? ["-axwwE", "-o", "pid=,command="]
+      : ["-axww", "-o", "pid=,args="];
+    const out = execFileHidden("ps", args);
+    for (const line of out.split("\n")) {
+      if (!/apps[/\\]worker[/\\]main\.(ts|js)/.test(line)) continue;
+      if (!line.includes(home)) continue;
+      const pid = Number(line.trim().split(/\s+/)[0]);
+      if (!Number.isInteger(pid) || pid <= 1) continue;
+      if (processExists(pid)) killProcessTree(pid);
+    }
+  } catch {
+    // ignore
   }
 }

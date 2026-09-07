@@ -2,7 +2,7 @@ import { DaemonClient } from "../../packages/ipc-client/index.js";
 import { listWorkerMetas, processExists, readPidFile } from "../../packages/security/index.js";
 
 /** Recover detached workers before removing their only management entry point. */
-export async function stopForUninstall(): Promise<void> {
+export async function stopForUninstall(options: { force?: boolean } = {}): Promise<void> {
   const client = new DaemonClient();
   const workers = listWorkerMetas();
   try {
@@ -18,5 +18,7 @@ export async function stopForUninstall(): Promise<void> {
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
     throw new Error("Worker/daemon termination could not be confirmed; uninstall and purge were not performed.");
+  } catch (error) {
+    if (!options.force) throw error;
   } finally { client.close(); }
 }
