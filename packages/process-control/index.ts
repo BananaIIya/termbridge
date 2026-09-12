@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 import { execFileHidden, execFileHiddenAsync, processExists, stateRoot } from "../security/index.js";
+import { cacheExtra, cacheHit, cacheMiss } from "../protocol/cache-stats.js";
 
 const JOB_HOLDER_SCRIPT = `
 param([Parameter(Mandatory=$true)][int]$ParentPid)
@@ -251,8 +252,13 @@ export function processStartTime(pid: number, options?: { fresh?: boolean }): nu
   if (!Number.isInteger(pid) || pid <= 0) return null;
   if (!options?.fresh) {
     const cached = startTimeCache.get(pid);
-    if (cached && Date.now() - cached.at < START_TIME_CACHE_MS) return cached.value;
+    if (cached && Date.now() - cached.at < START_TIME_CACHE_MS) {
+      cacheHit("process.startTime");
+      return cached.value;
+    }
   }
+  cacheMiss("process.startTime");
+  cacheExtra("process.startTime", "ps", 1);
   return rememberStartTime(pid, readProcessStartTime(pid));
 }
 
@@ -328,7 +334,7 @@ export function processMatchesStartStrict(
   if (startedAt == null) return false;
   const current = processStartTime(pid, { fresh: options?.fresh ?? true });
   if (current == null) return false;
-  return Math.abs(current - startedAt) <= START_TIME_TOLERANCE_MS;
+  return current === startedAt;
 }
 
 /**
@@ -855,7 +861,7 @@ export async function startKillJobHolder(
     );
     child.on("error", () => {});
     child.unref();
-    if (!child.stdin) return null;
+    if (!child.stdin) { child.kill(); return null; }
     let acc = "";
     child.stdout?.setEncoding("utf8");
     child.stdout?.on("data", (chunk: string) => {
@@ -864,10 +870,14 @@ export async function startKillJobHolder(
     const deadline = Date.now() + 1500;
     while (Date.now() < deadline) {
       if (/^OK\b/m.test(acc)) return { stdin: child.stdin, pid: child.pid };
-      if (/^ERR/m.test(acc) || child.exitCode != null) return null;
+      if (/^ERR/m.test(acc) || child.exitCode != null) { child.stdin.end(); child.kill(); return null; }
       await new Promise((resolve) => setTimeout(resolve, 20));
     }
-    return { stdin: child.stdin, pid: child.pid };
+    // No OK means protection has not been established. Stop the helper before
+    // it can attach a kill-on-close job to a worker that has already continued.
+    child.stdin.end();
+    child.kill();
+    return null;
   } catch {
     return null;
   }

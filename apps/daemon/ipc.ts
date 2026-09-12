@@ -8,6 +8,8 @@ import {
   encodeFrame,
   failResult,
   FrameParser,
+  cacheEnabled,
+  cacheStatsSnapshot,
   PROTOCOL_VERSION,
   PRODUCT_VERSION,
   ReasonCode,
@@ -17,7 +19,7 @@ import {
   type JsonRpcRequest,
   type JsonRpcResponse
 } from "../../packages/protocol/index.js";
-import { loadConfig, normalizePath, pipeNameForUser, readOrCreateToken } from "../../packages/security/index.js";
+import { currentAuthToken, dbPath, loadConfig, normalizePath, pipeNameForUser, readOrCreateToken } from "../../packages/security/index.js";
 import { isProcessInJob } from "../../packages/process-control/index.js";
 import { buildDoctor } from "./doctor.js";
 import { independenceReport } from "./process-tree.js";
@@ -34,12 +36,13 @@ type SocketAttach = {
 type ConnectionState = {
   clientId: string;
   projectRoot?: string;
+  abort: AbortController;
+  attachChain: Promise<unknown>;
 };
 
 export class IpcServer {
   readonly features: FeatureService;
   private server: net.Server | null = null;
-  private readonly token: string;
   private readonly startedAt = Date.now();
   private readonly attaches = new WeakMap<net.Socket, SocketAttach>();
   private readonly connections = new WeakMap<net.Socket, ConnectionState>();
@@ -52,7 +55,7 @@ export class IpcServer {
     private readonly registry: Registry,
     private readonly sessions: SessionManager
   ) {
-    this.token = readOrCreateToken();
+    readOrCreateToken();
     this.features = new FeatureService(registry, sessions);
   }
 
@@ -98,9 +101,10 @@ export class IpcServer {
     this.sockets.add(socket);
     socket.on("error", () => socket.destroy());
     const parser = new FrameParser();
-    const state: ConnectionState = { clientId: `cli-${randomUUID()}` };
+    const state: ConnectionState = { clientId: `cli-${randomUUID()}`, abort: new AbortController(), attachChain: Promise.resolve() };
     this.connections.set(socket, state);
     const cleanup = () => {
+      state.abort.abort();
       this.sockets.delete(socket);
       this.connections.delete(socket);
       this.sessions.releaseClient(state.clientId);
@@ -141,7 +145,8 @@ export class IpcServer {
       });
       return;
     }
-    if (typeof req.auth !== "string" || !tokensEqual(req.auth, this.token)) {
+    if (typeof req.auth !== "string" || !tokensEqual(req.auth, currentAuthToken())) {
+      this.auditDenied(state.clientId, req.method, req.params ?? {}, ReasonCode.AUTH_FAILED);
       if (req.id !== undefined) {
         writeResponse(socket, {
           jsonrpc: "2.0",
@@ -158,7 +163,7 @@ export class IpcServer {
         writeResponse(socket, {
           jsonrpc: "2.0",
           id: req.id,
-          error: { code: RpcErrorCode.INTERNAL, message: "too many in-flight requests", data: { code: ReasonCode.INVALID_ARGUMENT } }
+          error: { code: RpcErrorCode.INTERNAL, message: "too many in-flight requests", data: { code: ReasonCode.RESOURCE_EXHAUSTED } }
         });
       }
       return;
@@ -167,18 +172,37 @@ export class IpcServer {
     try {
       // client_id on the wire is ignored: the connection-scoped id is the only
       // principal used for lease, audit and attach. Callers cannot impersonate.
-      const result = await this.dispatch(socket, req.method, req.params ?? {}, state, isNotification);
+      const dispatch = () => socket.destroyed || state.abort.signal.aborted
+        ? Promise.resolve(failResult(ReasonCode.WORKER_UNREACHABLE, "Connection closed"))
+        : this.dispatch(socket, req.method, req.params ?? {}, state, isNotification);
+      const operation = req.method === "terminal.attach" || req.method === "terminal.detach"
+        ? state.attachChain.then(dispatch, dispatch) : dispatch();
+      if (req.method === "terminal.attach" || req.method === "terminal.detach") state.attachChain = operation.catch(() => {});
+      const result = await operation;
+      if (result && typeof result === "object" && (result as { ok?: boolean }).ok === false) {
+        const code = String((result as { code?: string }).code ?? "");
+        if (
+          code === ReasonCode.AUTH_FAILED ||
+          code === ReasonCode.AUTH_SCOPE_DENIED ||
+          code === ReasonCode.CONTROL_CONFLICT ||
+          code === ReasonCode.PATH_NOT_ALLOWED
+        ) {
+          this.auditDenied(state.clientId, req.method, req.params ?? {}, code);
+        }
+      }
       if (!isNotification) writeResponse(socket, { jsonrpc: "2.0", id: req.id, result });
     } catch (error) {
       if (isNotification) return;
       const rpcCode = (error as { rpcCode?: number }).rpcCode ?? RpcErrorCode.INTERNAL;
+      const message = error instanceof Error ? error.message : String(error);
+      const exhausted = /EMFILE|ENFILE|ENOSPC|ENOMEM|too many open files/i.test(message);
       writeResponse(socket, {
         jsonrpc: "2.0",
         id: req.id,
         error: {
           code: rpcCode,
-          message: error instanceof Error ? error.message : String(error),
-          data: { code: ReasonCode.INVALID_ARGUMENT }
+          message,
+          data: { code: exhausted ? ReasonCode.RESOURCE_EXHAUSTED : ReasonCode.INVALID_ARGUMENT }
         }
       });
     } finally {
@@ -214,7 +238,12 @@ export class IpcServer {
       case "tasks.status": return this.features.taskStatus(projectRoot, params.group_id ? String(params.group_id) : undefined);
       case "tasks.stop": return this.features.stopTasks(projectRoot, String(params.group_id ?? ""));
       case "ping":
-        return { ok: true, pong: true, protocol: PROTOCOL_VERSION };
+        return {
+          ok: true,
+          pong: true,
+          protocol: PROTOCOL_VERSION,
+          ...(cacheEnabled() ? { cache: cacheStatsSnapshot() } : {})
+        };
       case "health":
         return this.health();
       case "terminal.create":
@@ -277,6 +306,7 @@ export class IpcServer {
       case "terminal.delete":
         return this.sessions.delete({
           id: String(params.id ?? ""),
+          generation: typeof params.generation === "number" ? params.generation : NaN,
           clientId,
           keepLogs: Boolean(params.keep_logs),
           projectRoot
@@ -331,9 +361,13 @@ export class IpcServer {
           generation: params.generation !== undefined ? Number(params.generation) : undefined,
           listener,
           clientId,
-          projectRoot
+          projectRoot,
+          signal: state.abort.signal
         });
-        if (result.ok) this.attaches.set(socket, { id, listener });
+        if (result.ok) {
+          if (socket.destroyed || state.abort.signal.aborted) this.sessions.detach({ id, listener, clientId });
+          else this.attaches.set(socket, { id, listener });
+        }
         return result;
       }
       case "terminal.wait":
@@ -388,11 +422,18 @@ export class IpcServer {
       case "ui.status": {
         const ids = new Set(this.registry.historyTerminals(normalizePath(projectRoot).key).map(row => String(row.id)));
         const workers = this.sessions.workerHealth().filter(worker => ids.has(worker.id));
+        const diagnostics = await this.features.diagnostics(projectRoot);
+        const cursor = typeof params.cursor === "string" ? params.cursor : undefined;
+        const events = cursor
+          ? await this.features.events(projectRoot, { cursor, timeout_ms: 0, limit: 100 })
+          : { events: [], next_cursor: (diagnostics as { event_cursor?: string }).event_cursor, gap: false };
         return {
-          daemon: { ...this.health(), live_terminals: this.sessions.liveIds().filter(id => ids.has(id)), workers },
-          state_transitions: this.sessions.stateTransitions(200).filter(transition => ids.has(transition.id)).slice(-20),
+          ...diagnostics,
           workers,
-          ...await this.features.diagnostics(projectRoot)
+          daemon: { live_terminals: this.sessions.liveIds().filter(id => ids.has(id)) },
+          events: events.events ?? [],
+          next_cursor: events.next_cursor,
+          gap: events.gap ?? false
         };
       }
       case "daemon.shutdown": {
@@ -412,11 +453,34 @@ export class IpcServer {
     }
   }
 
+  private auditDenied(clientId: string, method: string, params: Record<string, unknown>, resultCode: string): void {
+    const id = typeof params.id === "string" ? params.id : undefined;
+    this.registry.audit({
+      clientId,
+      terminalId: id,
+      action: method.replace(/^terminal\./, ""),
+      resultCode
+    });
+  }
+
   health(): Record<string, unknown> {
     const independent = independenceReport(process.pid);
     const inJob = isProcessInJob(process.pid);
+    const listening = Boolean(this.server?.listening);
+    const dbFile = dbPath();
+    const dbPresent = fs.existsSync(dbFile);
+    let registryWritable = dbPresent;
+    try {
+      if (dbPresent) fs.accessSync(dbFile, fs.constants.W_OK);
+    } catch {
+      registryWritable = false;
+    }
+    const workers = this.sessions.workerHealth();
+    const workersUnreachable = workers.filter((worker) => !worker.ok).length;
+    const lostTerminals = this.registry.listAll().filter((row) => row.status === "LOST").length;
+    const ok = independent.independent && listening && dbPresent && registryWritable && workersUnreachable === 0 && lostTerminals === 0;
     return {
-      ok: true,
+      ok,
       product: "termbridged",
       version: PRODUCT_VERSION,
       runtime: RUNTIME,
@@ -429,7 +493,11 @@ export class IpcServer {
       independence_reason: independent.reason,
       in_job: inJob,
       live_terminals: this.sessions.liveIds(),
-      workers: this.sessions.workerHealth(),
+      workers,
+      workers_unreachable: workersUnreachable,
+      lost_terminals: lostTerminals,
+      registry_writable: registryWritable,
+      ipc_listening: listening,
       config: loadConfig().daemon
     };
   }

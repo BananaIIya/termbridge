@@ -3,12 +3,17 @@ import os from "node:os";
 import path from "node:path";
 
 import { diskUsageBytes } from "../../packages/output-store/index.js";
-import { ReasonCode, type ReasonCode as Code, type Recovery, type ToolResult } from "../../packages/protocol/index.js";
+import { cacheHit, cacheMiss, ReasonCode, type ReasonCode as Code, type Recovery, type ToolResult } from "../../packages/protocol/index.js";
 import {
   dbPath,
   detectGitRoots,
   execFileCaptured,
   loadConfig,
+  configLoadError,
+  configClampWarnings,
+  launchAgentLabel,
+  listWorkerMetas,
+  logsRoot,
   normalizePath,
   pipeNameForUser,
   processExists,
@@ -17,11 +22,13 @@ import {
 } from "../../packages/security/index.js";
 import { resolveShell } from "../../packages/terminal-core/index.js";
 import { isProcessInJob } from "../../packages/process-control/index.js";
-import { LAUNCH_AGENT_LABEL } from "../../packages/platform/index.js";
+
 import { listNativeTerminalsAsync } from "../../packages/native-console/index.js";
 import { independenceReport } from "./process-tree.js";
 import type { Registry } from "./registry.js";
 import { managedTerminalInScope, type SessionManager } from "./sessions.js";
+
+let launchdCache: { at: number; status: number | null } | null = null;
 
 export type DoctorFinding = {
   id: string;
@@ -52,6 +59,14 @@ export async function buildDoctor(
   }
 
   const findings: DoctorFinding[] = [];
+  const configIssue = configLoadError();
+  const clamps = configClampWarnings();
+  findings.push({
+    id: "configuration",
+    ok: configIssue === null,
+    code: configIssue ? ReasonCode.INVALID_ARGUMENT : ReasonCode.OK,
+    message: configIssue ?? (clamps.length ? clamps.join("; ") : "Configuration is valid")
+  });
   if (!independent.independent) {
     findings.push({
       id: "process_tree",
@@ -80,13 +95,20 @@ export async function buildDoctor(
     });
   }
   if (process.platform === "darwin") {
-    const service = `gui/${process.getuid!()}/${LAUNCH_AGENT_LABEL}`;
-    const launchd = execFileCaptured("/bin/launchctl", ["print", service]);
+    const agentLabel = launchAgentLabel();
+    const service = `gui/${process.getuid!()}/${agentLabel}`;
+    const now = Date.now();
+    if (!launchdCache || now - launchdCache.at > 10_000) {
+      cacheMiss("launchd");
+      launchdCache = { at: now, status: execFileCaptured("/bin/launchctl", ["print", service]).status };
+    } else {
+      cacheHit("launchd");
+    }
     findings.push({
       id: "launchd",
       ok: true,
       code: ReasonCode.OK,
-      message: launchd.status === 0 ? `LaunchAgent ${LAUNCH_AGENT_LABEL} is loaded` : "LaunchAgent is not loaded"
+      message: launchdCache?.status === 0 ? `LaunchAgent ${agentLabel} is loaded` : `LaunchAgent ${agentLabel} is not loaded`
     });
     const cellar = /\/Cellar\/node\//.test(process.execPath);
     findings.push({
@@ -135,6 +157,20 @@ export async function buildDoctor(
     ok: dbOk,
     code: dbOk ? ReasonCode.OK : ReasonCode.STALE_REGISTRY,
     message: dbOk ? "SQLite registry is present" : "Registry database is missing"
+  });
+  let registryWritable = dbOk;
+  if (dbOk) {
+    try {
+      fs.accessSync(dbPath(), fs.constants.W_OK);
+    } catch {
+      registryWritable = false;
+    }
+  }
+  findings.push({
+    id: "registry_writable",
+    ok: registryWritable,
+    code: registryWritable ? ReasonCode.OK : ReasonCode.STALE_REGISTRY,
+    message: registryWritable ? "SQLite registry is writable" : "SQLite registry is not writable"
   });
   findings.push({
     id: "encoding",
@@ -192,6 +228,38 @@ export async function buildDoctor(
     });
   }
 
+  const knownIds = new Set(registry.allIds());
+  const leftoverMetas = listWorkerMetas().filter((meta) => !knownIds.has(meta.id));
+  if (leftoverMetas.length) {
+    findings.push({
+      id: "orphan_workers",
+      ok: false,
+      code: ReasonCode.STALE_REGISTRY,
+      message: `${leftoverMetas.length} worker meta file(s) have no terminals row (create aborted after spawn)`
+    });
+  }
+  const leftoverLogs = fs.existsSync(logsRoot())
+    ? fs.readdirSync(logsRoot()).filter((name) => !name.startsWith(".") && !knownIds.has(name))
+    : [];
+  if (leftoverLogs.length) {
+    findings.push({
+      id: "orphan_logs",
+      ok: false,
+      code: ReasonCode.STALE_REGISTRY,
+      message: `${leftoverLogs.length} log director${leftoverLogs.length === 1 ? "y" : "ies"} have no terminals row`
+    });
+  }
+  const leftoverGens = registry.orphanGenerations();
+  const leftoverRuns = registry.activity.orphanRuns();
+  if (leftoverGens.length || leftoverRuns.length) {
+    findings.push({
+      id: "orphan_rows",
+      ok: false,
+      code: ReasonCode.STALE_REGISTRY,
+      message: `${leftoverGens.length} generation row(s) and ${leftoverRuns.length} run row(s) reference missing terminals (no sqlite foreign key)`
+    });
+  }
+
   const lost = scopedRows.filter((row) => row.status === "LOST");
   if (lost.length) {
     findings.push({
@@ -205,7 +273,7 @@ export async function buildDoctor(
   const blocking = findings.find((finding) => !finding.ok && finding.code === ReasonCode.DAEMON_NOT_INDEPENDENT)
     || findings.find((finding) => !finding.ok && finding.id === "ipc")
     || findings.find((finding) => !finding.ok && finding.code === ReasonCode.NO_MANAGED_TERMINAL)
-    || findings.find((finding) => !finding.ok);
+    || findings.find((finding) => !finding.ok && !String(finding.id).startsWith("orphan_"));
 
   const recoveries: Recovery[] = [...(listed.recoveries ?? [])];
   if (lost.length && !recoveries.some((item) => item.action === "create")) {
@@ -217,7 +285,7 @@ export async function buildDoctor(
     });
   }
 
-  const daemonHealthy = independent.independent && ipcListening && dbOk;
+  const daemonHealthy = independent.independent && ipcListening && dbOk && registryWritable && deadWorkers.length === 0 && lost.length === 0;
   return {
     ok: daemonHealthy,
     code: blocking?.code ?? ReasonCode.OK,

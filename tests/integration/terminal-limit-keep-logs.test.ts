@@ -21,6 +21,7 @@ const {
   screensRoot,
   writePidFile
 } = await import("../../packages/security/index.js");
+const { writeScreenCheckpoint, checkpointPath } = await import("../../packages/screen-model/checkpoint.js");
 const { killHomeWorkers } = await import("../helpers/cleanup.js");
 
 // Cap the home at a single active terminal before any manager is constructed.
@@ -84,7 +85,7 @@ test("creating past terminal.max_total fails with TERMINAL_LIMIT and frees after
   assert.equal(reused.ok, true, reused.message);
   assert.equal(reused.reused, true);
 
-  const deleted = await client.request<{ logs_retained?: boolean }>("terminal.delete", { id: firstId });
+  const deleted = await client.request<{ logs_retained?: boolean }>("terminal.delete", { generation: 1, id: firstId });
   assert.equal(deleted.ok, true, deleted.message);
   assert.equal(deleted.logs_retained, false);
   assert.ok(!fs.existsSync(path.join(logsRoot(), firstId)), "default delete removes the log directory");
@@ -95,7 +96,7 @@ test("creating past terminal.max_total fails with TERMINAL_LIMIT and frees after
     project_root: home
   });
   assert.equal(afterDelete.ok, true, afterDelete.message);
-  await client.request("terminal.delete", { id: afterDelete.terminal!.id });
+  await client.request("terminal.delete", { generation: 1, id: afterDelete.terminal!.id });
 });
 
 test("delete with keep_logs retains the output logs and screen checkpoints on disk", async () => {
@@ -116,7 +117,7 @@ test("delete with keep_logs retains the output logs and screen checkpoints on di
   }
   assert.match(String(inspect.recent_output_plain || ""), /kept-evidence/);
 
-  const deleted = await client.request<{ logs_retained?: boolean }>("terminal.delete", { id, keep_logs: true });
+  const deleted = await client.request<{ logs_retained?: boolean }>("terminal.delete", { generation: 1, id, keep_logs: true });
   assert.equal(deleted.ok, true, deleted.message);
   assert.equal(deleted.logs_retained, true);
 
@@ -132,4 +133,94 @@ test("delete with keep_logs retains the output logs and screen checkpoints on di
   const gone = await client.request("terminal.inspect", { id, project_root: home });
   assert.equal(gone.ok, false);
   assert.equal(gone.code, ReasonCode.NOT_FOUND);
+});
+
+test("raising terminal.max_total on a live daemon applies without reconstructing SessionManager", async () => {
+  const client = new DaemonClient();
+  const previous = structuredClone(DEFAULT_CONFIG);
+  previous.terminal.max_total = 1;
+  saveConfig({
+    ...structuredClone(DEFAULT_CONFIG),
+    terminal: { ...DEFAULT_CONFIG.terminal, max_total: 2 }
+  });
+  try {
+    const a = await client.request<{ terminal?: { id: string } }>("terminal.create", { name: "live-a", project_root: home });
+    assert.equal(a.ok, true, a.message);
+    const b = await client.request<{ terminal?: { id: string } }>("terminal.create", { name: "live-b", project_root: home });
+    assert.equal(b.ok, true, b.message);
+    saveConfig({
+      ...structuredClone(DEFAULT_CONFIG),
+      terminal: { ...DEFAULT_CONFIG.terminal, max_total: 1 }
+    });
+    const blocked = await client.request("terminal.create", { name: "live-c", project_root: home });
+    assert.equal(blocked.ok, false);
+    assert.equal(blocked.code, ReasonCode.TERMINAL_LIMIT);
+    await client.request("terminal.delete", { generation: 1, id: a.terminal!.id });
+    await client.request("terminal.delete", { generation: 1, id: b.terminal!.id });
+  } finally {
+    saveConfig(previous);
+  }
+});
+
+test("forty parallel waits on one socket reject extras with RESOURCE_EXHAUSTED", async () => {
+  const client = new DaemonClient();
+  const created = await client.request<{ terminal?: { id: string } }>("terminal.create", {
+    name: "inflight",
+    project_root: home
+  });
+  assert.equal(created.ok, true, created.message);
+  const id = created.terminal!.id;
+  try {
+    // Inspect returns in a few ms, so 40 Promise.all inspects never sit at the
+    // cap. wait with a miss pattern holds the handler until timeout.
+    const results = await Promise.all(
+      Array.from({ length: 40 }, () =>
+        client.request(
+          "terminal.wait",
+          { id, project_root: home, pattern: "TB19-INFLIGHT-MISS", timeout_ms: 800 },
+          8000
+        )
+      )
+    );
+    const exhausted = results.filter((row) => row.code === ReasonCode.RESOURCE_EXHAUSTED);
+    const waited = results.filter((row) => row.code === ReasonCode.WAIT_TIMEOUT);
+    assert.equal(results.length, 40);
+    assert.equal(exhausted.length, 8, JSON.stringify(results.map((row) => row.code)));
+    assert.equal(waited.length, 32);
+  } finally {
+    await client.request("terminal.stop", { id, generation: 1, force: true }).catch(() => undefined);
+    await client.request("terminal.delete", { generation: 1, id }).catch(() => undefined);
+  }
+});
+
+test("sweepLogs keeps EXITED checkpoints that still have a registry row", async () => {
+  const client = new DaemonClient();
+  const listed = await client.request<{ terminals?: { id: string; generation: number }[] }>("terminal.list", { project_root: home });
+  for (const row of listed.terminals ?? []) {
+    await client.request("terminal.delete", { id: row.id, generation: row.generation }).catch(() => undefined);
+  }
+  const created = await client.request<{ terminal?: { id: string } }>("terminal.create", {
+    name: "exit-screen",
+    project_root: home
+  });
+  assert.equal(created.ok, true, created.message);
+  const id = created.terminal!.id;
+  try {
+    await client.request("terminal.stop", { id, generation: 1, force: true });
+    const deadline = Date.now() + 8000;
+    while (Date.now() < deadline && registry.get(id)?.status !== "EXITED") await sleep(50);
+    assert.equal(registry.get(id)?.status, "EXITED");
+    const snap = { cols: 80, rows: 24, cursor: { x: 0, y: 0 }, alt_screen: false, visible: ["KEEP-CHECKPOINT"], scrollback: [], version: 1 };
+    await writeScreenCheckpoint(id, 1, snap);
+    assert.equal(fs.existsSync(checkpointPath(id, 1)), true);
+    sessions.sweepLogs();
+    assert.equal(fs.existsSync(checkpointPath(id, 1)), true, "EXITED checkpoints must survive sweep");
+    const orphan = "00000000-0000-4000-8000-000000000099";
+    await writeScreenCheckpoint(orphan, 1, snap);
+    assert.equal(fs.existsSync(checkpointPath(orphan, 1)), true);
+    sessions.sweepLogs();
+    assert.equal(fs.existsSync(checkpointPath(orphan, 1)), false, "checkpoints with no terminals row are garbage");
+  } finally {
+    await client.request("terminal.delete", { generation: 1, id }).catch(() => undefined);
+  }
 });

@@ -13,6 +13,7 @@ const { IpcServer } = await import("../../apps/daemon/ipc.js");
 const { Registry } = await import("../../apps/daemon/registry.js");
 const { SessionManager } = await import("../../apps/daemon/sessions.js");
 const { pipeNameForUser, processExists, readWorkerMeta, writePidFile } = await import("../../packages/security/index.js");
+const { DaemonClient } = await import("../../packages/ipc-client/index.js");
 const { killHomeWorkers } = await import("../helpers/cleanup.js");
 
 let registry: Registry;
@@ -89,7 +90,7 @@ test("severing the worker pipe must not kill a live terminal", async () => {
   assert.ok(afterSeq > firstSeq, `output must keep flowing after re-adoption (before=${firstSeq}, after=${afterSeq})`);
 
   await sessions.stop({ id, generation: 1, force: true });
-  await sessions.delete({ id });
+  await sessions.delete({ id, generation: registry.get(id)!.generation });
 });
 
 test("a hard worker crash marks the terminal lost and cleans up the PTY", async () => {
@@ -102,7 +103,9 @@ test("a hard worker crash marks the terminal lost and cleans up the PTY", async 
 
   const meta = readWorkerMeta(id)!;
   assert.ok(processExists(meta.ptyPid!), "PTY must be alive before the crash");
-  process.kill(meta.pid);
+  // SIGTERM now runs the worker's flush-and-announce path (EXITED + exit.json).
+  // A crash is a signal the process cannot handle.
+  process.kill(meta.pid, "SIGKILL");
 
   const lostDeadline = Date.now() + 15000;
   while (Date.now() < lostDeadline && registry.get(id)?.status !== "LOST") await sleep(300);
@@ -112,5 +115,16 @@ test("a hard worker crash marks the terminal lost and cleans up the PTY", async 
   while (Date.now() < ptyDeadline && processExists(meta.ptyPid!)) await sleep(300);
   assert.ok(!processExists(meta.ptyPid!), "PTY tree must be cleaned up after the worker is confirmed dead");
 
-  await sessions.delete({ id });
+  const health = await new DaemonClient().request<{
+    ok?: boolean;
+    lost_terminals?: number;
+    workers_unreachable?: number;
+  }>("health");
+  assert.equal(health.ok, false, "health must not stay ok:true after a live worker is gone");
+  assert.ok(
+    (health.lost_terminals ?? 0) >= 1 || (health.workers_unreachable ?? 0) >= 1,
+    JSON.stringify(health)
+  );
+
+  await sessions.delete({ id, generation: registry.get(id)!.generation });
 });

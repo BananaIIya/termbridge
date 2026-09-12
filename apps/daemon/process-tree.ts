@@ -1,6 +1,7 @@
 import path from "node:path";
 
 import { execFileHidden } from "../../packages/security/index.js";
+import { cacheHit, cacheMiss } from "../../packages/protocol/index.js";
 
 export type ProcessInfo = {
   pid: number;
@@ -30,8 +31,10 @@ export function processAncestry(pid: number, depth = 8): ProcessInfo[] {
 
 export function independenceReport(pid: number): IndependenceReport {
   if (independenceCache && independenceCache.pid === pid && Date.now() - independenceCache.at < INDEPENDENCE_CACHE_MS) {
+    cacheHit("process.ancestry");
     return independenceCache.value;
   }
+  cacheMiss("process.ancestry");
   const ancestry = processAncestry(pid);
   let value: IndependenceReport = { independent: true, reason: null, ancestry };
   for (const proc of ancestry.slice(1)) {

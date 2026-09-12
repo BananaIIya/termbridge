@@ -1,4 +1,6 @@
-import { normalizePath } from "../security/index.js";
+import { normalizePath, cwdInProject } from "../security/index.js";
+import { createHash } from "node:crypto";
+import { jsonTextPrefix } from "../protocol/text-budget.js";
 import {
   asFiniteNumber,
   asString,
@@ -51,16 +53,7 @@ export function threadCwdValue(thread: unknown): string | null {
 }
 
 export function pathsShareProject(threadCwd: string, projectRoot: string): boolean {
-  const thread = normalizePath(threadCwd);
-  const project = normalizePath(projectRoot);
-  if (!thread.key || !project.key) return false;
-  return (
-    thread.key === project.key ||
-    thread.key.startsWith(`${project.key}\\`) ||
-    thread.key.startsWith(`${project.key}/`) ||
-    project.key.startsWith(`${thread.key}\\`) ||
-    project.key.startsWith(`${thread.key}/`)
-  );
+  return cwdInProject(threadCwd, projectRoot);
 }
 
 export type ScopeDecision = "in" | "out" | "unknown";
@@ -95,7 +88,7 @@ export function summarizeThread(thread: unknown): CodexThreadSummary | null {
         sha: asString(thread.gitInfo.sha)
       }
     : null;
-  return {
+  const summary: CodexThreadSummary = {
     thread_id: threadId,
     name: asString(thread.name),
     preview: typeof thread.preview === "string" ? thread.preview : "",
@@ -108,6 +101,24 @@ export function summarizeThread(thread: unknown): CodexThreadSummary | null {
     model_provider: asString(thread.modelProvider),
     git
   };
+  let clipped = false;
+  const bound = (value: string | null, bytes = 256) => {
+    if (value === null) return value;
+    const result = jsonTextPrefix(value, bytes);
+    clipped ||= result !== value;
+    return result;
+  };
+  // Identifiers must remain usable; invalid metadata is a protocol error.
+  if (Buffer.byteLength(threadId) > 512) throw new Error("Codex thread id exceeds 512 bytes");
+  summary.name = bound(summary.name);
+  summary.preview = bound(summary.preview, 1024)!;
+  summary.cwd = bound(summary.cwd, 4096);
+  summary.source = bound(summary.source);
+  summary.status = bound(summary.status);
+  summary.model_provider = bound(summary.model_provider);
+  if (summary.git) summary.git = { branch: bound(summary.git.branch), sha: bound(summary.git.sha) };
+  if (clipped) summary.metadata_truncated = true;
+  return summary;
 }
 
 function userMessageText(item: Record<string, unknown>): string {
@@ -191,8 +202,33 @@ export function extractVisibleMessages(thread: unknown): {
 
 export function takeLastMessages(
   messages: CodexVisibleMessage[],
-  limit: number
-): { messages: CodexVisibleMessage[]; truncated: boolean } {
-  if (messages.length <= limit) return { messages, truncated: false };
-  return { messages: messages.slice(messages.length - limit), truncated: true };
+  limit: number,
+  cursor?: string,
+  endIndex = messages.length
+): { messages: CodexVisibleMessage[]; truncated: boolean; nextCursor: string | null; previousIndex: number | null; digest: string } {
+  const digest = createHash("sha256").update(JSON.stringify(messages)).digest("hex");
+  if (!Number.isSafeInteger(endIndex) || endIndex < 0 || endIndex > messages.length) throw new Error("Invalid message page boundary");
+  let index = Math.max(0, endIndex - limit), offset = 0;
+  if (cursor) {
+    const saved = JSON.parse(Buffer.from(cursor, "base64url").toString("utf8"));
+    if (saved.digest !== digest || !Number.isSafeInteger(saved.index) || saved.index < 0 || saved.index >= endIndex || !Number.isSafeInteger(saved.offset) || saved.offset < 0 || saved.offset > messages[saved.index]!.text.length) throw new Error("Message cursor is invalid or the conversation changed; read again without it");
+    index = saved.index; offset = saved.offset;
+  }
+  let budget = 128 * 1024 - 2; // Include the enclosing JSON array brackets.
+  const result: CodexVisibleMessage[] = [];
+  const startedAt = index;
+  for (; index < endIndex && result.length < limit; index++) {
+    const original = messages[index]!;
+    const message = { ...original, turn_id: jsonTextPrefix(original.turn_id, 512), item_id: jsonTextPrefix(original.item_id, 512), phase: original.phase === null ? null : jsonTextPrefix(original.phase, 128), text: "" };
+    const overhead = Buffer.byteLength(JSON.stringify(message)) + 1;
+    if (budget - overhead < 6) break;
+    const remaining = original.text.slice(offset);
+    message.text = jsonTextPrefix(remaining, budget - overhead);
+    result.push(message);
+    budget -= Buffer.byteLength(JSON.stringify(message)) + 1;
+    if (message.text.length < remaining.length) { offset += message.text.length; break; }
+    offset = 0;
+  }
+  const nextCursor = index < endIndex ? Buffer.from(JSON.stringify({ digest, index, offset })).toString("base64url") : null;
+  return { messages: result, truncated: startedAt > 0 || Boolean(nextCursor), nextCursor, previousIndex: startedAt > 0 ? startedAt : null, digest };
 }

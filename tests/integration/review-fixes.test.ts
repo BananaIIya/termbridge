@@ -46,7 +46,7 @@ test("CLI resolves relative cwd in its process, releases disconnected leases, an
   assert.equal(inspected.code, 0); assert.equal(inspected.result.terminal.id, id);
   const failed = await cli(["send", "--id", "missing", "--generation", "1", "--text", "ignored"]);
   assert.equal(failed.code, 1); assert.equal(failed.result.ok, false);
-  assert.equal((await cli(["delete", "--id", id])).code, 0);
+  assert.equal((await cli(["delete", "--id", id, "--generation", "1"])).code, 0);
 });
 
 test("respawning a stopped terminal cannot bypass max_total", async () => {
@@ -59,10 +59,10 @@ test("respawning a stopped terminal cannot bypass max_total", async () => {
     assert.equal(b.ok, true, b.message);
     const denied = await client.request("terminal.create", { name: "a", project_root: home });
     assert.equal(denied.code, "TERMINAL_LIMIT"); assert.equal(registry.listActive().length, 1);
-    await client.request("terminal.delete", { id: b.terminal.id, project_root: home });
+    await client.request("terminal.delete", { generation: 1, id: b.terminal.id, project_root: home });
     const revived = await client.request<any>("terminal.create", { name: "a", project_root: home });
     assert.equal(revived.ok, true, revived.message); assert.equal(revived.terminal.generation, 2);
-    await client.request("terminal.delete", { id: a.terminal.id, project_root: home });
+    assert.equal((await client.request("terminal.delete", { generation: 2, id: a.terminal.id, project_root: home })).ok, true);
   } finally { client.close(); }
 });
 

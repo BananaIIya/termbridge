@@ -1,11 +1,12 @@
 import fs from "node:fs";
 import net from "node:net";
 import { randomUUID } from "node:crypto";
-import { readSavedRun, runFinished, type CommandRun } from "../../packages/command-runs/index.js";
+import { readSavedRun, runFinished, preferRunSnapshot, type CommandRun } from "../../packages/command-runs/index.js";
 import { loadTaskPlan, taskEnvironment, type TaskGroup, type TaskPlan, type ProjectTask } from "../../packages/project-tasks/index.js";
 import { OutputStore, logDirFor } from "../../packages/output-store/index.js";
-import { normalizePath, processExists, readWorkerMeta } from "../../packages/security/index.js";
-import { clampPositiveInt, clampReadBytes, clampReadLines, clampSearchHits, stripAnsi, ReasonCode, okResult, failResult, type ToolResult } from "../../packages/protocol/index.js";
+import { normalizePath, processExists, readWorkerMeta, loadConfig, configLoadError } from "../../packages/security/index.js";
+import { nativeSnapshotStatus } from "../../packages/native-console/index.js";
+import { cacheHit, cacheMiss, clampPositiveInt, clampReadBytes, clampReadLines, clampSearchHits, stripAnsi, ReasonCode, okResult, failResult, type ToolResult } from "../../packages/protocol/index.js";
 import { RUNTIME } from "../../packages/protocol/runtime.js";
 import type { Registry, TerminalRow } from "./registry.js";
 import type { SessionManager } from "./sessions.js";
@@ -21,6 +22,7 @@ export class FeatureService {
   private ticking = false;
   private readonly jobs = new Map<string, { cancelled: boolean; done: Promise<void> }>();
   private readonly storageStates = new Map<string, string>();
+  private lastDiagAt = 0;
   private diagnosticsCache: { at: number; key: string; data: ToolResult<Record<string, unknown>> } | null = null;
 
   constructor(private readonly registry: Registry, private readonly sessions: SessionManager) {
@@ -60,11 +62,18 @@ export class FeatureService {
     if (row.generation !== generation) return failResult(ReasonCode.GENERATION_MISMATCH, "Run targeted an old generation");
     if (!["RUNNING", "DETACHED"].includes(row.status)) return failResult(ReasonCode.TERMINAL_EXITED, "Create or recreate the terminal before running a command");
     const run: CommandRun = { run_id: randomUUID(), operation_id: params.operation_id, terminal_id: id, generation, command, status: "QUEUED", created_at: Date.now(), started_at: null, ended_at: null, cwd_start: null, cwd_end: null, exit_code: null, reason: null, start_seq: row.latest_seq + 1, end_seq: null };
-    this.registry.activity.reserveRun(key, run);
+    const stored = this.registry.activity.reserveRun(key, run);
+    if (stored.run_id !== run.run_id) {
+      this.syncRun(stored);
+      return okResult({ run: this.registry.activity.run(stored.run_id)! }, "Existing operation; command was not replayed");
+    }
     const result = await this.sessions.runCommand({ id, generation, projectRoot: project, clientId, run });
     if (this.disposed) return failResult(ReasonCode.INPUT_UNCONFIRMED, "Daemon is stopping; query the recorded operation after reconnecting", { run });
     if (result.run) this.registry.activity.updateRun(result.run);
-    else if (!result.ok) this.registry.activity.updateRun({ ...run, status: result.code === ReasonCode.INPUT_UNCONFIRMED ? "UNCERTAIN" : "REJECTED", reason: result.message, ended_at: result.code === ReasonCode.INPUT_UNCONFIRMED ? null : Date.now() });
+    else if (!result.ok && (result.code === ReasonCode.RUN_BUSY || result.code === ReasonCode.CONTROL_CONFLICT)) {
+      this.registry.activity.forgetReservation(run.run_id);
+      return { ...result, run: undefined };
+    } else if (!result.ok) this.registry.activity.updateRun({ ...run, status: result.code === ReasonCode.INPUT_UNCONFIRMED ? "UNCERTAIN" : "REJECTED", reason: result.message, ended_at: result.code === ReasonCode.INPUT_UNCONFIRMED ? null : Date.now() });
     const saved = this.registry.activity.run(run.run_id)!;
     return result.ok ? okResult({ run: saved }, "Command accepted; use wait_run for its result") : { ...result, run: saved };
   }
@@ -89,7 +98,8 @@ export class FeatureService {
 
   private syncRun(run: CommandRun): void {
     const saved = readSavedRun(run.terminal_id, run.generation, run.run_id);
-    if (saved) this.registry.activity.updateRun(saved);
+    const chosen = preferRunSnapshot(this.registry.activity.run(run.run_id) ?? run, saved);
+    if (chosen !== this.registry.activity.run(run.run_id)) this.registry.activity.updateRun(chosen);
     const current = this.registry.activity.run(run.run_id)!;
     if (runFinished(current)) return;
     const row = this.registry.get(run.terminal_id), meta = readWorkerMeta(run.terminal_id);
@@ -136,27 +146,55 @@ export class FeatureService {
         return okResult({ id, generation, hits: await store.search({ query, regex: params.regex === true, maxHits: clampSearchHits(params.max_hits) }) });
       }
       const slice = store.read({ fromSeq: seq, fromOffset: offset, maxBytes: clampReadBytes(params.max_bytes), maxLines: clampReadLines(params.max_lines) });
-      const ansi = slice.events.map(event => event.bytes.toString("utf8")).join("");
-      return okResult({ id, generation, content: params.format === "ansi" ? ansi : stripAnsi(ansi), events: params.format === "events" ? slice.events.map(event => ({ seq: event.seq, ts: event.ts, data: event.bytes.toString("utf8") })) : undefined, next_cursor: historyCursor(id, generation, slice.nextSeq, slice.nextOffset), gap: slice.gap, truncated: slice.truncated, required_bytes: slice.requiredBytes, oldest_seq: slice.oldestSeq, latest_seq: slice.latestSeq, done: !slice.truncated && slice.nextSeq > slice.latestSeq });
+      if (slice.requiredBytes) {
+        return failResult(ReasonCode.READ_LIMIT_TOO_SMALL, "max_bytes cannot hold the next UTF-8 character", {
+          required_bytes: slice.requiredBytes,
+          next_cursor: historyCursor(id, generation, slice.nextSeq, slice.nextOffset ?? 0),
+          gap: slice.gap,
+          truncated: slice.truncated,
+          oldest_seq: slice.oldestSeq,
+          latest_seq: slice.latestSeq
+        });
+      }
+      const raw = Buffer.concat(slice.events.map(event => event.bytes)).toString("utf8");
+      return okResult({
+        id,
+        generation,
+        content: params.format === "ansi" ? raw : stripAnsi(raw),
+        events: params.format === "events" ? slice.events.map(event => ({ seq: event.seq, ts: event.ts, data: event.bytes.toString("utf8") })) : undefined,
+        next_cursor: historyCursor(id, generation, slice.nextSeq, slice.nextOffset ?? 0),
+        gap: slice.gap,
+        truncated: slice.truncated,
+        oldest_seq: slice.oldestSeq,
+        latest_seq: slice.latestSeq,
+        done: !slice.truncated && slice.nextSeq > slice.latestSeq
+      });
     } catch (error) { return failResult(ReasonCode.SEARCH_FAILED, error instanceof Error ? error.message : String(error)); }
     finally { store.close(); }
   }
 
   async diagnostics(project: string, bundle = false): Promise<ToolResult<Record<string, unknown>>> {
+    loadConfig();
     const key = normalizePath(project).key;
-    if (!bundle && this.diagnosticsCache?.key === key && Date.now() - this.diagnosticsCache.at < 1000) return this.diagnosticsCache.data;
-    const terminals: Record<string, unknown>[] = [];
     const rows = this.registry.listByProject(key);
-    for (let i = 0; i < rows.length; i += 4) {
-      const entries = await Promise.all(rows.slice(i, i + 4).map(async row => {
+    const fingerprint = `${key}:${rows.map((row) => `${row.id}:${row.generation}:${row.status}`).join(",")}`;
+    if (!bundle && this.diagnosticsCache?.key === fingerprint && Date.now() - this.diagnosticsCache.at < 1000) {
+      cacheHit("diagnostics");
+      return this.diagnosticsCache.data;
+    }
+    cacheMiss("diagnostics");
+    const terminals: Record<string, unknown>[] = [];
+    const batch = 8;
+    for (let i = 0; i < rows.length; i += batch) {
+      const entries = await Promise.all(rows.slice(i, i + batch).map(async row => {
         const worker = await this.sessions.readWorkerDetails(row.id, "diagnostics");
         const reconnect = this.sessions.connectionDiagnostics(row.id);
         return { id: row.id, name: row.name, generation: row.generation, status: row.status, reachable: this.sessions.hasLive(row.id), exit_code: row.exit_code, exit_signal: row.exit_signal ?? null, termination_reason: row.termination_reason ?? null, output_complete: row.output_complete == null ? null : Boolean(row.output_complete), unpersisted_bytes: row.unpersisted_bytes ?? null, reconnect_attempts: reconnect.attempts, last_error: reconnect.last_error, last_error_at: reconnect.last_error_at, last_connected_at: reconnect.last_connected_at, worker };
       }));
       terminals.push(...entries);
     }
-    const data = okResult({ project_root: normalizePath(project).display, runtime: RUNTIME, generated_at: Date.now(), terminals, history_terminals: this.registry.historyTerminals(key), mixed_builds: terminals.some(entry => { const worker = entry.worker as { runtime?: { build_id?: string } } | null; return Boolean(worker?.runtime?.build_id && worker.runtime.build_id !== RUNTIME.build_id); }), unknown_builds: terminals.some(entry => ["RUNNING", "DETACHED"].includes(String(entry.status)) && !(entry.worker as { runtime?: { build_id?: string } } | null)?.runtime?.build_id), runs: this.registry.activity.runs(key, { limit: 30 }), groups: this.registry.activity.groups(key), event_cursor: this.registry.activity.latestEventCursor(key) });
-    this.diagnosticsCache = { at: Date.now(), key, data };
+    const data = okResult({ project_root: normalizePath(project).display, runtime: RUNTIME, generated_at: Date.now(), configuration_valid: configLoadError() === null, audit: this.registry.auditStatus(), native_snapshot: nativeSnapshotStatus(), terminals, history_terminals: this.registry.historyTerminals(key), mixed_builds: terminals.some(entry => { const worker = entry.worker as { runtime?: { build_id?: string } } | null; return Boolean(worker?.runtime?.build_id && worker.runtime.build_id !== RUNTIME.build_id); }), unknown_builds: terminals.some(entry => ["RUNNING", "DETACHED"].includes(String(entry.status)) && !(entry.worker as { runtime?: { build_id?: string } } | null)?.runtime?.build_id), runs: this.registry.activity.runs(key, { limit: 30 }), groups: this.registry.activity.groups(key), event_cursor: this.registry.activity.latestEventCursor(key) });
+    this.diagnosticsCache = { at: Date.now(), key: fingerprint, data };
     if (!bundle) return data;
     // Explicit allowlist. No raw errors, commands, terminal text, environment,
     // paths, names or auth tokens are included in a shareable diagnostic bundle.
@@ -302,7 +340,8 @@ export class FeatureService {
     if (this.ticking || this.disposed) return;
     this.ticking = true;
     try {
-      for (const run of this.registry.activity.pendingRuns()) this.syncRun(run);
+      const pending = this.registry.activity.pendingRuns();
+      for (const run of pending) this.syncRun(run);
       for (const value of this.registry.activity.activeGroups()) {
         const group = value as unknown as TaskGroup;
         if (group.status !== "READY") continue;
@@ -311,9 +350,16 @@ export class FeatureService {
           if (entry.type === "service" && run && runFinished(run)) { entry.status = "FAILED"; entry.error = "Service exited"; group.status = "FAILED"; group.error = `${entry.name}: service exited`; this.saveGroup(group); break; }
         }
       }
-      // Sample diagnostics without output bodies. Failures do not block event or
-      // command tracking; each worker request has a bounded timeout.
-      for (const id of this.sessions.liveIds()) {
+      const liveIds = this.sessions.liveIds();
+      const live = new Set(liveIds);
+      for (const id of [...this.storageStates.keys()]) if (!live.has(id)) this.storageStates.delete(id);
+      // Command tracking stays at 500ms. Worker diagnostics RPCs are skipped on
+      // idle ticks so an unused terminal does not get pinged twice a second.
+      const now = Date.now();
+      const diagEvery = pending.length ? 500 : 5000;
+      if (now - this.lastDiagAt < diagEvery) return;
+      this.lastDiagAt = now;
+      for (const id of liveIds) {
         const detail = await this.sessions.readWorkerDetails(id, "diagnostics", {}, 250);
         if (this.disposed) return;
         const state = typeof detail?.persistence_state === "string" ? detail.persistence_state : null;

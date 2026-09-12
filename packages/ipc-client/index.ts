@@ -1,7 +1,6 @@
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import net from "node:net";
-import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -9,6 +8,7 @@ import {
   encodeFrame,
   failResult,
   FrameParser,
+  PROTOCOL_VERSION,
   ReasonCode,
   RpcErrorCode,
   type JsonRpcFailure,
@@ -17,9 +17,9 @@ import {
   type JsonRpcResponse,
   type ToolResult
 } from "../protocol/index.js";
-import { DAEMON_TASK_NAME, execFileHidden, pipeNameForUser, processExists, readOrCreateToken, readPidFile, stateRoot } from "../security/index.js";
+import { DAEMON_TASK_NAME, execFileHidden, launchAgentLabel, launchAgentPlistPath, pipeNameForUser, processExists, readOrCreateToken, readPidFile, stateRoot } from "../security/index.js";
 import { startDetachedProcess } from "../process-control/index.js";
-import { LAUNCH_AGENT_LABEL, quotePosixArg } from "../platform/index.js";
+import { quotePosixArg } from "../platform/index.js";
 
 export class DaemonClient {
   private readonly session: IpcSession;
@@ -46,8 +46,15 @@ export class DaemonClient {
     while (Date.now() < deadline) {
       try {
         await this.session.connect(Math.max(100, Math.min(1000, deadline - Date.now())));
-        const ping = await this.session.request("ping", {}, 1000);
+        const ping = await this.session.request<{ protocol?: number }>("ping", {}, 1000);
         if (!ping.ok) throw new Error(ping.message || "daemon ping failed");
+        const advertised = Number(ping.protocol);
+        if (Number.isFinite(advertised) && advertised !== PROTOCOL_VERSION) {
+          throw Object.assign(
+            new Error(`Incompatible daemon protocol ${advertised} (client ${PROTOCOL_VERSION})`),
+            { code: ReasonCode.PROTOCOL_MISMATCH }
+          );
+        }
         return;
       } catch (error) {
         lastError = error;
@@ -200,7 +207,12 @@ export class IpcSession {
     params: Record<string, unknown> = {},
     timeoutMs = 20000
   ): Promise<ToolResult<T>> {
-    if (!this.socket || this.socket.destroyed) await this.connect();
+    try {
+      if (!this.socket || this.socket.destroyed) await this.connect();
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      return failResult(ReasonCode.DAEMON_UNAVAILABLE, message) as ToolResult<T>;
+    }
     const socket = this.socket;
     if (!socket || socket.destroyed) throw new Error("IPC is not connected");
     const id = this.nextId++;
@@ -276,14 +288,21 @@ export function launchArgs(entry: string): string[] {
 export function startDaemonDetached(): number | undefined {
   if (process.platform === "darwin") {
     try {
-      const file = path.join(os.homedir(), "Library", "LaunchAgents", `${LAUNCH_AGENT_LABEL}.plist`);
+      const file = launchAgentPlistPath();
       if (fs.existsSync(file)) {
         const installedHome = execFileHidden("/usr/bin/plutil", ["-extract", "EnvironmentVariables.TERMBRIDGE_HOME", "raw", "-o", "-", file]).trim();
         // Installed wrappers/MCP set TERMBRIDGE_HOME too. Use the launch agent
-        // only when it manages this same instance, never an isolated test home.
+        // only when it manages this same instance, never a different home.
         if (path.resolve(installedHome) === stateRoot()) {
-          execFileHidden("/bin/launchctl", ["kickstart", `gui/${process.getuid!()}/${LAUNCH_AGENT_LABEL}`]);
-          return undefined;
+          const pid = readPidFile();
+          const alive = Boolean(pid?.pid && processExists(pid.pid));
+          if (alive) {
+            execFileHidden("/bin/launchctl", ["kickstart", `gui/${process.getuid!()}/${launchAgentLabel()}`]);
+            return undefined;
+          }
+          // A clean shutdown leaves the LaunchAgent loaded but not running
+          // (KeepAlive SuccessfulExit=false). kickstart is then a no-op, so
+          // fall through and spawn a detached daemon for this HOME.
         }
       }
     } catch {

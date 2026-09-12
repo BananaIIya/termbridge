@@ -30,7 +30,7 @@ function launch(extraEnv: Record<string, string> = {}) {
     child.once("error", error => { clearTimeout(timer); reject(error); });
     child.once("exit", (code, signal) => { clearTimeout(timer); reject(Error(`early exit ${code}/${signal}: ${err}`)); });
   });
-  return { child, ready, ended };
+  return { child, ready, ended, get out() { return out; }, get err() { return err; } };
 }
 
 afterEach(async () => {
@@ -93,4 +93,22 @@ test("launchd takeover waits for the previous daemon to release ownership", { sk
   assert.ok(!ready.already_running);
   const client = new DaemonClient(); clients.push(client);
   assert.equal((await client.request<any>("health")).pid, takeover.child.pid);
+});
+
+test("launchd takeover waits out a slow registry close instead of fatal sqlite lock", { skip: process.platform !== "darwin", timeout: 30000 }, async () => {
+  const first = launch({ TERMBRIDGE_SHUTDOWN_HOLD_MS: "1500" });
+  await first.ready;
+  const started = Date.now();
+  const takeover = launch({ TERMBRIDGE_LAUNCHD: "1" });
+  const ready = await takeover.ready;
+  await first.ended;
+  assert.equal(first.child.exitCode, 0, first.err);
+  assert.equal(ready.ok, true, takeover.err);
+  assert.ok(!ready.already_running);
+  assert.doesNotMatch(takeover.err, /database is locked|Registry sqlite is still locked/);
+  assert.ok(Date.now() - started >= 1400, `takeover returned too fast (${Date.now() - started}ms); did not wait for the old registry`);
+  const client = new DaemonClient(); clients.push(client);
+  const health = await client.request<any>("health");
+  assert.equal(health.pid, takeover.child.pid);
+  assert.equal(health.ok, true);
 });

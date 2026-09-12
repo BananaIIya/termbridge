@@ -77,7 +77,7 @@ test("explicit id and cursor cannot reach a terminal from another project", asyn
   assert.equal((sameProject.terminal as { id: string }).id, id);
 
   await owner.request("terminal.stop", { id, generation, force: true });
-  await owner.request("terminal.delete", { id });
+  await owner.request("terminal.delete", { generation: 1, id });
 });
 
 test("a stolen client_id cannot release another connection's lease", async () => {
@@ -119,15 +119,32 @@ test("a stolen client_id cannot release another connection's lease", async () =>
 
   await owner.request("terminal.lease", { id, generation, release: true, project_root: home });
   await owner.request("terminal.stop", { id, generation, force: true });
-  await owner.request("terminal.delete", { id });
+  await owner.request("terminal.delete", { generation: 1, id });
+});
+
+test("replacing auth.token rotates the secret without a daemon restart", async () => {
+  const { generateToken, tokenPath } = await import("../../packages/security/index.js");
+  const oldToken = readOrCreateToken();
+  const newToken = generateToken();
+  fs.writeFileSync(tokenPath(), newToken, { encoding: "utf8", mode: 0o600 });
+  try {
+    const withOld = await rawRequest({ method: "ping", params: {}, client_id: "old", auth: oldToken });
+    assert.equal(withOld.ok, false);
+    assert.equal(withOld.code, ReasonCode.AUTH_FAILED);
+    const withNew = await rawRequest({ method: "ping", params: {}, client_id: "new", auth: newToken });
+    assert.equal(withNew.ok, true, withNew.message);
+  } finally {
+    fs.writeFileSync(tokenPath(), oldToken, { encoding: "utf8", mode: 0o600 });
+  }
 });
 
 async function rawRequest(input: {
   method: string;
   params: Record<string, unknown>;
   client_id: string;
+  auth?: string;
 }): Promise<{ ok: boolean; code?: string; message?: string }> {
-  const token = readOrCreateToken();
+  const token = input.auth ?? readOrCreateToken();
   const socket = net.connect(pipeNameForUser());
   const parser = new FrameParser();
   try {
@@ -150,8 +167,22 @@ async function rawRequest(input: {
       const timer = setTimeout(() => reject(new Error("raw IPC timeout")), 5000);
       socket.on("data", (chunk) => {
         for (const message of parser.push(chunk)) {
-          const rec = message as { id?: number; result?: { ok?: boolean; code?: string; message?: string } };
-          if (rec.id === id && rec.result) {
+          const rec = message as {
+            id?: number;
+            result?: { ok?: boolean; code?: string; message?: string };
+            error?: { code: number; message: string; data?: { code?: string } };
+          };
+          if (rec.id !== id) continue;
+          if (rec.error) {
+            clearTimeout(timer);
+            resolve({
+              ok: false,
+              code: rec.error.data?.code,
+              message: rec.error.message
+            });
+            return;
+          }
+          if (rec.result) {
             clearTimeout(timer);
             resolve({
               ok: Boolean(rec.result.ok),

@@ -88,6 +88,24 @@ test("persistent storage failure keeps backpressure until recovery", async () =>
   } finally { pump.close(); }
 });
 
+test("flushUntilIdle retries immediately instead of sitting on backoff", async () => {
+  let attempts = 0;
+  const pump = new OutputPump({
+    append: async () => { attempts += 1; if (attempts === 1) throw Error("ENOSPC"); },
+    durable() {}, pause() {}, resume() {}
+  });
+  try {
+    pump.push("keep-me");
+    await pump.flush();
+    assert.ok(pump.pendingBytes > 0);
+    const started = Date.now();
+    await pump.flushUntilIdle(1000);
+    assert.ok(Date.now() - started < 400, `waited ${Date.now() - started}ms; force flush must skip backoff`);
+    assert.equal(pump.pendingBytes, 0);
+    assert.ok(attempts >= 2);
+  } finally { pump.close(); }
+});
+
 test("unpausable output has a hard byte cap and reports every discarded byte", async () => {
   const records: Buffer[] = [];
   const pump = new OutputPump({ append: async data => { records.push(data); }, durable() {}, pause() {}, resume() {} });

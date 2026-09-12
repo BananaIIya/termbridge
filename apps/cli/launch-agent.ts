@@ -1,13 +1,11 @@
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 
-import { LAUNCH_AGENT_LABEL } from "../../packages/platform/index.js";
-import { execFileCaptured, launchAgentLogPath, stateRoot } from "../../packages/security/index.js";
+import { execFileCaptured, launchAgentLabel, launchAgentLogPath, launchAgentPlistPath, stateRoot } from "../../packages/security/index.js";
 import { sanitizedLaunchPath } from "./node-path.js";
 
 export function launchAgentPath(): string {
-  return path.join(os.homedir(), "Library", "LaunchAgents", `${LAUNCH_AGENT_LABEL}.plist`);
+  return launchAgentPlistPath();
 }
 
 export function escapePlistXml(value: string): string {
@@ -22,8 +20,9 @@ export function escapePlistXml(value: string): string {
  * throttled builds and dev servers.
  */
 export function launchAgentPlist(input: {
-  executable: string; args: string[]; cwd: string; state: string; env?: NodeJS.ProcessEnv;
+  executable: string; args: string[]; cwd: string; state: string; env?: NodeJS.ProcessEnv; label?: string;
 }): string {
+  const label = input.label ?? launchAgentLabel();
   const env: Record<string, string> = {
     PATH: sanitizedLaunchPath(),
     TERMBRIDGE_HOME: input.state,
@@ -39,7 +38,7 @@ export function launchAgentPlist(input: {
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
-<key>Label</key><string>${LAUNCH_AGENT_LABEL}</string>
+<key>Label</key><string>${escapePlistXml(label)}</string>
 <key>ProgramArguments</key><array>${[input.executable, ...input.args].map((v) => `<string>${escapePlistXml(v)}</string>`).join("")}</array>
 <key>WorkingDirectory</key><string>${escapePlistXml(input.cwd)}</string>
 <key>EnvironmentVariables</key><dict>${Object.entries(env).map(([k, v]) => `<key>${escapePlistXml(k)}</key><string>${escapePlistXml(v)}</string>`).join("")}</dict>
@@ -47,6 +46,7 @@ export function launchAgentPlist(input: {
 <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
 <key>AbandonProcessGroup</key><true/>
 <key>ProcessType</key><string>Interactive</string>
+<key>Umask</key><integer>63</integer>
 <key>ThrottleInterval</key><integer>10</integer>
 <key>StandardOutPath</key><string>${escapePlistXml(logFile)}</string>
 <key>StandardErrorPath</key><string>${escapePlistXml(logFile)}</string>
@@ -101,11 +101,25 @@ function reloadLaunchAgent(domain: string, service: string, file: string): void 
   throw lastError;
 }
 
+/** Capture the loaded state before installation; call after restoring the plist. */
+export function launchAgentRollback(): () => void {
+  const domain = `gui/${process.getuid!()}`;
+  const label = launchAgentLabel();
+  const service = `${domain}/${label}`;
+  const loaded = serviceLoaded(service);
+  if (loaded && !fs.existsSync(launchAgentPath())) throw new Error("Loaded TermBridge job has no plist to restore");
+  return () => {
+    if (loaded) reloadLaunchAgent(domain, service, launchAgentPath());
+    else if (serviceLoaded(service)) launchctl(["bootout", service]);
+  };
+}
+
 export function installLaunchAgent(executable: string, args: string[], cwd: string): string {
+  const label = launchAgentLabel();
   const file = launchAgentPath();
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const previous = fs.existsSync(file) ? fs.readFileSync(file) : null;
-  fs.writeFileSync(file, launchAgentPlist({ executable, args, cwd, state: stateRoot(), env: process.env }), { mode: 0o600 });
+  fs.writeFileSync(file, launchAgentPlist({ executable, args, cwd, state: stateRoot(), env: process.env, label }), { mode: 0o600 });
   const lint = execFileCaptured("/usr/bin/plutil", ["-lint", file]);
   if (lint.status !== 0) {
     if (previous) fs.writeFileSync(file, previous);
@@ -114,7 +128,7 @@ export function installLaunchAgent(executable: string, args: string[], cwd: stri
   }
   const domain = `gui/${process.getuid!()}`;
   try {
-    reloadLaunchAgent(domain, `${domain}/${LAUNCH_AGENT_LABEL}`, file);
+    reloadLaunchAgent(domain, `${domain}/${label}`, file);
   } catch (error) {
     if (previous) fs.writeFileSync(file, previous);
     else fs.rmSync(file, { force: true });
@@ -123,9 +137,13 @@ export function installLaunchAgent(executable: string, args: string[], cwd: stri
   return file;
 }
 
-export function uninstallLaunchAgent(): void {
+export function unloadLaunchAgent(): void {
   try {
-    launchctl(["bootout", `gui/${process.getuid!()}/${LAUNCH_AGENT_LABEL}`]);
+    launchctl(["bootout", `gui/${process.getuid!()}/${launchAgentLabel()}`]);
   } catch { /* not loaded */ }
+}
+
+export function uninstallLaunchAgent(): void {
+  unloadLaunchAgent();
   fs.rmSync(launchAgentPath(), { force: true });
 }

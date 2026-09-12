@@ -2,9 +2,12 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { test } from "node:test";
+import { after, test } from "node:test";
 
 process.env.TERMBRIDGE_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "tb-store-"));
+after(() => {
+  try { fs.rmSync(process.env.TERMBRIDGE_HOME!, { recursive: true, force: true }); } catch { /* ignore */ }
+});
 
 const { OutputStore } = await import("../../packages/output-store/index.js");
 const { logsRoot } = await import("../../packages/security/index.js");
@@ -192,6 +195,26 @@ test("journal keeps sequential records without holes on disk", async () => {
   );
 });
 
+test("a live retention object is re-read on prune so a shrunk cap applies without reopen", async () => {
+  const budget = { maxDiskBytes: 2000, maxAgeMs: 86_400_000 };
+  const store = new OutputStore({
+    terminalId: "live-budget",
+    generation: 1,
+    maxSegmentBytes: 256,
+    retention: {
+      get maxDiskBytes() { return budget.maxDiskBytes; },
+      get maxAgeMs() { return budget.maxAgeMs; }
+    }
+  });
+  for (let i = 0; i < 40; i++) await store.appendAsync(Buffer.from(String(i).padStart(4, "0") + "x".repeat(396)));
+  await store.sweepRetained();
+  assert.ok(store.stats().diskBytes <= 2000, `before shrink ${store.stats().diskBytes}`);
+  budget.maxDiskBytes = 700;
+  await store.sweepRetained();
+  assert.ok(store.stats().diskBytes <= 700, `after shrink ${store.stats().diskBytes}`);
+  await store.closeAsync();
+});
+
 test("active retention prunes sealed segments and remains appendable after many rotations", async () => {
   const store = new OutputStore({ terminalId: "active-budget", generation: 1, maxSegmentBytes: 256, retention: { maxDiskBytes: 900, maxAgeMs: 86400000 } });
   for (let i = 0; i < 40; i++) await store.appendAsync(Buffer.from(String(i).padStart(4, "0") + "x".repeat(396)));
@@ -211,6 +234,24 @@ test("search reconstructs both literal and regex matches across records", async 
   await store.appendAsync(Buffer.from("nee")); await store.appendAsync(Buffer.from("dle\n"));
   assert.deepEqual((await store.search({ query: "needle" })).map((h) => [h.seq, h.text]), [[1, "needle"]]);
   assert.equal((await store.search({ query: "^nee.*dle$", regex: true })).length, 1);
+  await store.closeAsync();
+});
+
+test("search reconstructs UTF-8 split across records and segment files", async () => {
+  const ni = Buffer.from("你");
+  const store = new OutputStore({ terminalId: "split-cjk", generation: 1, maxSegmentBytes: 256 });
+  for (let i = 0; i < 20; i++) await store.appendAsync(Buffer.from("x".repeat(40) + "\n"));
+  await store.appendAsync(ni.subarray(0, 2));
+  await store.appendAsync(Buffer.concat([ni.subarray(2), Buffer.from("好-SEG\n")]));
+  const hits = await store.search({ query: "你好" });
+  assert.equal(hits.length, 1, JSON.stringify(hits));
+  assert.match(hits[0]!.text, /你好/);
+  assert.doesNotMatch(hits[0]!.text, /\uFFFD/);
+  const page = store.read({ fromSeq: 1, maxBytes: 65536, maxLines: 500 });
+  const concat = Buffer.concat(page.events.map((event) => event.bytes)).toString("utf8");
+  assert.match(concat, /你好/);
+  assert.doesNotMatch(concat, /\uFFFD/);
+  assert.ok(store.stats().segments >= 2);
   await store.closeAsync();
 });
 

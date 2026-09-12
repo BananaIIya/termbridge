@@ -53,7 +53,7 @@ function linesFrom(child: FakeChild): Promise<string[]> {
   });
 }
 
-test("visible extractor keeps user/assistant text and drops secrets", () => {
+test("visible extractor keeps visible text and omits hidden and tool items", () => {
   const extracted = extractVisibleMessages({
     turns: [
       {
@@ -113,13 +113,14 @@ test("takeLastMessages truncates from the start", () => {
   );
 });
 
-test("project scope matches the same tree and rejects other projects", () => {
-  assert.equal(pathsShareProject("D:\\codex_terminal_plugin", "D:\\codex_terminal_plugin\\apps"), true);
-  assert.equal(pathsShareProject("D:\\codex_terminal_plugin\\apps", "D:\\codex_terminal_plugin"), true);
-  assert.equal(pathsShareProject("D:\\other", "D:\\codex_terminal_plugin"), false);
-  assert.equal(classifyThreadScope({ cwd: "D:\\codex_terminal_plugin" }, "D:\\codex_terminal_plugin"), "in");
-  assert.equal(classifyThreadScope({ cwd: "C:\\unrelated" }, "D:\\codex_terminal_plugin"), "out");
-  assert.equal(classifyThreadScope({ id: "x" }, "D:\\codex_terminal_plugin"), "unknown");
+test("project scope matches only the same root and descendants", () => {
+  const project = process.cwd();
+  assert.equal(pathsShareProject(project + "/apps", project), true);
+  assert.equal(pathsShareProject(project, project + "/apps"), false);
+  assert.equal(pathsShareProject(project + "-other", project), false);
+  if (process.platform !== "win32") assert.equal(pathsShareProject(project + "\\unrelated", project), false);
+  assert.equal(classifyThreadScope({ cwd: project }, project), "in");
+  assert.equal(classifyThreadScope({}, project), "unknown");
 });
 
 test("non-loopback websocket endpoints are rejected", () => {
@@ -271,7 +272,7 @@ test("readCodexThread refuses another project's thread", async () => {
   assert.equal(result.messages.length, 0);
 });
 
-test("readCodexThread fail-closed without cwd unless the id is explicit", async () => {
+test("readCodexThread fails closed without cwd even when the id is explicit", async () => {
   const latest = await readCodexThread(
     { projectRoot: "D:\\codex_terminal_plugin", latest: true },
     {
@@ -319,11 +320,12 @@ test("readCodexThread fail-closed without cwd unless the id is explicit", async 
         }) as never
     }
   );
-  assert.equal(explicit.ok, true);
+  assert.equal(explicit.ok, false);
+  assert.equal(explicit.code, ReasonCode.CODEX_THREAD_METADATA_INSUFFICIENT);
   assert.equal(explicit.explicit_thread_id, true);
   assert.deepEqual(
     explicit.messages.map((message) => message.text),
-    ["hello", "world"]
+    []
   );
 });
 

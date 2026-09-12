@@ -2,7 +2,19 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { test } from "node:test";
+import { after, test } from "node:test";
+
+const temps: string[] = [];
+function tmp(prefix: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  temps.push(dir);
+  return dir;
+}
+after(() => {
+  for (const dir of temps) {
+    try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ }
+  }
+});
 
 import { mergeNativeHistory } from "../../packages/native-console/index.js";
 import {
@@ -28,7 +40,7 @@ test("content helpers extract user text and skip reminders", () => {
 });
 
 test("kimi wire.jsonl becomes user and assistant turns", () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tb-kimi-"));
+  const dir = tmp("tb-kimi-");
   fs.mkdirSync(path.join(dir, "agents", "main"), { recursive: true });
   fs.writeFileSync(
     path.join(dir, "state.json"),
@@ -79,7 +91,7 @@ test("kimi wire.jsonl becomes user and assistant turns", () => {
 });
 
 test("grok chat_history.jsonl keeps user queries and assistant replies", () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tb-grok-"));
+  const dir = tmp("tb-grok-");
   fs.writeFileSync(
     path.join(dir, "summary.json"),
     JSON.stringify({
@@ -109,7 +121,7 @@ test("grok chat_history.jsonl keeps user queries and assistant replies", () => {
 });
 
 test("lookup prefers the session whose title is on screen", () => {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), "tb-kimi-home-"));
+  const home = tmp("tb-kimi-home-");
   const prevHome = process.env.KIMI_CODE_HOME;
   process.env.KIMI_CODE_HOME = home;
   try {
@@ -136,9 +148,19 @@ test("lookup prefers the session whose title is on screen", () => {
       cwd: path.resolve("fixture-project"),
       screenText: "yolo  K3\nperf review\n> "
     });
-    assert.ok(found);
-    assert.equal(found!.session_id, "session_bbb");
-    assert.equal(found!.turns[0]!.text, "帮我看一下性能");
+    // Two sessions share the cwd; screen title is not enough to pick one safely.
+    assert.equal(found, null);
+    fs.rmSync(a, { recursive: true, force: true });
+    const unique = findTranscriptForNative({
+      projectRoot: path.resolve("fixture-project"),
+      name: "kimi",
+      childName: "kimi.exe",
+      cwd: path.resolve("fixture-project"),
+      screenText: "yolo  K3\nperf review\n> "
+    });
+    assert.ok(unique);
+    assert.equal(unique!.session_id, "session_bbb");
+    assert.equal(unique!.turns[0]!.text, "帮我看一下性能");
     for (const cwd of [null, undefined, "", path.resolve("other-project")]) {
       assert.equal(findTranscriptForNative({ name: "kimi", projectRoot: path.resolve("fixture-project"), cwd, screenText: "perf review session_bbb" }), null);
     }
@@ -152,7 +174,7 @@ test("lookup prefers the session whose title is on screen", () => {
 });
 
 test("no transcript is returned when the only sessions belong to another cwd", () => {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), "tb-kimi-home-"));
+  const home = tmp("tb-kimi-home-");
   const prevHome = process.env.KIMI_CODE_HOME;
   process.env.KIMI_CODE_HOME = home;
   try {

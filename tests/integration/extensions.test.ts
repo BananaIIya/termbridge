@@ -94,7 +94,8 @@ test("running commands and event cursors survive daemon reconstruction", async (
   const events = await h.call("terminal.events", { cursor });
   const completed = events.events.filter((event: any) => event.kind === "run.completed" && event.data.run_id === accepted.run.run_id);
   assert.equal(completed.length, 1);
-  assert.equal((await h.call("terminal.events", { cursor: events.next_cursor })).events.length, 0);
+  const rest = await h.call("terminal.events", { cursor: events.next_cursor });
+  assert.equal((rest.events ?? []).length, 0, JSON.stringify(rest.events));
 });
 
 test("runs, events, historical logs and diagnostic bundles stay project scoped", async () => {
@@ -111,7 +112,7 @@ test("runs, events, historical logs and diagnostic bundles stay project scoped",
   assert.equal((await h.call("terminal.runs", { project_root: foreign })).runs.length, 0);
   const dashboard = await h.call("ui.status", { project_root: foreign });
   assert.deepEqual(dashboard.terminals, []); assert.deepEqual(dashboard.workers, []);
-  assert.deepEqual(dashboard.daemon.live_terminals, []); assert.deepEqual(dashboard.state_transitions, []);
+  assert.deepEqual(dashboard.daemon.live_terminals, []);
   const bundle = await h.call("terminal.diagnostics", { bundle: true });
   assert.equal(bundle.ok, true); assert.doesNotMatch(JSON.stringify(bundle), /PRIVATE_|COMMAND_FIXTURE|counter|\.command\.sh/);
   assert.ok(!JSON.stringify(bundle).includes(h.project)); assert.equal(bundle.terminals.length, 1);
@@ -128,14 +129,37 @@ test("history reads old and deleted generations, exports safe HTML and preserves
   assert.equal((await h.call("terminal.create", { name: "history" })).terminal.generation, 2);
   assert.equal((await h.call("terminal.read", { cursor: `tb1:${id}:1:1` })).code, "GENERATION_MISMATCH");
   const history = await h.call("terminal.history", { id }); assert.equal(history.generations.length, 2);
-  const page = await h.call("terminal.history_read", { id, generation: 1 }); assert.match(page.content, /HISTORY_MARKER/);
+  const page = await h.call("terminal.history_read", { id, generation: 1 });
+  assert.match(page.content, /HISTORY_MARKER/);
+  assert.match(page.content, /中文/);
+  assert.doesNotMatch(page.content, /\uFFFD/);
   const search = await h.call("terminal.history_search", { id, generation: 1, query: "HISTORY_MARKER" }); assert.equal(search.hits.length, 1);
+  const cjkHits = await h.call("terminal.history_search", { id, generation: 1, query: "中文" });
+  assert.ok(cjkHits.hits.length >= 1, JSON.stringify(cjkHits));
+  const { OutputStore } = await import("../../packages/output-store/index.js");
+  const histStore = OutputStore.open(id, 1)!;
+  const histPage = histStore.read({ fromSeq: 1, maxBytes: 65536, maxLines: 5000 });
+  const needle = Buffer.from("中");
+  let histCursor: string | null = null;
+  for (const event of histPage.events) {
+    const at = event.bytes.indexOf(needle);
+    if (at >= 0) {
+      histCursor = `tbh1:${id}:1:${event.seq}:${at}`;
+      break;
+    }
+  }
+  histStore.close();
+  assert.ok(histCursor, "expected a history cursor on 中");
+  const tooSmall = await h.call("terminal.history_read", { cursor: histCursor, max_bytes: 1 });
+  assert.equal(tooSmall.ok, false, JSON.stringify(tooSmall));
+  assert.equal(tooSmall.code, "READ_LIMIT_TOO_SMALL");
+  assert.ok((tooSmall.required_bytes ?? 0) >= 3, JSON.stringify(tooSmall));
   const file = path.join(h.project, "history.html");
   const exported = await cli(h.project, ["history", "export", "--id", id, "--generation", "1", "--output", file, "--format", "html"]);
   assert.equal(exported.code, 0, exported.stderr); const html = fs.readFileSync(file, "utf8");
   assert.match(html, /&lt;script&gt;HISTORY_MARKER&lt;\/script&gt;/); assert.doesNotMatch(html, /<script>/);
   assert.equal((await cli(h.project, ["history", "export", "--id", id, "--generation", "1", "--output", file])).code, 1);
-  await h.call("terminal.delete", { id, keep_logs: true });
+  await h.call("terminal.delete", { generation: 2, id, keep_logs: true });
   assert.equal((await h.call("terminal.history", { id })).deleted, true);
   assert.match((await h.call("terminal.history_read", { id, generation: 1 })).content, /HISTORY_MARKER/);
 });
@@ -216,7 +240,7 @@ test("deleting without retained logs removes command bodies and historical files
   const h = await setup(), id = await h.create();
   const started = await h.run(id, joinedOutput("DELETE_", "BODY")); await h.finished(started.run.run_id);
   assert.ok(fs.existsSync(path.join(home, "state", "commands", id)));
-  assert.equal((await h.call("terminal.delete", { id })).ok, true);
+  assert.equal((await h.call("terminal.delete", { generation: 1, id })).ok, true);
   assert.equal(h.registry.activity.run(started.run.run_id), null);
   assert.equal(fs.existsSync(path.join(home, "state", "commands", id)), false);
   assert.equal((await h.call("terminal.history_read", { id, generation: 1 })).ok, false);

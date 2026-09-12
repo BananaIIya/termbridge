@@ -87,7 +87,7 @@ async function main(): Promise<void> {
   assert.equal(sent.ok, true, sent.message);
   await waitFor(client, id, home, /still-alive/);
   await client.request("terminal.stop", { id, generation, force: true });
-  await client.request("terminal.delete", { id });
+  await client.request("terminal.delete", { generation: 1, id });
   const pid = readPidFile();
   if (pid && processExists(pid.pid)) process.kill(pid.pid);
   killStrayWorkers();

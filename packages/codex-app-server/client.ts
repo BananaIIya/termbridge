@@ -32,6 +32,8 @@ export type CodexAppServerClientOptions = {
 
 export class CodexAppServerClient {
   private buf = "";
+  private bufferBytes = 0;
+  private closing: Promise<void> | null = null;
   private stderrTail = "";
   private nextId = 1;
   private readonly pending = new Map<number, Pending>();
@@ -53,8 +55,13 @@ export class CodexAppServerClient {
   ): Promise<CodexAppServerClient> {
     const client = new CodexAppServerClient(child, options);
     client.start();
-    await client.handshake();
-    return client;
+    try {
+      await client.handshake();
+      return client;
+    } catch (error) {
+      await client.close();
+      throw error;
+    }
   }
 
   start(): void {
@@ -66,6 +73,7 @@ export class CodexAppServerClient {
       this.feed(typeof chunk === "string" ? chunk : chunk.toString("utf8"));
     });
     this.child.stderr.on("data", (chunk: Buffer | string) => {
+      if (this.closed) return;
       const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
       this.stderrTail = `${this.stderrTail}${text}`.slice(-STDERR_TAIL_BYTES);
     });
@@ -81,7 +89,7 @@ export class CodexAppServerClient {
       }
     });
     this.child.on("error", (error) => {
-      this.failAll(
+      this.terminate(
         new CodexAppServerError(
           ReasonCode.CODEX_APP_SERVER_UNAVAILABLE,
           `codex app-server spawn failed: ${error.message}`
@@ -144,31 +152,35 @@ export class CodexAppServerClient {
     this.write(params === undefined ? { method } : { method, params });
   }
 
-  async close(): Promise<void> {
-    if (this.closed) return;
+  close(): Promise<void> {
+    return this.dispose(new CodexAppServerError(ReasonCode.CODEX_APP_SERVER_UNAVAILABLE, "codex app-server client closed"));
+  }
+
+  private terminate(error: CodexAppServerError): void { void this.dispose(error, true); }
+
+  private dispose(error: CodexAppServerError, immediate = false): Promise<void> {
+    if (this.closing) return this.closing;
     this.closed = true;
-    this.failAll(new CodexAppServerError(ReasonCode.CODEX_APP_SERVER_UNAVAILABLE, "codex app-server client closed"));
-    try {
-      this.child.stdin.end();
-    } catch {
-      // ignore
-    }
-    if (this.exited) return;
-    await new Promise<void>((resolve) => {
-      const timer = setTimeout(() => {
-        try {
-          this.child.kill();
-        } catch {
-          // ignore
-        }
-        resolve();
-      }, 800);
-      timer.unref?.();
-      this.child.once("exit", () => {
-        clearTimeout(timer);
-        resolve();
-      });
+    this.buf = "";
+    this.bufferBytes = 0;
+    this.stderrTail = "";
+    this.failAll(error);
+    this.closing = new Promise<void>((resolve) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const done = () => { clearTimeout(timer); resolve(); };
+      if (this.exited) { done(); return; }
+      this.child.once("exit", done);
+      timer = setTimeout(() => {
+        try { this.child.kill("SIGTERM"); } catch { /* already gone */ }
+        if (this.exited) { done(); return; }
+        timer = setTimeout(() => {
+          try { this.child.kill("SIGKILL"); } catch { /* already gone */ }
+          done();
+        }, 800);
+      }, immediate ? 0 : 800);
+      try { this.child.stdin.end(); } catch { /* continue bounded shutdown */ }
     });
+    return this.closing;
   }
 
   lastStderr(): string {
@@ -176,26 +188,31 @@ export class CodexAppServerClient {
   }
 
   private write(value: unknown): void {
-    if (!this.child.stdin.writable) {
+    if (this.closed || this.exited || !this.child.stdin.writable) {
       throw new CodexAppServerError(ReasonCode.CODEX_APP_SERVER_UNAVAILABLE, "codex app-server stdin is not writable");
     }
     this.child.stdin.write(`${JSON.stringify(value)}\n`);
   }
 
   private feed(chunk: string): void {
-    this.buf += chunk;
-    if (this.buf.length > MAX_BUFFER_BYTES) {
-      this.failAll(
-        new CodexAppServerError(ReasonCode.CODEX_PROTOCOL_ERROR, "codex app-server output exceeded 16 MiB")
-      );
-      return;
-    }
-    let index = this.buf.indexOf("\n");
-    while (index >= 0) {
-      const line = this.buf.slice(0, index).trim();
-      this.buf = this.buf.slice(index + 1);
+    if (this.closed) return;
+    let start = 0;
+    while (start < chunk.length && !this.closed) {
+      const end = chunk.indexOf("\n", start);
+      const part = chunk.slice(start, end < 0 ? undefined : end);
+      const bytes = Buffer.byteLength(part);
+      if (this.bufferBytes + bytes > MAX_BUFFER_BYTES) {
+        this.terminate(new CodexAppServerError(ReasonCode.CODEX_PROTOCOL_ERROR, "codex app-server frame exceeded 16 MiB"));
+        return;
+      }
+      this.buf += part;
+      this.bufferBytes += bytes;
+      if (end < 0) return;
+      const line = this.buf.trim();
+      this.buf = "";
+      this.bufferBytes = 0;
       if (line) this.handleLine(line);
-      index = this.buf.indexOf("\n");
+      start = end + 1;
     }
   }
 
@@ -204,7 +221,7 @@ export class CodexAppServerClient {
     try {
       message = JSON.parse(line);
     } catch {
-      this.failAll(new CodexAppServerError(ReasonCode.CODEX_PROTOCOL_ERROR, "codex app-server sent invalid JSON"));
+      this.terminate(new CodexAppServerError(ReasonCode.CODEX_PROTOCOL_ERROR, "codex app-server sent invalid JSON"));
       return;
     }
     if (!isRecord(message)) return;

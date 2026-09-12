@@ -2,8 +2,8 @@ import { setImmediate as yieldTurn } from "node:timers/promises";
 import fs from "node:fs";
 import path from "node:path";
 
-import { MAX_SEARCH_HITS, compileUserRegex } from "../protocol/index.js";
-import { atomicWriteFileAsync, atomicWriteFileSync, logsRoot } from "../security/index.js";
+import { cacheHit, cacheMiss, MAX_SEARCH_HITS, compileUserRegex, rpcTrace } from "../protocol/index.js";
+import { atomicWriteFileAsync, atomicWriteFileSync, ensurePrivateDir, logsRoot, restrictToCurrentUser } from "../security/index.js";
 
 export type OutputEvent = {
   seq: number;
@@ -116,7 +116,7 @@ export class OutputStore {
     this.maxMemBytes = Math.max(64, options.maxMemoryBytes ?? 32 * 1024 * 1024);
     this.maxSegmentBytes = Math.max(256, options.maxSegmentBytes ?? 4 * 1024 * 1024);
     this.writable = options.writable !== false;
-    fs.mkdirSync(this.logDir, { recursive: true });
+    ensurePrivateDir(this.logDir);
     this.index = loadOrRebuildIndex(this.logDir);
     this.oldestSeq = this.index.oldestSeq || 1;
     this.latestSeq = this.index.latestSeq || 0;
@@ -136,6 +136,7 @@ export class OutputStore {
   static open(terminalId: string, generation: number, maxMemoryBytes?: number): OutputStore | null {
     const dir = path.join(logsRoot(), terminalId, String(generation));
     if (!fs.existsSync(dir)) return null;
+    rpcTrace({ src: "output-store", kind: "open", terminalId, generation });
     return new OutputStore({ terminalId, generation, maxMemoryBytes, writable: false, hydrate: false });
   }
 
@@ -160,6 +161,7 @@ export class OutputStore {
   }
 
   read(options: ReadOptions): ReadSlice {
+    rpcTrace({ src: "output-store", kind: "read", fromSeq: options.fromSeq, maxBytes: options.maxBytes, maxLines: options.maxLines });
     let gap = options.fromSeq < this.oldestSeq;
     const start = gap ? this.oldestSeq : options.fromSeq;
     const events: OutputEvent[] = [];
@@ -215,7 +217,9 @@ export class OutputStore {
   }
 
   recentText(maxBytes: number): string {
+    rpcTrace({ src: "output-store", kind: "recentText", maxBytes });
     if (this.events.length) {
+      cacheHit("output.recentText");
       let total = 0;
       const parts: Buffer[] = [];
       for (let i = this.events.length - 1; i >= 0; i -= 1) {
@@ -226,6 +230,7 @@ export class OutputStore {
       }
       return decodeRecentTail(parts, maxBytes);
     }
+    cacheMiss("output.recentText");
     // Read-only stores skip hydration; walk segments from the end and, inside
     // each one, start at a sparse-index position near the tail so an 8 KiB
     // inspect does not parse a multi-megabyte segment from byte 0.
@@ -248,6 +253,7 @@ export class OutputStore {
   }
 
   async search(input: { query: string; regex?: boolean; fromSeq?: number; maxHits?: number; timeoutMs?: number }): Promise<Array<{ seq: number; ts: number; text: string }>> {
+    rpcTrace({ src: "output-store", kind: "search", queryBytes: Buffer.byteLength(input.query || ""), regex: Boolean(input.regex) });
     const maxHits = Math.max(1, Math.min(MAX_SEARCH_HITS, input.maxHits ?? 20));
     const regex = input.regex ? compileUserRegex(input.query) : null;
     const deadline = Date.now() + (input.timeoutMs ?? 5000);
@@ -283,6 +289,7 @@ export class OutputStore {
     let seq = start;
     let ts = 0;
     let offset = 0;
+    let carry = Buffer.alloc(0);
     const window = Math.max(64 * 1024, queryLength * 2);
     const overlap = Math.max(4096, queryLength);
     const seen = new Set<string>();
@@ -293,8 +300,12 @@ export class OutputStore {
       return { seq: nextSeq, ts: nextTs, text };
     };
     for (const event of this.iterateEvents(start)) {
-      if (!pending) { seq = event.seq; ts = event.ts; offset = 0; }
-      pending += event.bytes.toString("utf8");
+      if (!pending && !carry.length) { seq = event.seq; ts = event.ts; offset = 0; }
+      // Hold incomplete UTF-8 so a code point split across records still searches.
+      const buf = carry.length ? Buffer.concat([carry, event.bytes]) : event.bytes;
+      const split = utf8CompletePrefix(buf);
+      pending += buf.subarray(0, split).toString("utf8");
+      carry = split < buf.length ? Buffer.from(buf.subarray(split)) : Buffer.alloc(0);
       while (pending) {
         const end = pending.indexOf("\n");
         if (end >= 0 && end <= window) {
@@ -303,14 +314,18 @@ export class OutputStore {
           pending = pending.slice(end + 1); seq = event.seq; ts = event.ts;
           if (hit) yield hit;
         } else if (pending.length > window) {
-          const hit = emit(seq, ts, pending.slice(0, window), offset);
-          pending = pending.slice(window - overlap);
-          offset += window - overlap;
+          const cut = utf16SafeEnd(pending, window);
+          if (cut <= 0) break;
+          const hit = emit(seq, ts, pending.slice(0, cut), offset);
+          const keep = utf16SafeStart(pending, Math.max(0, cut - overlap));
+          pending = pending.slice(keep);
+          offset += keep;
           seq = event.seq; ts = event.ts;
           if (hit) yield hit;
         } else break;
       }
     }
+    if (carry.length) pending += carry.toString("utf8");
     if (pending) {
       const hit = emit(seq, ts, pending, offset);
       if (hit) yield hit;
@@ -556,7 +571,8 @@ export class OutputStore {
     const file = this.nextSegmentPath();
     // "w" truncates a possible empty orphan from a crash between creation and
     // index persist (records are only written after the index knows the segment).
-    const handle = await fs.promises.open(file, "w");
+    const handle = await fs.promises.open(file, "w", 0o600);
+    restrictToCurrentUser(file, "file");
     try {
       await handle.write(BIN_MAGIC, 0, BIN_MAGIC.length, 0);
     } catch (error) {
@@ -762,6 +778,7 @@ function segmentBytesOnDisk(dir: string): number {
 }
 
 export function diskUsageBytes(): { bytes: number; segments: number } {
+  rpcTrace({ src: "output-store", kind: "diskUsage" });
   let bytes = 0;
   let segments = 0;
   for (const dir of listLogDirs()) {
@@ -900,6 +917,35 @@ function decodeRecentTail(parts: Buffer[], maxBytes: number): string {
   // starts with a truncated UTF-8 sequence (and never exceeds maxBytes).
   while (start > 0 && start < buf.length && (buf[start]! & 0xc0) === 0x80) start += 1;
   return buf.subarray(start).toString("utf8");
+}
+
+/** Bytes at the start of `buf` that form complete UTF-8 sequences. */
+function utf8CompletePrefix(buf: Buffer): number {
+  if (!buf.length) return 0;
+  let i = buf.length;
+  while (i > 0 && (buf[i - 1]! & 0xc0) === 0x80) i -= 1;
+  if (i === 0) return 0;
+  const lead = buf[i - 1]!;
+  const needed = (lead & 0x80) === 0 ? 1
+    : (lead & 0xe0) === 0xc0 ? 2
+    : (lead & 0xf0) === 0xe0 ? 3
+    : (lead & 0xf8) === 0xf0 ? 4
+    : 1;
+  return buf.length - (i - 1) < needed ? i - 1 : buf.length;
+}
+
+function utf16SafeEnd(text: string, end: number): number {
+  if (end <= 0) return 0;
+  if (end >= text.length) return text.length;
+  const prev = text.charCodeAt(end - 1);
+  return prev >= 0xd800 && prev <= 0xdbff ? end - 1 : end;
+}
+
+function utf16SafeStart(text: string, start: number): number {
+  if (start <= 0) return 0;
+  if (start >= text.length) return text.length;
+  const next = text.charCodeAt(start);
+  return next >= 0xdc00 && next <= 0xdfff ? start + 1 : start;
 }
 
 function seqNearEnd(segment: SegmentMeta, neededPayload: number): number {

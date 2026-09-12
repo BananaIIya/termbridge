@@ -84,7 +84,7 @@ test("two clients keep independent cursors", async () => {
   assert.match(String(moreA.content || ""), /cursor-two/);
   assert.match(String(moreB.content || ""), /cursor-two/);
   await a.request("terminal.stop", { id, generation, force: true });
-  await a.request("terminal.delete", { id });
+  await a.request("terminal.delete", { generation: 1, id });
 });
 
 test("worktree list keeps trees separate and exposes other_worktrees", async (t) => {
@@ -130,8 +130,8 @@ test("worktree list keeps trees separate and exposes other_worktrees", async (t)
   assert.deepEqual((fromMain.terminals ?? []).map((row) => row.name), ["main"]);
   assert.ok((fromMain.other_worktrees ?? []).some((row) => row.name === "side"));
   assert.deepEqual((fromSide.terminals ?? []).map((row) => row.name), ["side"]);
-  await client.request("terminal.delete", { id: mainTerm.terminal!.id });
-  await client.request("terminal.delete", { id: sideTerm.terminal!.id });
+  await client.request("terminal.delete", { generation: 1, id: mainTerm.terminal!.id });
+  await client.request("terminal.delete", { generation: 1, id: sideTerm.terminal!.id });
 });
 
 test("path case variants resolve to the same project", async () => {
@@ -146,5 +146,5 @@ test("path case variants resolve to the same project", async () => {
   const listed = await client.request<{ terminals?: { name: string }[] }>("terminal.list", { project_root: flipped });
   assert.equal(listed.ok, true, listed.message);
   assert.ok((listed.terminals ?? []).some((row) => row.name === "casefold"));
-  await client.request("terminal.delete", { id: created.terminal!.id });
+  await client.request("terminal.delete", { generation: 1, id: created.terminal!.id });
 });

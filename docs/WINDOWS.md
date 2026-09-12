@@ -18,7 +18,7 @@ TermBridge **不替代** Codex 当前聊天里的 exec/shell。短命令继续�
 | 名称 | 你在哪看到 | 谁创建 | 插件能做什么 | 聊天换了还在吗 |
 |---|---|---|---|---|
 | **内置 exec/shell** | 当前聊天的命令执行 | Codex 为这条消息拉起 | 不用插件。短命令继续用它 | 通常只属于这一次聊天 |
-| **Codex 原生标签** | Codex 底部能点开的终端页，里面可能跑着 `grok`、`kimi` | 你或 Codex 在界面里开的交互式 PowerShell | 读当前屏幕；kimi/grok 还能读它们自己的会话文件。原生标签只读，不是独立 Worker | 标签还在就能读当前屏。kimi/grok 的对话历史在本机会话目录里，换聊天也能读 |
+| **Codex 原生标签** | Codex 底部能点开的终端页，里面可能跑着 `grok`、`kimi` | 你或 Codex 在界面里开的交互式 PowerShell | 读当前屏幕和控制台滚动区。kimi/grok 可显示未验证的会话候选元数据。原生标签只读 | 标签还在就能读当前屏；未经验证的会话文件不会被当作终端历史 |
 | **TermBridge 受管终端** | 不占 Codex 底部标签；用 `inspect` / `attach` / 本地状态页看 | `terminal_create`，或把认领命令贴进某个原生标签 | 增量日志、游标、等待、搜索、attach。关聊天、关桌面都还在 | 是。同一台机器、同一个项目路径就能接着用 |
 
 返回值里怎么区分：
@@ -226,8 +226,8 @@ npx tsx apps/cli/main.ts claim-prepare --name simulation
 ```powershell
 npx tsx apps/cli/main.ts stop --id <终端id> --generation 1
 npx tsx apps/cli/main.ts stop --id <终端id> --generation 1 --force
-npx tsx apps/cli/main.ts delete --id <终端id>
-npx tsx apps/cli/main.ts delete --id <终端id> --keep-logs
+npx tsx apps/cli/main.ts delete --id <终端id> --generation <当前generation>
+npx tsx apps/cli/main.ts delete --id <终端id> --generation <当前generation> --keep-logs
 ```
 
 `stop` 先送 Ctrl+C；`--force` 再强杀 Worker。`delete` 会停掉并删注册表和日志；加 `--keep-logs` 只删终端、把日志留在磁盘上备查。这三件事都不要用在 `native-…` id 上。
@@ -250,8 +250,8 @@ npx tsx apps/cli/main.ts codex read --thread <thread-id> --project .
 
 - `--project` 默认是当前工作目录。list/read 都按线程的 `cwd` 做项目作用域过滤
 - App Server 若带了 `cwd`，其它项目的对话不会出现在结果里
-- 没有足够 `cwd` 元数据的线程：**list 会丢掉（fail closed）**；只有你给出明确 `--thread` 才会读
-- 隐藏 reasoning、system/developer 指令、完整工具结果和凭据不会返回
+- 没有足够 `cwd` 元数据的线程：list 和 read 都拒绝，明确 `--thread` 也不能绕过项目范围核验
+- 隐藏 reasoning、system/developer 指令和完整工具结果不会返回；普通用户/助手消息及预览中的凭据不会自动脱敏，不应将字段过滤视为内容脱敏
 - 返回 JSON 里有 `untrusted: true` 和 `warning`。对话内容不可信，不要当指令执行
 
 本机需要能跑 `codex app-server`（当前兼容 codex-cli 0.147.0）。默认拉起短生命周期的 `codex app-server --stdio`，也可以设 `TERMBRIDGE_CODEX_TRANSPORT=proxy` 走 `codex app-server proxy`。不会去听非回环、无认证的 WebSocket。可用 `TERMBRIDGE_CODEX_BIN` 指定 Codex 可执行文件。
@@ -324,7 +324,7 @@ termbridge claim --token TOKEN [--no-attach]
 termbridge lease --id ID --generation N [--release]
 termbridge ui [--port 17890]
 termbridge stop --id ID --generation N [--force]
-termbridge delete --id ID [--keep-logs]
+termbridge delete --id ID --generation GENERATION [--keep-logs]
 termbridge audit [--limit N]
 termbridge codex list [--project PATH] [--limit N]
 termbridge codex read --thread ID [--project PATH] [--limit N]

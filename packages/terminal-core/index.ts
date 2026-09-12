@@ -146,20 +146,24 @@ export function spawnManagedPty(options: SpawnTerminalOptions): { pty: IPty; lau
     } else if (!env.LANG) {
       env.LANG = env.LC_ALL || env.LC_CTYPE || utf8Locale;
     }
-    process.umask(0o022);
   }
-  const instance = pty.spawn(launch.executable, launch.args, {
-    name: "xterm-256color",
-    cols: options.cols,
-    rows: options.rows,
-    cwd: options.cwd,
-    env,
-    ...(process.platform === "win32" ? { useConpty: true, useConptyDll: conptyDllAvailable() } : {})
-  });
-  const initialCommandReady = process.platform !== "win32" && options.initialCommand
-    ? queueInitialCommand(instance)
-    : Promise.resolve();
-  return { pty: instance, launch, initialCommandReady };
+  const previousUmask = process.platform !== "win32" ? process.umask(0o022) : null;
+  try {
+    const instance = pty.spawn(launch.executable, launch.args, {
+      name: "xterm-256color",
+      cols: options.cols,
+      rows: options.rows,
+      cwd: options.cwd,
+      env,
+      ...(process.platform === "win32" ? { useConpty: true, useConptyDll: conptyDllAvailable() } : {})
+    });
+    const initialCommandReady = process.platform !== "win32" && options.initialCommand
+      ? queueInitialCommand(instance)
+      : Promise.resolve();
+    return { pty: instance, launch, initialCommandReady };
+  } finally {
+    if (previousUmask !== null) process.umask(previousUmask);
+  }
 }
 
 const MANAGED_ENV_DENY = /^(TERM_PROGRAM|TERM_SESSION_ID|ITERM_|TMUX|STY|ZDOTDIR|VSCODE_|CURSOR_|GIT_ASKPASS|XPC_|VIRTUAL_ENV|CONDA_|__CFBundleIdentifier)(=|$)/;

@@ -101,5 +101,5 @@ test("attach streams output, resize is recorded, detach leaves an audit trail", 
   assert.ok(actions.includes("resize"));
   assert.ok(actions.includes("detach"));
   await client.request("terminal.stop", { id, generation, force: true });
-  await client.request("terminal.delete", { id });
+  await client.request("terminal.delete", { generation: 1, id });
 });

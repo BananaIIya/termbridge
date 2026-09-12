@@ -4,7 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { repoRootFromHere } from "../../packages/ipc-client/index.js";
-import { ensureStateDirs, processExists, readWorkerMeta, workerLogPath, workerPipeName, type WorkerMeta } from "../../packages/security/index.js";
+import { atomicWriteFileSync, ensureStateDirs, processExists, readWorkerMeta, workerLogPath, workerPipeName, workersDir, type WorkerMeta } from "../../packages/security/index.js";
 import { killProcessTreeIfStarted } from "../../packages/process-control/index.js";
 import { WorkerClient } from "./worker-client.js";
 
@@ -46,12 +46,29 @@ export function spawnWorkerProcess(input: SpawnWorkerInput): SpawnedWorker {
   let stdio: "ignore" | Array<"ignore" | number> = "ignore";
   let logFd: number | null = null;
   try {
-    logFd = fs.openSync(workerLogPath(input.id), "a");
+    logFd = fs.openSync(workerLogPath(input.id), "a", 0o600);
+    try {
+      fs.chmodSync(workerLogPath(input.id), 0o600);
+    } catch {
+      // ignore
+    }
     stdio = ["ignore", logFd, logFd];
   } catch {
     stdio = "ignore";
     logFd = null;
   }
+  // Command text and extra env never go in the worker's process environment:
+  // `ps -E` on macOS would otherwise show the initial command for the worker's
+  // whole lifetime. The boot file is 0600 and the worker unlinks it on start.
+  const boot = {
+    command: input.command ?? "",
+    cwd: input.cwd,
+    cols: input.cols,
+    rows: input.rows,
+    keepAwake: Boolean(input.keepAwake),
+    env: input.env ?? null
+  };
+  atomicWriteFileSync(path.join(workersDir(), `${input.id}.boot.json`), `${JSON.stringify(boot)}\n`);
   const child = spawn(process.execPath, launchArgs(entry), {
     detached: true,
     stdio,
@@ -64,9 +81,7 @@ export function spawnWorkerProcess(input: SpawnWorkerInput): SpawnedWorker {
       TERMBRIDGE_CWD: input.cwd,
       TERMBRIDGE_COLS: String(input.cols),
       TERMBRIDGE_ROWS: String(input.rows),
-      TERMBRIDGE_COMMAND: input.command ?? "",
-      TERMBRIDGE_KEEP_AWAKE: input.keepAwake ? "1" : "",
-      TERMBRIDGE_EXTRA_ENV: input.env ? JSON.stringify(input.env) : ""
+      TERMBRIDGE_KEEP_AWAKE: input.keepAwake ? "1" : ""
     }
   });
   // spawn failures surface asynchronously; without a listener the error event would

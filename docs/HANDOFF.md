@@ -1,0 +1,69 @@
+# TermBridge 交接
+
+macOS 单机常驻服务：daemon + 每终端一个 worker/PTY + CLI + MCP。Windows 行为见 [WINDOWS.md](WINDOWS.md)，本文件只覆盖 Mac。
+
+## 启动
+
+仓库直接跑（不写用户 LaunchAgent）：
+
+```sh
+npm ci
+npm run build
+node dist/apps/cli/main.js daemon start
+node dist/apps/cli/main.js doctor --project .
+```
+
+安装登录自启动、PATH 入口、Codex/Grok MCP：`node dist/apps/cli/main.js install`。细节见 [INSTALL.md](INSTALL.md)。
+
+隔离实例：每次调用都设同一 `TERMBRIDGE_HOME`。非默认 HOME 使用 `io.termbridge.daemon.home-<12hex>` plist，**不会**改写生产 `io.termbridge.daemon`。
+
+需要 Node **>=22.13.0**（`package.json` `engines.node`）。当前建议 24 LTS 或本机已装的 26。架构必须与 `node-pty` 预编译包一致。
+
+## 配置项（`TERMBRIDGE_HOME/config.json`）
+
+未写文件时用内置默认。热更新：`max_total` / `allowed_shells` / `allowed_roots` / retention 配额在 2s mtime 缓存后生效。活 worker 的日志配额在下一次 prune（写入后或 60s）重读。
+
+| 键 | 默认 | 含义 |
+|---|---|---|
+| `daemon.autostart` | true | CLI 在 daemon 不在时是否拉起 |
+| `daemon.start_mode` | `launch_agent` | macOS 登录服务；隔离 HOME 用带 hash 的 label |
+| `retention.max_memory_mb_per_terminal` | 4 | 每终端内存日志尾 |
+| `retention.max_disk_mb_total` | 200 | 全部 tblog 预算（MiB），上限 1TiB |
+| `retention.max_age_days` | 2 | 非当前分段的最长保留天数，最小 1 |
+| `security.allowed_roots` | `[]` | 空=不限制项目根；非空则 `project_root` 必须在列表内 |
+| `security.allowed_shells` | `zsh`, `bash` | 空列表会拒绝 create |
+| `terminal.max_total` | 24 | 同时存活的受管终端数，钳位 1–1024 |
+| `terminal.default_cols` / `default_rows` | 120 / 40 | create 默认尺寸，cols 20–400，rows 5–120 |
+| `terminal.scrollback_lines` | 1000 | 屏幕模型滚动区 |
+| `terminal.checkpoint_interval_ms` | 2000 | 屏幕检查点最短间隔 |
+
+环境变量：`TERMBRIDGE_HOME`、`TERMBRIDGE_SHELL`、`TERMBRIDGE_ZDOTDIR`、`TERMBRIDGE_DISABLE_NATIVE`、`TERMBRIDGE_KEEP_AWAKE`、`TERMBRIDGE_CODEX_BIN`。安装进 LaunchAgent 的环境以 **install 当时** 为准。
+
+## 部署 / 更新 / 回退
+
+- **部署：** `npm ci && npm run build && node dist/apps/cli/main.js install`。install 会备份它将改写的用户文件到 `install-backups/`。
+- **更新：** 再 build + install。daemon 随 LaunchAgent 拉起新 `dist`；**已经在跑的 worker 不会换代码**，要对着那些终端 `stop --force` 再 create。
+- **回退：** 检出旧 tree，再 `npm ci && npm run build && install`。不要只换 daemon 而留下新协议的 worker。`uninstall` 可还原 install 改过且用户未再编辑的文件。失败的 install 会从 `install-backups/` 把字节和权限写回。
+- **不要** `launchctl unload` 生产 label 来测隔离实例。
+
+## 备份与恢复
+
+不可再生：`state/terminals.db`（及 wal/shm）、`state/logs/**`、`state/commands/**`、`auth.token`、改过的 `config.json`。可再生：socket、`daemon.pid`、`state/workers/*`。checkpoint 对 EXITED inspect 的可见窗有用，tblog 能补历史。
+
+产品没有 `backup`/`restore` 子命令。`history export` 只导出一代文本/HTML。
+
+推荐：停 daemon 后复制整棵 `TERMBRIDGE_HOME` 到另一块盘。Time Machine 现在备份 `state/`（只排除 `state/workers/`）。**已经装过旧版的用户**需要重新 `install` 或执行 `tmutil removeexclusion "$HOME/Library/Application Support/TermBridge/state"`，否则整棵 `state/` 仍可能被排除。
+
+## 已知限制
+
+- 单机、单用户、Node 每终端一个进程。默认 24 终端大约 **~75MB RSS × N** 的 worker 内存。
+- 每条 IPC 连接最多 **32** 个 in-flight；超额 `RESOURCE_EXHAUSTED`，不排队。多客户端可叠加。
+- 超过 `max_total` → `TERMINAL_LIMIT`。`daemon stop` **不杀 worker**，再 start 会 re-adopt，仍占名额。若 **60s** 内没有 daemon 再连上（`TERMBRIDGE_WORKER_ORPHAN_MS`），Worker 会自己停 PTY 并退出，避免 PPID=1 的 ~70MB 孤儿；数秒级重启不受影响。
+- 活日志由该 worker 按 `max_disk_mb_total/max_total` 回收；daemon sweep 不删活目录。
+- 磁盘/句柄耗尽应报 `RESOURCE_EXHAUSTED` 或 `command_integration.last_error`，已有 tblog 应保留。
+- Worker 收到 **SIGTERM** 会先把内存里未落盘的输出刷完再退，写 `exit.json`，registry 记 **EXITED**（`termination_reason=shutdown`），**不是 LOST**。模拟崩溃或强杀请用 **SIGKILL**（handler 跑不到）。依赖「对 worker 发 SIGTERM = 崩溃/LOST」的脚本和运维习惯要改。`killProcessTree` 仍是先 SIGTERM 再 SIGKILL，那是停进程组，不是崩溃语义。
+- Mac 不捕获 Codex 原生标签屏幕。`keep_awake` 只挡空闲睡眠，不挡合盖。
+- IPC `PROTOCOL_VERSION = 1`；advertised ≠ 1 会 `PROTOCOL_MISMATCH`。
+- 写租约 15s；冲突 `CONTROL_CONFLICT`。
+
+故障码与日志位置见 [TROUBLESHOOTING.md](TROUBLESHOOTING.md)。安全边界见 [SECURITY.md](SECURITY.md)。

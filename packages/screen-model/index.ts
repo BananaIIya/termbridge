@@ -1,6 +1,7 @@
 import { createRequire } from "node:module";
 
 import type { ScreenSnapshot } from "../protocol/index.js";
+import { cacheHit, cacheMiss } from "../protocol/cache-stats.js";
 
 export const XTERM_SCROLLBACK = 1000;
 export const SNAPSHOT_SCROLLBACK_LINES = 500;
@@ -224,8 +225,21 @@ export class ScreenModel {
 
   snapshot(): ScreenSnapshot {
     if (this.term) {
-      if (this.parsedVersion < this.version) return this.cached ?? this.emptySnapshot();
-      this.cached = this.stamp(snapshotHeadless(this.term, this.snapshotVersion()));
+      if (this.parsedVersion < this.version) {
+        cacheHit("screen.snapshot");
+        return this.cached ?? this.emptySnapshot();
+      }
+      const version = this.snapshotVersion();
+      if (
+        this.cached &&
+        this.cached.version === version &&
+        Number((this.cached as { dropped_bytes?: number }).dropped_bytes ?? 0) === this.droppedBytes
+      ) {
+        cacheHit("screen.snapshot");
+        return this.cached;
+      }
+      cacheMiss("screen.snapshot");
+      this.cached = this.stamp(snapshotHeadless(this.term, version));
       return this.cached;
     }
     const visible = this.fallback.slice(-this.rows);

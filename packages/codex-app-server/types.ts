@@ -37,6 +37,7 @@ export type CodexThreadSummary = {
   status: string | null;
   model_provider: string | null;
   git: { branch: string | null; sha: string | null } | null;
+  metadata_truncated?: boolean;
 };
 
 export type CodexVisibleMessage = {
@@ -60,6 +61,10 @@ export type CodexListResult = ToolResult<{
   threads: CodexThreadSummary[];
   truncated: boolean;
   scanned_without_cwd_filter: boolean;
+  pagination_exhausted?: boolean;
+  next_cursor?: string | null;
+  partial?: boolean;
+  pagination_error?: string | null;
 }>;
 
 export type CodexReadResult = ToolResult<{
@@ -70,6 +75,11 @@ export type CodexReadResult = ToolResult<{
   omitted: CodexOmittedCounts;
   truncated: boolean;
   explicit_thread_id: boolean;
+  pagination_exhausted?: boolean;
+  next_turn_cursor?: string | null;
+  next_message_cursor?: string | null;
+  partial?: boolean;
+  pagination_error?: string | null;
 }>;
 
 export class CodexAppServerError extends Error {

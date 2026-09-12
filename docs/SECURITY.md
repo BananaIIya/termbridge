@@ -17,6 +17,10 @@
 - Native Codex screen capture is a Windows-only feature. macOS uses TermBridge-owned PTYs; claim creates a nested shell and imports no earlier output.
 
 - Native terminal project scope requires a known cwd inside the requested project. Screen text and launch-command text do not authorize access. Transcript lookup additionally requires a trusted project root and an exact session cwd match.
+- Codex thread scope requires a known cwd equal to or below the project root. An explicit thread ID does not bypass this check; ancestor workspaces and sibling worktrees are outside scope. Automatic native transcript lookup returns no match when multiple sessions share the cwd. A unique cwd match is exposed only as unverified candidate metadata; its conversation body does not replace native output or participate in native search.
+- Delete requires the generation returned by inspect. The generation check and deletion are serialized with recreation of that terminal.
+- An invalid existing configuration retains the last valid configuration; without one, loading fails. `doctor` and diagnostics expose configuration errors. Configuration changes are reloaded on use.
+- Installation backs up owned files before mutation and restores them on failure. Uninstall restores unchanged owned files and retains user edits. Ambiguous TOML edits fail before changing unrelated settings. Backups remain under the state directory's `install-backups` folder.
 - `security.allowed_shells` restricts shell selection. `allowed_roots` checks initial project/cwd only; it is not a filesystem sandbox after a shell starts.
 - User regular expressions run in a terminable worker thread with a 100 ms execution budget per match. Syntax and source-length validation still apply.
 - The local status page checks Host, Origin and browser fetch context in addition to the loopback bind address.

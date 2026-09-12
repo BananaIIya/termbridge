@@ -9,8 +9,11 @@ import {
   clampReadBytes,
   clampReadLines,
   clampSearchHits,
+  cacheEnabled,
+  cacheStatsSnapshot,
   encodeFrame,
   FrameParser,
+  invalidInputText,
   ReasonCode,
   RpcErrorCode,
   stripAnsi,
@@ -20,14 +23,16 @@ import {
   type JsonRpcResponse
 } from "../../packages/protocol/index.js";
 import { writeScreenCheckpoint } from "../../packages/screen-model/checkpoint.js";
-import { ScreenModel } from "../../packages/screen-model/index.js";
+import { ScreenModel, SNAPSHOT_SCROLLBACK_LINES } from "../../packages/screen-model/index.js";
 import {
   execFileHidden,
   listWorkerMetas,
   loadConfig,
   prepareSocketDirectory,
   processExists,
+  currentAuthToken,
   readOrCreateToken,
+  workersDir,
   removeWorkerMeta,
   tokensEqual,
   workerPipeName,
@@ -50,11 +55,34 @@ import { OutputPump } from "./output-pump.js";
 
 const id = process.env.TERMBRIDGE_WORKER_ID || "";
 const generation = Number(process.env.TERMBRIDGE_GENERATION || "1");
-const cwd = process.env.TERMBRIDGE_CWD || process.cwd();
-const cols = Number(process.env.TERMBRIDGE_COLS || "120");
-const rows = Number(process.env.TERMBRIDGE_ROWS || "40");
-const initialCommand = process.env.TERMBRIDGE_COMMAND || "";
-const token = readOrCreateToken();
+type WorkerBoot = {
+  command?: string;
+  cwd?: string;
+  cols?: number;
+  rows?: number;
+  keepAwake?: boolean;
+  env?: Record<string, string> | null;
+};
+const bootPath = path.join(workersDir(), `${id}.boot.json`);
+let boot: WorkerBoot = {};
+try {
+  boot = JSON.parse(fs.readFileSync(bootPath, "utf8")) as WorkerBoot;
+} catch {
+  boot = {};
+}
+try {
+  fs.rmSync(bootPath, { force: true });
+} catch {
+  // ignore
+}
+const cwd = boot.cwd || process.env.TERMBRIDGE_CWD || process.cwd();
+const cols = Number(boot.cols ?? process.env.TERMBRIDGE_COLS ?? "120");
+const rows = Number(boot.rows ?? process.env.TERMBRIDGE_ROWS ?? "40");
+const initialCommand = boot.command || process.env.TERMBRIDGE_COMMAND || "";
+delete process.env.TERMBRIDGE_COMMAND;
+delete process.env.TERMBRIDGE_EXTRA_ENV;
+readOrCreateToken();
+if (process.platform !== "win32") process.umask(0o077);
 const config = loadConfig();
 const workerStartedAt = processStartTime(process.pid);
 let processDegraded = false;
@@ -64,14 +92,12 @@ if (!id) {
   process.exit(2);
 }
 
-if (process.env.TERMBRIDGE_HOME) {
-  const homeCheck = setInterval(() => {
-    if (!fs.existsSync(process.env.TERMBRIDGE_HOME!)) {
-      process.stderr.write("worker home directory is gone; exiting\n");
-      process.exit(0);
-    }
-  }, 30_000);
-  homeCheck.unref();
+/** Default 60s: long enough for daemon restart/re-adopt, short enough that a
+ *  killed test daemon cannot pin ~70MB workers forever. 0/invalid → default. */
+function orphanGraceMs(): number {
+  const raw = Number(process.env.TERMBRIDGE_WORKER_ORPHAN_MS);
+  if (Number.isFinite(raw) && raw >= 250) return Math.min(Math.floor(raw), 86_400_000);
+  return 60_000;
 }
 
 process.on("uncaughtException", (error) => {
@@ -93,9 +119,13 @@ process.on("unhandledRejection", (error) => {
 });
 
 const jobHolder = await startKillJobHolder(process.pid);
+if (process.platform === "win32" && !jobHolder) {
+  process.stderr.write("Worker could not establish Job Object protection; refusing to start the PTY.\n");
+  process.exit(2);
+}
 // caffeinate -w still self-releases when this worker exits. The pid is tracked
 // so a later set_keep_awake can drop the assertion without killing the worker.
-let sleepAssertionPid = process.env.TERMBRIDGE_KEEP_AWAKE === "1" ? holdIdleSleepAssertion(process.pid) : undefined;
+let sleepAssertionPid = (boot.keepAwake || process.env.TERMBRIDGE_KEEP_AWAKE === "1") ? holdIdleSleepAssertion(process.pid) : undefined;
 
 function keepAwakeActive(): boolean {
   if (sleepAssertionPid === undefined) return false;
@@ -141,15 +171,27 @@ function stopPty(): void {
     // already exited
   }
 }
+function liveLogRetention(): { maxDiskBytes: number; maxAgeMs: number } {
+  // Re-read on every prune so a hot-reloaded max_disk / max_total / max_age
+  // applies to an already-running worker. Spawn-time copies left live logs
+  // unbounded until restart; daemon sweep cannot delete live worker dirs.
+  return {
+    get maxDiskBytes() {
+      const latest = loadConfig();
+      const share = Math.max(1, latest.terminal.max_total);
+      return latest.retention.max_disk_mb_total * 1024 * 1024 / share;
+    },
+    get maxAgeMs() {
+      return loadConfig().retention.max_age_days * 24 * 60 * 60 * 1000;
+    }
+  };
+}
 const store = new OutputStore({
   terminalId: id,
   generation,
   maxMemoryBytes: config.retention.max_memory_mb_per_terminal * 1024 * 1024,
   maxSegmentBytes: Math.max(256, Math.min(4 * 1024 * 1024, config.retention.max_disk_mb_total * 1024 * 1024 / config.terminal.max_total / 4)),
-  retention: {
-    maxDiskBytes: config.retention.max_disk_mb_total * 1024 * 1024 / config.terminal.max_total,
-    maxAgeMs: config.retention.max_age_days * 24 * 60 * 60 * 1000
-  }
+  retention: liveLogRetention()
 });
 const screen = new ScreenModel(cols, rows, config.terminal.scrollback_lines);
 const retentionTimer = setInterval(() => { void store.sweepRetained().catch(() => {}); }, 60000);
@@ -158,6 +200,8 @@ retentionTimer.unref();
 // gets the tiny coalesced terminal.seq notifications either way.
 const bodySubscribers = new Set<net.Socket>();
 const clients = new Set<net.Socket>();
+let lastDaemonSeenAt = Date.now();
+let abandoningOrphan = false;
 let exited: { code: number | null } | null = null;
 let requestedTermination: "force_stop" | "shutdown" | undefined;
 const SEQ_NOTE_MS = 200;
@@ -269,7 +313,6 @@ const pump = new OutputPump({
     noteSeq();
   }
 });
-const flushOutput = () => pump.flushWithin(200);
 const runs = new CommandRunner(id, generation, resolveShell().kind, {
   write: (text) => { cancelPendingInterrupt(); sendSubmit(requireSpawned().pty, text); },
   seq: () => store.durableSeq,
@@ -378,6 +421,9 @@ function requireSpawned(): Spawned {
 
 function applySend(params: Record<string, unknown>): { ok: boolean; code?: string; message: string } {
   if (exited) return { ok: false, code: ReasonCode.TERMINAL_EXITED, message: "Worker shell has exited" };
+  const text = String(params.text ?? "");
+  const invalid = invalidInputText(text, { allowEmpty: Boolean(params.submit) });
+  if (invalid) return { ok: false, code: ReasonCode.INVALID_ARGUMENT, message: invalid };
   if (!acceptsSend) {
     queuedSends.push(params);
     return { ok: true, message: "Input queued until the shell is ready" };
@@ -385,7 +431,6 @@ function applySend(params: Record<string, unknown>): { ok: boolean; code?: strin
   const live = requireSpawned();
   cancelPendingInterrupt();
   runs.input();
-  const text = String(params.text ?? "");
   if (params.submit) sendSubmit(live.pty, text);
   else live.pty.write(text);
   return { ok: true, message: "Input written" };
@@ -439,8 +484,8 @@ async function finalizeExit(code: number | null, options: { announce?: boolean; 
   const announce = options.announce ?? !externalTeardown;
   exited = { code };
   cancelCheckpointTimer();
-  try { spawned?.pty.resume(); } catch { /* ignore */ }
-  await flushOutput();
+  try { spawned?.pty.pause(); } catch { /* ignore */ }
+  await pump.flushUntilIdle(2500);
   // The exit path is the last chance to report the true final seq; bypass the
   // throttle so the daemon registry is not left behind by up to SEQ_NOTE_MS.
   flushSeqNote();
@@ -450,7 +495,9 @@ async function finalizeExit(code: number | null, options: { announce?: boolean; 
     // ignore
   }
   pump.close();
-  if (pump.pendingBytes) process.stderr.write(`worker exited with ${pump.pendingBytes} unpersisted output bytes (storage unavailable)\n`);
+  if (pump.pendingBytes) {
+    process.stderr.write(`worker exited with ${pump.pendingBytes} unpersisted output bytes (${pump.lastError || "flush budget exhausted"})\n`);
+  }
   await Promise.race([store.closeAsync().catch(() => {}), new Promise((resolve) => setTimeout(resolve, 500))]);
   try { runs.close(code, externalTeardown || Boolean(requestedTermination)); } catch { /* exit must still be announced if storage is down */ }
   const completion: TerminalExit = {
@@ -470,6 +517,7 @@ async function finalizeExit(code: number | null, options: { announce?: boolean; 
     output_complete: completion.output_complete,
     unpersisted_bytes: completion.unpersisted_bytes,
     dropped_bytes: pump.droppedBytes,
+    store_error: pump.lastError,
     degraded: processDegraded,
     uptime_ms: workerStartedAt ? Date.now() - workerStartedAt : null
   });
@@ -525,12 +573,21 @@ async function reply(req: JsonRpcRequest): Promise<unknown> {
         keep_awake: keepAwakeActive(),
         command_runs: true,
         degraded: processDegraded,
-        exited
+        exited,
+        ...(cacheEnabled() ? { cache: cacheStatsSnapshot() } : {})
       };
     case "inspect": {
       await pump.flushWithin(5);
       const snapshot = params.wait_for_screen ? await screen.snapshotReady() : await screen.snapshotWithin(5);
       const droppedBytes = screen.stats().droppedBytes;
+      const recent = store.recentText(8 * 1024);
+      const scrollLimit = params.scrollback_lines === undefined || params.scrollback_lines === null
+        ? snapshot.scrollback.length
+        : Math.max(0, Math.min(SNAPSHOT_SCROLLBACK_LINES, Math.floor(Number(params.scrollback_lines))));
+      const screenOut = !Number.isFinite(scrollLimit) || scrollLimit >= snapshot.scrollback.length
+        ? snapshot
+        : { ...snapshot, scrollback: scrollLimit === 0 ? [] : snapshot.scrollback.slice(-scrollLimit) };
+      const includeAnsi = params.include_recent_ansi !== false;
       return {
         ok: true,
         pid: requireSpawned().pty.pid,
@@ -545,16 +602,17 @@ async function reply(req: JsonRpcRequest): Promise<unknown> {
         oldest_seq: store.oldestSeq,
         encoding: requireSpawned().launch.encoding,
         shell: requireSpawned().launch.kind,
-        screen: snapshot,
+        screen: screenOut,
         screen_seq: snapshot.version,
         dropped_bytes: droppedBytes,
         screen_stale: snapshot.version < store.durableSeq || droppedBytes > 0,
-        recent_output: store.recentText(8 * 1024),
-        recent_output_plain: stripAnsi(store.recentText(8 * 1024)),
+        ...(includeAnsi ? { recent_output: recent } : {}),
+        recent_output_plain: stripAnsi(recent),
         command_integration: runs.snapshot(),
         last_output_at: store.lastEventTs(),
         keep_awake: keepAwakeActive(),
-        exited
+        exited,
+        ...(cacheEnabled() ? { cache: cacheStatsSnapshot() } : {})
       };
     }
     case "run": {
@@ -604,6 +662,7 @@ async function reply(req: JsonRpcRequest): Promise<unknown> {
     }
     case "stop": {
       cancelPendingInterrupt();
+      if (!params.force) runs.noteSoftStop();
       if (!params.force && spawned) {
         // A soft stop that does not bring the prompt back has been intermittent
         // and never caught in the act. Sample the state that tells the causes
@@ -667,6 +726,7 @@ const server = net.createServer((socket) => {
   socket.on("close", () => {
     clients.delete(socket);
     bodySubscribers.delete(socket);
+    if (clients.size === 0) lastDaemonSeenAt = Date.now();
   });
   socket.on("data", (chunk) => {
     let messages: unknown[];
@@ -678,7 +738,7 @@ const server = net.createServer((socket) => {
     }
     for (const message of messages) {
       const req = message as JsonRpcRequest;
-      if (!req || req.jsonrpc !== "2.0" || typeof req.auth !== "string" || !tokensEqual(req.auth, token)) {
+      if (!req || req.jsonrpc !== "2.0" || typeof req.auth !== "string" || !tokensEqual(req.auth, currentAuthToken())) {
         if (req?.id !== undefined) {
           socket.write(
             encodeFrame({
@@ -691,10 +751,12 @@ const server = net.createServer((socket) => {
         continue;
       }
       clients.add(socket);
+      lastDaemonSeenAt = Date.now();
       if (req.method === "subscribe") bodySubscribers.add(socket);
       if (req.method === "unsubscribe") bodySubscribers.delete(socket);
       if (req.id === undefined) {
         if (req.method === "send") applySend(req.params ?? {});
+        if (req.method === "unsubscribe") bodySubscribers.delete(socket);
         continue;
       }
       void reply(req)
@@ -703,11 +765,17 @@ const server = net.createServer((socket) => {
         })
         .catch((error: unknown) => {
           if (!socket.destroyed) {
+            const message = error instanceof Error ? error.message : String(error);
+            const exhausted = /EMFILE|ENFILE|ENOSPC|ENOMEM|too many open files/i.test(message);
             socket.write(
               encodeFrame({
                 jsonrpc: "2.0",
                 id: req.id,
-                error: { code: RpcErrorCode.INTERNAL, message: error instanceof Error ? error.message : String(error) }
+                error: {
+                  code: RpcErrorCode.INTERNAL,
+                  message,
+                  data: { code: exhausted ? ReasonCode.RESOURCE_EXHAUSTED : ReasonCode.INVALID_ARGUMENT }
+                }
               } satisfies JsonRpcResponse)
             );
           }
@@ -837,8 +905,13 @@ if (process.platform !== "win32") {
   listenOwned = true;
 }
 
-const extraEnv = process.env.TERMBRIDGE_EXTRA_ENV ? JSON.parse(process.env.TERMBRIDGE_EXTRA_ENV) as NodeJS.ProcessEnv : undefined;
-spawned = spawnManagedPty({ cwd, cols, rows, env: extraEnv, initialCommand: `${runs.bootstrap}\n${initialCommand}` });
+const extraEnv = boot.env ?? (process.env.TERMBRIDGE_EXTRA_ENV ? JSON.parse(process.env.TERMBRIDGE_EXTRA_ENV) as NodeJS.ProcessEnv : undefined);
+try {
+  spawned = spawnManagedPty({ cwd, cols, rows, env: extraEnv, initialCommand: `${runs.bootstrap}\n${initialCommand}` });
+} catch (error) {
+  process.stderr.write(`worker pty spawn failed: ${error instanceof Error ? error.message : String(error)}\n`);
+  process.exit(2);
+}
 ptyStartedAt = processStartTime(spawned.pty.pid);
 attachPty(spawned);
 void spawned.initialCommandReady.then(flushQueuedSends);
@@ -855,17 +928,53 @@ writeWorkerMeta({
 });
 void sweepDeadWorkerSockets().catch(() => {});
 
+function startOrphanWatch(): void {
+  const grace = orphanGraceMs();
+  const tick = Math.min(2_000, Math.max(250, Math.floor(grace / 4)));
+  const timer = setInterval(() => {
+    const home = process.env.TERMBRIDGE_HOME;
+    if (home && !fs.existsSync(home)) {
+      void abandonOrphan("home_gone");
+      return;
+    }
+    if (clients.size > 0) return;
+    if (Date.now() - lastDaemonSeenAt < grace) return;
+    void abandonOrphan("orphan_timeout");
+  }, tick);
+  timer.unref();
+}
+
+async function abandonOrphan(reason: string): Promise<void> {
+  if (abandoningOrphan || exited) return;
+  abandoningOrphan = true;
+  requestedTermination = "shutdown";
+  externalTeardown = true;
+  try {
+    process.stderr.write(`worker ${reason}; stopping PTY and exiting\n`);
+  } catch {
+    // ignore
+  }
+  try { stopPty(); } catch { /* ignore */ }
+  if (!finalizePromise) finalizePromise = finalizeExit(null, { announce: true });
+  await waitForFinalize(1500);
+  process.exit(0);
+}
+
+startOrphanWatch();
+
 process.on("SIGTERM", () => {
   externalTeardown = true;
+  requestedTermination = "shutdown";
   void (async () => {
-    try { spawned?.pty.resume(); } catch { /* ignore */ }
+    try { spawned?.pty.pause(); } catch { /* ignore */ }
+    await pump.flushUntilIdle(1500);
     try {
       stopPty();
     } catch {
       // ignore
     }
-    if (!finalizePromise) finalizePromise = finalizeExit(null);
-    await waitForFinalize(1500);
+    if (!finalizePromise) finalizePromise = finalizeExit(null, { announce: true });
+    await waitForFinalize(4000);
     try {
       jobHolder?.stdin.end();
     } catch {

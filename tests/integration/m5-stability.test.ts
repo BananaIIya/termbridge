@@ -113,7 +113,7 @@ test("wait, search, lease conflict, and ui.status", async () => {
   assert.equal(timedOut.code, ReasonCode.WAIT_TIMEOUT);
 
   await a.request("terminal.stop", { id, generation, force: true });
-  await a.request("terminal.delete", { id });
+  await a.request("terminal.delete", { generation: 1, id });
 });
 
 test("concurrent create with the same name reuses one worker", async () => {
@@ -139,5 +139,5 @@ test("concurrent create with the same name reuses one worker", async () => {
     project_root: home
   });
   await a.request("terminal.stop", { id, generation: inspect.terminal?.generation ?? 1, force: true });
-  await a.request("terminal.delete", { id });
+  await a.request("terminal.delete", { generation: 1, id });
 });

@@ -1,4 +1,5 @@
 import { clampPositiveInt, failResult, okResult, ReasonCode, type Scope } from "../protocol/index.js";
+import { createHash } from "node:crypto";
 import { openCodexAppServer, type CodexAppServerClient } from "./client.js";
 import {
   classifyThreadScope,
@@ -30,6 +31,8 @@ export type CodexServiceDeps = {
 export type ListCodexThreadsInput = {
   projectRoot: string;
   limit?: number;
+  cursor?: string;
+  scanWithoutCwdFilter?: boolean;
 };
 
 export type ReadCodexThreadInput = {
@@ -37,7 +40,27 @@ export type ReadCodexThreadInput = {
   threadId?: string;
   latest?: boolean;
   limit?: number;
+  turnCursor?: string;
+  messageCursor?: string;
 };
+
+type ReadContinuation = { kind: "turn" | "message"; page: string | null; loadLimit: number; before: number; digest: string; message?: string; older?: number | null };
+const CONTINUATION_PREFIX = "tbcp1:";
+function continuation(value: ReadContinuation): string {
+  return CONTINUATION_PREFIX + Buffer.from(JSON.stringify(value)).toString("base64url");
+}
+function parseContinuation(value: string | undefined, kind: ReadContinuation["kind"]): ReadContinuation | null {
+  if (!value || (!value.startsWith(CONTINUATION_PREFIX) && kind === "turn")) return null;
+  try {
+    if (value.length > 32768 || !value.startsWith(CONTINUATION_PREFIX)) throw new Error();
+    const parsed = JSON.parse(Buffer.from(value.slice(CONTINUATION_PREFIX.length), "base64url").toString("utf8"));
+    if (parsed.kind !== kind || !(parsed.page === null || typeof parsed.page === "string") ||
+      !Number.isSafeInteger(parsed.before) || parsed.before < 0 || typeof parsed.digest !== "string" ||
+      !Number.isSafeInteger(parsed.loadLimit) || parsed.loadLimit < 1 || parsed.loadLimit > MAX_CODEX_READ_MESSAGES ||
+      (kind === "message" && (typeof parsed.message !== "string" || !(parsed.older === null || (Number.isSafeInteger(parsed.older) && parsed.older >= 0))))) throw new Error();
+    return parsed;
+  } catch { throw new CodexAppServerError(ReasonCode.INVALID_CURSOR, "Invalid Codex read continuation"); }
+}
 
 function scopeOf(projectRoot: string): Scope {
   const project = projectScopeFrom(projectRoot);
@@ -70,82 +93,65 @@ async function withClient<T>(
 }
 
 function threadListData(result: unknown): { data: unknown[]; nextCursor: string | null } {
-  if (!isRecord(result) || !Array.isArray(result.data)) {
-    return { data: [], nextCursor: null };
+  if (!isRecord(result) || !Array.isArray(result.data) || (result.nextCursor != null && (typeof result.nextCursor !== "string" || result.nextCursor.length > 8192))) {
+    throw new CodexAppServerError(ReasonCode.CODEX_PROTOCOL_ERROR, "Invalid Codex pagination response");
   }
-  return {
-    data: result.data,
-    nextCursor: typeof result.nextCursor === "string" ? result.nextCursor : null
-  };
-}
-
-function inScopeThreads(rows: unknown[], projectRoot: string): unknown[] {
-  return rows.filter((row) => classifyThreadScope(row, projectRoot) === "in");
+  return { data: result.data, nextCursor: typeof result.nextCursor === "string" ? result.nextCursor : null };
 }
 
 async function listRawThreads(
-  client: CodexAppServerClient,
-  projectRoot: string,
-  limit: number
-): Promise<{ rows: unknown[]; scannedWithoutCwdFilter: boolean }> {
-  const variants = cwdFilterVariants(projectRoot);
-  const collected: unknown[] = [];
-  let cursor: string | null = null;
-  for (let page = 0; page < 8 && collected.length < limit; page += 1) {
-    const result = await client.request("thread/list", {
-      cursor,
-      limit: Math.min(50, Math.max(limit, 20)),
-      sortKey: "updated_at",
-      sortDirection: "desc",
-      archived: false,
-      cwd: variants
-    });
-    const pageData = threadListData(result);
-    collected.push(...inScopeThreads(pageData.data, projectRoot));
-    if (!pageData.nextCursor) break;
-    cursor = pageData.nextCursor;
+  client: CodexAppServerClient, projectRoot: string, limit: number,
+  input: Pick<ListCodexThreadsInput, "cursor" | "scanWithoutCwdFilter"> = {}
+): Promise<{ rows: unknown[]; scannedWithoutCwdFilter: boolean; nextCursor: string | null; partial: boolean; error: string | null }> {
+  const rows: unknown[] = [];
+  let unfiltered = Boolean(input.scanWithoutCwdFilter);
+  for (;;) {
+    let cursor = input.cursor ?? null;
+    const seen = new Set<string>();
+    for (let page = 0; page < (unfiltered ? 5 : 8) && rows.length < limit; page++) {
+      try {
+        const result = threadListData(await client.request("thread/list", {
+          cursor, limit: Math.min(50, limit - rows.length), sortKey: "updated_at", sortDirection: "desc", archived: false,
+          ...(unfiltered ? {} : { cwd: cwdFilterVariants(projectRoot) })
+        }));
+        rows.push(...result.data.filter(row => classifyThreadScope(row, projectRoot) === "in"));
+        const next = result.nextCursor;
+        if (next && (next === cursor || seen.has(next))) throw new Error("Codex returned a repeated pagination cursor");
+        cursor = next;
+        if (!cursor) break;
+        seen.add(cursor);
+      } catch (error) {
+        if (!rows.length) throw error;
+        return { rows, scannedWithoutCwdFilter: unfiltered, nextCursor: cursor, partial: true, error: error instanceof Error ? error.message : "Pagination failed" };
+      }
+    }
+    if (rows.length || cursor || unfiltered || input.cursor) return { rows, scannedWithoutCwdFilter: unfiltered, nextCursor: cursor, partial: false, error: null };
+    unfiltered = true;
   }
-  if (collected.length > 0) return { rows: collected, scannedWithoutCwdFilter: false };
-
-  cursor = null;
-  for (let page = 0; page < 5 && collected.length < limit; page += 1) {
-    const result = await client.request("thread/list", {
-      cursor,
-      limit: 50,
-      sortKey: "updated_at",
-      sortDirection: "desc",
-      archived: false
-    });
-    const pageData = threadListData(result);
-    collected.push(...inScopeThreads(pageData.data, projectRoot));
-    if (!pageData.nextCursor) break;
-    cursor = pageData.nextCursor;
-  }
-  return { rows: collected, scannedWithoutCwdFilter: true };
 }
 
-async function loadTurns(client: CodexAppServerClient, threadId: string, existing: unknown): Promise<unknown[]> {
-  if (Array.isArray(existing) && existing.length > 0) return existing;
+async function loadTurns(client: CodexAppServerClient, threadId: string, existing: unknown, limit: number, initialCursor?: string) {
+  if (!initialCursor && Array.isArray(existing) && existing.length > 0) return { turns: existing, nextCursor: null, partial: false, error: null };
   const turns: unknown[] = [];
-  let cursor: string | null = null;
-  try {
-    for (let page = 0; page < 20; page += 1) {
-      const result = await client.request("thread/turns/list", {
-        threadId,
-        cursor,
-        limit: 50,
-        sortDirection: "asc",
-        itemsView: "full"
-      });
-      if (!isRecord(result) || !Array.isArray(result.data)) break;
+  let cursor = initialCursor ?? null;
+  const seen = new Set<string>();
+  let visible = 0;
+  for (let page = 0; page < 20; page++) {
+    try {
+      const result = threadListData(await client.request("thread/turns/list", { threadId, cursor, limit: 50, sortDirection: "desc", itemsView: "full" }));
       turns.push(...result.data);
-      cursor = typeof result.nextCursor === "string" ? result.nextCursor : null;
-      if (!cursor) break;
+      visible += extractVisibleMessages({ turns: result.data }).messages.length;
+      const next = result.nextCursor;
+      if (next && (next === cursor || seen.has(next))) throw new Error("Codex returned a repeated turn cursor");
+      cursor = next;
+      if (!cursor || visible >= limit) break;
+      seen.add(cursor);
+    } catch (error) {
+      if (!turns.length) throw error;
+      return { turns: turns.reverse(), nextCursor: cursor, partial: true, error: error instanceof Error ? error.message : "Turn pagination failed" };
     }
-  } catch {
-    return Array.isArray(existing) ? existing : [];
   }
-  return turns;
+  return { turns: turns.reverse(), nextCursor: cursor, partial: false, error: null };
 }
 
 const emptyReadFields = {
@@ -196,8 +202,8 @@ export async function listCodexThreads(
   const limit = clampPositiveInt(input.limit, DEFAULT_CODEX_LIST_LIMIT, MAX_CODEX_LIST_LIMIT);
   const scope = scopeOf(projectRoot);
   try {
-    const { rows, scannedWithoutCwdFilter } = await withClient(deps, (client) =>
-      listRawThreads(client, projectRoot, limit)
+    const { rows, scannedWithoutCwdFilter, nextCursor, partial, error } = await withClient(deps, (client) =>
+      listRawThreads(client, projectRoot, limit, input)
     );
     const summaries: CodexThreadSummary[] = [];
     for (const row of rows) {
@@ -210,7 +216,11 @@ export async function listCodexThreads(
         untrusted: true as const,
         warning: CODEX_UNTRUSTED_WARNING,
         threads: summaries,
-        truncated: rows.length > limit,
+        truncated: rows.length > limit || Boolean(nextCursor) || partial,
+        pagination_exhausted: !nextCursor && !partial,
+        next_cursor: nextCursor,
+        partial,
+        pagination_error: error,
         scanned_without_cwd_filter: scannedWithoutCwdFilter,
         scope
       },
@@ -284,20 +294,31 @@ export async function readCodexThread(
           scope
         );
       }
-      if (decision === "unknown" && !explicit) {
+      if (decision === "unknown") {
         return failResult(
           ReasonCode.CODEX_THREAD_METADATA_INSUFFICIENT,
-          "App Server did not return a cwd for this thread. Pass an explicit --thread id to read it.",
-          { ...emptyReadFields, thread: summarizeThread(threadObj) },
-          [{ action: "Read with an explicit thread id", suggested_command: `termbridge codex read --thread ${threadId}` }],
+          "App Server did not return a cwd for this thread, so its project scope cannot be verified.",
+          { ...emptyReadFields, explicit_thread_id: explicit },
+          [{ action: "Open the thread in Codex and restore its project metadata before reading" }],
           scope
         );
       }
 
-      const turns = await loadTurns(client, threadId, threadObj.turns);
-      const withTurns = { ...threadObj, turns };
+      const saved = parseContinuation(input.messageCursor, "message") ?? parseContinuation(input.turnCursor, "turn");
+      const pageCursor = saved ? saved.page ?? undefined : input.turnCursor;
+      const loadLimit = saved?.loadLimit ?? limit;
+      const loaded = await loadTurns(client, threadId, threadObj.turns, loadLimit, pageCursor);
+      const withTurns = { ...threadObj, turns: loaded.turns };
       const extracted = extractVisibleMessages(withTurns);
-      const sliced = takeLastMessages(extracted.messages, limit);
+      if (saved && createHash("sha256").update(JSON.stringify(extracted.messages)).digest("hex") !== saved.digest) {
+        throw new CodexAppServerError(ReasonCode.INVALID_CURSOR, "Conversation changed during pagination; restart the read");
+      }
+      const endIndex = saved?.before ?? extracted.messages.length;
+      const sliced = takeLastMessages(extracted.messages, limit, saved?.kind === "message" ? saved.message : undefined, endIndex);
+      const base = { page: pageCursor ?? null, loadLimit, digest: sliced.digest };
+      const older = saved?.kind === "message" ? saved.older! : sliced.previousIndex;
+      const nextTurnCursor = older === null ? loaded.nextCursor : continuation({ ...base, kind: "turn", before: older });
+      const nextMessageCursor = sliced.nextCursor ? continuation({ ...base, kind: "message", before: endIndex, older, message: sliced.nextCursor }) : null;
       return okResult(
         {
           untrusted: true as const,
@@ -305,7 +326,12 @@ export async function readCodexThread(
           thread: summarizeThread(withTurns),
           messages: sliced.messages,
           omitted: extracted.omitted,
-          truncated: sliced.truncated,
+          truncated: sliced.truncated || Boolean(loaded.nextCursor) || loaded.partial,
+          pagination_exhausted: !nextTurnCursor && !nextMessageCursor && !loaded.partial,
+          next_turn_cursor: nextTurnCursor,
+          next_message_cursor: nextMessageCursor,
+          partial: loaded.partial,
+          pagination_error: loaded.error,
           explicit_thread_id: explicit,
           scope
         },

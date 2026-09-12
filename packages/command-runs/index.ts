@@ -26,6 +26,14 @@ export function runFinished(run: CommandRun): boolean {
   return !["QUEUED", "RUNNING", "UNCERTAIN"].includes(run.status);
 }
 
+/** Disk snapshots can lag when a later persist hits ENOSPC. Never roll a
+ *  finished in-memory/sqlite row back to an unfinished sidecar. */
+export function preferRunSnapshot(memory: CommandRun, disk: CommandRun | null): CommandRun {
+  if (!disk) return memory;
+  if (runFinished(memory) && !runFinished(disk)) return memory;
+  return disk;
+}
+
 export function runDirectory(id: string, generation: number): string {
   return path.join(stateRoot(), "state", "commands", id, String(generation));
 }

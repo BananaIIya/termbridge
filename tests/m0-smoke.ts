@@ -53,7 +53,7 @@ async function main(): Promise<void> {
   console.log(JSON.stringify({ ok: true, home, pid, independent: report.independent, inspect: inspect.recent_output_plain }, null, 2));
 
   await client.request("terminal.stop", { id: created.terminal!.id, generation: created.terminal!.generation, force: true });
-  await client.request("terminal.delete", { id: created.terminal!.id });
+  await client.request("terminal.delete", { generation: 1, id: created.terminal!.id });
   if (pidFile) process.kill(pidFile.pid);
 }
 

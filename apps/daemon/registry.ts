@@ -3,10 +3,47 @@ import fs from "node:fs";
 import path from "node:path";
 
 import { TerminalStatus, type ExitDetails, type TerminalStatus as Status } from "../../packages/protocol/index.js";
-import { dbPath, ensureStateDirs, processExists, readWorkerMeta } from "../../packages/security/index.js";
+import { dbPath, ensureStateDirs, processExists, readWorkerMeta, restrictSqlite } from "../../packages/security/index.js";
 import { ActivityStore } from "./activity-store.js";
 
 const AUDIT_FLUSH_MS = 250;
+const MAX_AUDIT_QUEUE = 5000;
+const REGISTRY_OPEN_TIMEOUT_MS = 15_000;
+
+function isBusyLock(error: unknown): boolean {
+  const code = Number((error as { errcode?: number; code?: string }).errcode ?? (error as { code?: string }).code);
+  return code === 5 || /database is locked|SQLITE_BUSY/i.test(String(error));
+}
+
+/** Node's DatabaseSync defaults timeout to 0, so the constructor throws
+ *  SQLITE_BUSY before PRAGMA busy_timeout can run. Wait out a shutting-down
+ *  peer instead of fatal-exiting and leaving a 10s launchd hole. */
+export function openRegistryDatabase(file: string, timeoutMs = REGISTRY_OPEN_TIMEOUT_MS): DatabaseSync {
+  const deadline = Date.now() + timeoutMs;
+  let last: unknown;
+  while (Date.now() <= deadline) {
+    const remaining = Math.max(50, deadline - Date.now());
+    try {
+      const db = new DatabaseSync(file, { timeout: Math.min(remaining, 5_000) });
+      db.exec("PRAGMA journal_mode = WAL");
+      db.exec("PRAGMA synchronous = NORMAL");
+      db.exec(`PRAGMA busy_timeout = ${Math.min(remaining, 5_000)}`);
+      db.exec("PRAGMA temp_store = MEMORY");
+      db.exec("PRAGMA foreign_keys = ON");
+      return db;
+    } catch (error) {
+      last = error;
+      if (!isBusyLock(error) || Date.now() >= deadline) break;
+      const pause = Math.min(50, Math.max(10, deadline - Date.now()));
+      const spin = Date.now() + pause;
+      while (Date.now() < spin) { /* wait for the previous daemon to drop the lock */ }
+    }
+  }
+  throw Object.assign(
+    new Error(`Registry sqlite is still locked after ${timeoutMs}ms; previous daemon may still be shutting down`),
+    { cause: last }
+  );
+}
 
 export type TerminalRow = {
   id: string;
@@ -45,19 +82,35 @@ export class Registry {
     result_code: string | null;
   }> = [];
   private auditTimer: NodeJS.Timeout | null = null;
+  private savepointId = 0;
+  private auditFailures = 0;
+  private auditDropped = 0;
+
+  transaction<T>(run: () => T): T {
+    const name = `registry_${++this.savepointId}`;
+    this.db.exec(`SAVEPOINT ${name}`);
+    try {
+      const result = run();
+      this.db.exec(`RELEASE ${name}`);
+      return result;
+    } catch (error) {
+      this.db.exec(`ROLLBACK TO ${name}`);
+      this.db.exec(`RELEASE ${name}`);
+      throw error;
+    }
+  }
+
+  auditStatus() { return { pending: this.auditQueue.length, failures: this.auditFailures, dropped: this.auditDropped }; }
 
   constructor(file = dbPath()) {
     ensureStateDirs();
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    this.db = new DatabaseSync(file);
-    this.db.exec("PRAGMA journal_mode = WAL");
-    this.db.exec("PRAGMA synchronous = NORMAL");
-    this.db.exec("PRAGMA busy_timeout = 5000");
-    this.db.exec("PRAGMA temp_store = MEMORY");
-    this.db.exec("PRAGMA foreign_keys = ON");
+    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    this.db = openRegistryDatabase(file);
+    restrictSqlite(file);
     this.migrate();
     this.activity = new ActivityStore(this.db);
     this.db.exec("PRAGMA user_version = 2");
+    restrictSqlite(file);
   }
 
   private migrate(): void {
@@ -84,6 +137,13 @@ export class Registry {
       );
       CREATE UNIQUE INDEX IF NOT EXISTS terminals_project_name
         ON terminals(project_root_key, name) WHERE status != 'DELETED';
+      CREATE INDEX IF NOT EXISTS terminals_status ON terminals(status);
+      CREATE INDEX IF NOT EXISTS terminals_project_last
+        ON terminals(project_root_key, last_output_at DESC, created_at DESC) WHERE status != 'DELETED';
+      CREATE INDEX IF NOT EXISTS terminals_git
+        ON terminals(git_common_dir) WHERE status != 'DELETED';
+      CREATE INDEX IF NOT EXISTS terminals_project_created
+        ON terminals(project_root_key, created_at DESC);
       CREATE TABLE IF NOT EXISTS terminal_generations (
         terminal_id TEXT NOT NULL,
         generation INTEGER NOT NULL,
@@ -115,6 +175,7 @@ export class Registry {
   }
 
   insert(row: TerminalRow, command: string | null): void {
+    this.transaction(() => {
     this.db
       .prepare(
         `INSERT INTO terminals (
@@ -149,6 +210,7 @@ export class Registry {
          VALUES (?,?,?,?)`
       )
       .run(row.id, row.generation, command, row.created_at);
+    });
   }
 
   get(id: string): TerminalRow | undefined {
@@ -183,6 +245,16 @@ export class Registry {
 
   listAll(): TerminalRow[] {
     return this.db.prepare("SELECT * FROM terminals WHERE status != 'DELETED'").all() as TerminalRow[];
+  }
+
+  allIds(): string[] {
+    return (this.db.prepare("SELECT id FROM terminals").all() as Array<{ id: string }>).map((row) => row.id);
+  }
+
+  orphanGenerations(): Array<{ terminal_id: string; generation: number }> {
+    return this.db.prepare(
+      "SELECT g.terminal_id AS terminal_id, g.generation AS generation FROM terminal_generations g LEFT JOIN terminals t ON t.id = g.terminal_id WHERE t.id IS NULL"
+    ).all() as Array<{ terminal_id: string; generation: number }>;
   }
 
   lastCommand(id: string, generation?: number): string | null {
@@ -247,6 +319,8 @@ export class Registry {
   }
 
   markExited(id: string, generation: number, exitCode: number | null, details?: ExitDetails): void {
+    this.transaction(() => {
+    if (this.get(id)?.generation !== generation) return;
     const now = Date.now();
     const extra = { exit_signal: details?.exit_signal ?? null, termination_reason: details?.termination_reason ?? (exitCode === null ? "unknown" : "exit"), output_complete: details?.output_complete == null ? null : Number(details.output_complete), unpersisted_bytes: details?.unpersisted_bytes ?? null };
     this.update(id, { status: TerminalStatus.EXITED, exit_code: exitCode, pid: null, worker_pid: null, ...extra });
@@ -255,13 +329,16 @@ export class Registry {
         "UPDATE terminal_generations SET ended_at = ?, exit_code = ?, exit_signal = ?, termination_reason = ?, output_complete = ?, unpersisted_bytes = ? WHERE terminal_id = ? AND generation = ?"
       )
       .run(now, exitCode, extra.exit_signal, extra.termination_reason, extra.output_complete, extra.unpersisted_bytes, id, generation);
+    });
   }
 
   markLost(id: string): void {
+    this.transaction(() => {
     const row = this.get(id);
     this.update(id, { status: TerminalStatus.LOST, pid: null, worker_pid: null, exit_code: null, exit_signal: null, termination_reason: "worker_lost", output_complete: 0, unpersisted_bytes: null });
     if (row) this.db.prepare("UPDATE terminal_generations SET ended_at = ?, exit_code = NULL, exit_signal = NULL, termination_reason = 'worker_lost', output_complete = 0, unpersisted_bytes = NULL WHERE terminal_id = ? AND generation = ?")
       .run(Date.now(), id, row.generation);
+    });
   }
 
   markDeleted(id: string): void {
@@ -301,6 +378,7 @@ export class Registry {
     argumentDigest?: string;
     resultCode?: string;
   }): void {
+    if (this.auditQueue.length >= MAX_AUDIT_QUEUE) { this.auditDropped++; return; }
     // Audit rows come from the hot path (every send/resize); batch them into one
     // transaction per interval instead of one synchronous insert per action.
     this.auditQueue.push({
@@ -311,6 +389,15 @@ export class Registry {
       argument_digest: event.argumentDigest ?? null,
       result_code: event.resultCode ?? null
     });
+    if (event.action === "create" || event.action === "delete" || event.action === "stop") {
+      try { this.flushAudit(); }
+      catch { this.scheduleAudit(); }
+      return;
+    }
+    this.scheduleAudit();
+  }
+
+  private scheduleAudit(): void {
     if (!this.auditTimer) {
       this.auditTimer = setTimeout(() => {
         this.auditTimer = null;
@@ -319,7 +406,7 @@ export class Registry {
         } catch {
           // Audit is best-effort; never crash the daemon over it.
         }
-      }, AUDIT_FLUSH_MS);
+      }, Math.min(5000, AUDIT_FLUSH_MS * 2 ** Math.min(this.auditFailures, 4)));
       this.auditTimer.unref();
     }
   }
@@ -327,28 +414,21 @@ export class Registry {
   /** Insert queued audit rows; also called before every read and on close. */
   flushAudit(): void {
     if (!this.auditQueue.length) return;
-    const batch = this.auditQueue;
-    this.auditQueue = [];
+    const batch = this.auditQueue.slice();
+    try {
     const stmt = this.db.prepare(
       `INSERT INTO audit_events (timestamp, client_id, terminal_id, action, argument_digest, result_code)
        VALUES (?,?,?,?,?,?)`
     );
-    try {
-      this.db.exec("BEGIN");
-    } catch {
-      // Already inside a transaction on this handle: fall through unbatched.
-    }
-    try {
+    this.transaction(() => {
       for (const row of batch) {
         stmt.run(row.timestamp, row.client_id, row.terminal_id, row.action, row.argument_digest, row.result_code);
       }
-      this.db.exec("COMMIT");
+    });
+      this.auditQueue.splice(0, batch.length);
     } catch (error) {
-      try {
-        this.db.exec("ROLLBACK");
-      } catch {
-        // ignore
-      }
+      this.auditFailures++;
+      this.scheduleAudit();
       throw error;
     }
   }
@@ -385,7 +465,11 @@ export class Registry {
       clearTimeout(this.auditTimer);
       this.auditTimer = null;
     }
-    this.flushAudit();
-    this.db.close();
+    try { this.flushAudit(); }
+    finally {
+      if (this.auditTimer) clearTimeout(this.auditTimer);
+      this.auditTimer = null;
+      this.db.close();
+    }
   }
 }

@@ -38,6 +38,12 @@ const CACHE_MS = 4000;
 const REFRESH_MIN_INTERVAL_MS = 400;
 let cache: { at: number; value: NativeTerminal[] } | null = null;
 let refreshInFlight: Promise<NativeTerminal[]> | null = null;
+let consecutiveFailures = 0;
+let lastFailureAt: number | null = null;
+
+export function nativeSnapshotStatus() {
+  return { sampled_at: cache?.at ?? null, stale: !cache || consecutiveFailures > 0 || Date.now() - cache.at >= CACHE_MS, consecutive_failures: consecutiveFailures, last_failure_at: lastFailureAt };
+}
 
 export function isNativeTerminalId(id: string): boolean {
   return /^native-\d+$/.test(id);
@@ -108,7 +114,8 @@ export function nativeToSummary(native: NativeTerminal): TerminalSummary {
     // a cached snapshot must not claim fresh output.
     last_output_at: nativeSnapshotAt(),
     latest_seq: nativeSeq(native),
-    reachable: true
+    reachable: !nativeSnapshotStatus().stale,
+    snapshot: nativeSnapshotStatus()
   };
 }
 
@@ -135,6 +142,8 @@ export function nativeHistoryLines(native: NativeTerminal): string[] {
 }
 
 export function resetNativeHistory(): void {
+  consecutiveFailures = 0;
+  lastFailureAt = null;
   histories.clear();
   historyCwds.clear();
 }
@@ -346,7 +355,7 @@ async function runNativeRefresh(): Promise<NativeTerminal[]> {
     const raw = await runHelperAsync(["-Action", "snapshot"]);
     return applySnapshotRaw(raw);
   })()
-    .catch(() => cache?.value ?? [])
+    .catch(() => applySnapshotRaw(null))
     .finally(() => {
       refreshInFlight = null;
     });
@@ -361,7 +370,8 @@ async function runNativeRefresh(): Promise<NativeTerminal[]> {
  * completed successfully.
  */
 export function applySnapshotRaw(raw: string | null): NativeTerminal[] {
-  if (raw == null) return cache?.value ?? [];
+  const failed = () => { consecutiveFailures++; lastFailureAt = Date.now(); return cache?.value ?? []; };
+  if (raw == null) return failed();
   let rows: NativeTerminal[] = [];
   let snapshotOk = false;
   try {
@@ -375,7 +385,8 @@ export function applySnapshotRaw(raw: string | null): NativeTerminal[] {
   } catch {
     rows = [];
   }
-  if (!snapshotOk) return cache?.value ?? [];
+  if (!snapshotOk) return failed();
+  consecutiveFailures = 0;
   forgetMissing(new Set(rows.map((row) => row.pid)));
   cache = { at: Date.now(), value: rows };
   return rows;
@@ -711,5 +722,5 @@ foreach ($shell in $shells) {
     screen = if ($screen) { @($screen.screen) } else { @() }
   }
 }
-$result | ConvertTo-Json -Compress -Depth 6
+ConvertTo-Json -InputObject @($result) -Compress -Depth 6
 `.trim();

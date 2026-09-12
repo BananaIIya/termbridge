@@ -1,6 +1,7 @@
 process.env.TERMBRIDGE_DISABLE_NATIVE = "1";
 
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
 import { execFileHidden, processExists, workersDir } from "../../packages/security/index.js";
@@ -43,4 +44,32 @@ export function killHomeWorkers(): void {
   } catch {
     // ignore
   }
+}
+
+/** Remove an isolated test TERMBRIDGE_HOME under the process tmpdir. Never
+ *  touches ~/Library/Application Support or any path that is not tb-/termbridge-. */
+export function removeTemporaryTestHome(home = process.env.TERMBRIDGE_HOME): void {
+  if (!home) return;
+  const resolved = path.resolve(home);
+  const tmp = path.resolve(os.tmpdir());
+  const prefix = tmp.endsWith(path.sep) ? tmp : tmp + path.sep;
+  if (resolved !== tmp && !resolved.startsWith(prefix)) return;
+  const base = path.basename(resolved);
+  if (!/^(tb-|termbridge-)/.test(base)) return;
+  fs.rmSync(resolved, { recursive: true, force: true });
+}
+
+if (typeof process.env.NODE_TEST_CONTEXT === "string") {
+  const { after } = await import("node:test");
+  after(() => {
+    const home = process.env.TERMBRIDGE_HOME;
+    if (!home) return;
+    const resolved = path.resolve(home);
+    const tmp = path.resolve(os.tmpdir());
+    const prefix = tmp.endsWith(path.sep) ? tmp : tmp + path.sep;
+    if (!resolved.startsWith(prefix)) return;
+    if (!/^(tb-|termbridge-)/.test(path.basename(resolved))) return;
+    try { killHomeWorkers(); } catch { /* already torn down */ }
+    removeTemporaryTestHome(home);
+  });
 }

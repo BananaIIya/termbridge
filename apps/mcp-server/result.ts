@@ -1,5 +1,7 @@
+import { INSPECT_SCROLLBACK_LINES } from "../../packages/protocol/index.js";
+
 /** Visible rows stay intact; inspect only needs a short off-screen tail. Use terminal_read for history. */
-export const MCP_INSPECT_SCROLLBACK_LINES = 50;
+export const MCP_INSPECT_SCROLLBACK_LINES = INSPECT_SCROLLBACK_LINES;
 
 export function slimInspectResult(result: Record<string, unknown>): Record<string, unknown> {
   const slimmed: Record<string, unknown> = { ...result };

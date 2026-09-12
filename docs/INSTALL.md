@@ -20,13 +20,13 @@ export PATH="$HOME/Library/Application Support/TermBridge/bin:$PATH"
 
 5. 新开 Codex 聊天加载配置，用 `termbridge doctor --project .` 检查。
 
-默认状态目录是 `~/Library/Application Support/TermBridge`。安装会把其中的 `state/`（终端日志、屏幕快照、注册表）排除出 Time Machine 备份和 Spotlight 索引——这些数据本来就不跨重启存活，卸载时会还原。两步都不需要管理员权限，Time Machine 未配置时会跳过。默认 zsh，想使用 bash，在 install 前设置 `export TERMBRIDGE_SHELL=/bin/bash`。登录服务使用安装时的 Node 绝对路径和 PATH；移动仓库/更换 Node 后重新构建安装。
+默认状态目录是 `~/Library/Application Support/TermBridge`。安装会把 `state/workers/`（运行中的 worker 元数据）排除出 Time Machine，并把 `state/logs/` 标成 Spotlight 不索引。**registry sqlite、tblog、checkpoint、run 记录会进 Time Machine**——它们在重启后仍在磁盘上，是灾难恢复所需的数据。卸载时还原这些排除。两步都不需要管理员权限，Time Machine 未配置时会跳过。默认 zsh，想使用 bash，在 install 前设置 `export TERMBRIDGE_SHELL=/bin/bash`。登录服务使用安装时的 Node 绝对路径和 PATH；移动仓库/更换 Node 后重新构建安装。
 
 不安装用户配置也可以运行：`node dist/apps/cli/main.js daemon start`，之后使用 `node dist/apps/cli/main.js create/inspect/...`。`TERMBRIDGE_HOME=/tmp/my-termbridge` 可隔离开发实例；变量应在每次 CLI 调用前一致设置，或在当前 shell 中 export。
 
 安装需要在已登录的 macOS 图形会话中进行；SSH 等没有 `gui/UID` 域的环境可使用仓库直接运行方式。Mac 不支持原生 Codex 标签屏幕捕获；请使用受管终端或 `claim-prepare`。
 
-Windows 安装和原有行为见 [WINDOWS.md](WINDOWS.md)。
+交接清单（配置项、回退、备份、限制）见 [HANDOFF.md](HANDOFF.md)。Windows 安装和原有行为见 [WINDOWS.md](WINDOWS.md)。
 
 ## 性能设置
 

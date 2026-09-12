@@ -1,7 +1,10 @@
 import { execFileHidden } from "../packages/security/index.js";
-import { killHomeWorkers } from "./helpers/cleanup.js";
+import { killHomeWorkers, removeTemporaryTestHome } from "./helpers/cleanup.js";
 
-if (process.env.TERMBRIDGE_HOME) killHomeWorkers();
+if (process.env.TERMBRIDGE_HOME) {
+  killHomeWorkers();
+  removeTemporaryTestHome();
+}
 
 if (process.platform === "win32") {
   const script = `

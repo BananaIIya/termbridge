@@ -86,7 +86,7 @@ test("prepare then complete starts a managed shell without importing history", a
   assert.equal(bogus.ok, false);
   assert.equal(bogus.code, ReasonCode.CLAIM_INVALID);
 
-  await client.request("terminal.delete", { id: completed.terminal!.id });
+  await client.request("terminal.delete", { generation: 1, id: completed.terminal!.id });
 });
 
 test("CLI claim --no-attach completes the paste command", async () => {
@@ -124,7 +124,7 @@ test("CLI claim --no-attach completes the paste command", async () => {
   assert.equal(body.claimed, true);
   assert.equal(body.history_recoverable, false);
   assert.ok(body.terminal?.id);
-  await client.request("terminal.delete", { id: body.terminal!.id });
+  await client.request("terminal.delete", { generation: 1, id: body.terminal!.id });
 });
 
 test("prepare refuses a name that is already running", async () => {
@@ -140,5 +140,5 @@ test("prepare refuses a name that is already running", async () => {
   });
   assert.equal(prepared.ok, false);
   assert.equal(prepared.code, ReasonCode.NAME_IN_USE);
-  await client.request("terminal.delete", { id: created.terminal!.id });
+  await client.request("terminal.delete", { generation: 1, id: created.terminal!.id });
 });

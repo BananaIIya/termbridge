@@ -121,6 +121,7 @@ export class TerminalStateMachine {
 
   /** Confirmed exit (worker exit notification or stop with the worker gone). */
   markExited(id: string, generation: number, exitCode: number | null, reason: LifecycleReason, details?: ExitDetails): boolean {
+    return this.registry.transaction(() => {
     if (this.registry.get(id)?.generation !== generation) return false;
     const from = this.registry.get(id)?.status;
     const applied = this.registry.transitionStatus(id, ALIVE, { exit_code: exitCode, pid: null });
@@ -128,10 +129,12 @@ export class TerminalStateMachine {
     this.registry.markExited(id, generation, exitCode, details);
     this.record(id, from, TerminalStatus.EXITED, reason);
     return true;
+    });
   }
 
   /** Worker gone and cleanup finished: terminal is unrecoverable this generation. */
   markLost(id: string): boolean {
+    return this.registry.transaction(() => {
     const from = this.registry.get(id)?.status;
     const applied = this.registry.transitionStatus(
       id,
@@ -143,6 +146,7 @@ export class TerminalStateMachine {
       this.record(id, from, TerminalStatus.LOST, "worker_gone");
     }
     return applied;
+    });
   }
 
   /** Respawn replaces the generation; the row re-enters RUNNING by design. */

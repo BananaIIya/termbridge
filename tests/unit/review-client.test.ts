@@ -37,7 +37,7 @@ test("attach gap recovery drains all pages without consuming newer live frames",
 
 test("inspect readable statuses have distinct exit semantics from mutations", async () => {
   const { resultExitCode } = await import("../../apps/cli/result.js");
-  for (const code of ["TERMINAL_EXITED", "NO_OUTPUT_YET"]) {
+  for (const code of ["TERMINAL_EXITED", "NO_OUTPUT_YET", "WORKER_UNREACHABLE"]) {
     assert.equal(resultExitCode({ ok: false, code, terminal: { id: "t" } }, true), 0);
     assert.equal(resultExitCode({ ok: false, code }, false), 1);
   }

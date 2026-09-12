@@ -67,13 +67,10 @@ export function findTranscriptForNative(input: TranscriptLookup): SessionTranscr
   const pool = cwdKey
     ? candidates.filter((item) => item.cwd && normalizePath(item.cwd).key === cwdKey)
     : [];
-  if (!pool.length) return null;
-  const ranked = [...pool].sort((a, b) => {
-    const scoreDiff = scoreCandidate(b, input.screenText) - scoreCandidate(a, input.screenText);
-    if (scoreDiff) return scoreDiff;
-    return b.updated_at - a.updated_at;
-  });
-  const best = ranked[0]!;
+  // Screen similarity and recency cannot identify which same-directory session
+  // belongs to this process. Ambiguous candidates must never expose a transcript.
+  if (pool.length !== 1) return null;
+  const best = pool[0]!;
   const parsed = kind === "kimi" ? readKimiTranscript(best.path) : readGrokTranscript(best.path);
   if (!parsed || (parsed.cwd && normalizePath(parsed.cwd).key !== cwdKey)) return null;
   return {

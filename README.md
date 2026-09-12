@@ -40,7 +40,7 @@ node dist/apps/cli/main.js install
 
 安装器写入以下位置：
 
-- 状态和日志：`~/Library/Application Support/TermBridge/`（其中 `state/` 会被排除出 Time Machine 与 Spotlight 索引，卸载时还原）
+- 状态和日志：`~/Library/Application Support/TermBridge/`（`state/workers/` 排除出 Time Machine；`state/logs/` 不进 Spotlight。registry 与 tblog **会**被 Time Machine 备份，卸载时还原这些排除）
 - 命令入口：`~/Library/Application Support/TermBridge/bin/`
 - 用户服务：`~/Library/LaunchAgents/io.termbridge.daemon.plist`
 - Codex MCP：`~/.codex/config.toml`，以及 `~/.codex/skills/termbridge/SKILL.md`
@@ -116,10 +116,14 @@ termbridge claim-prepare --name dev --project .
 ```sh
 termbridge stop --project . --id ID --generation 1
 termbridge stop --project . --id ID --generation 1 --force
-termbridge delete --project . --id ID --keep-logs
+termbridge delete --project . --id ID --generation GENERATION --keep-logs
 ```
 
 不带 `--force` 的 stop 发送 Ctrl+C，并向终端当前的前台进程组补发 SIGINT（只写入 `\x03` 时，行规程有一定概率不产生信号，作业会继续跑）；shell 本身通常继续存活。force / delete 会清理受管 shell 及其仍关联的前后台子进程；自行脱离会话的外部服务不在承诺范围内。
+
+删除必须带 inspect 返回的当前 generation；旧代数和缺失代数会被拒绝。删除结果中的 `shutdown_forced` 表示是否走了超时强制关闭，`output_complete` 为 `null` 时表示无法确认尾部日志完整。
+
+`terminal_read` 的 `max_bytes` 限制返回 `content` 字符串的 UTF-8 字节数（不含外层 RPC JSON 编码），`max_lines` 限制源文本行数。plain、ansi、events 和原生快照支持通过 `next_cursor` 续读；受管 screen 是完整屏幕快照，预算不足时返回 `READ_LIMIT_TOO_SMALL`。events 的字节预算包含事件 JSON 的转义和元数据。Codex 对话每页消息 JSON 预算为 128 KiB；超大消息用 `next_message_cursor` 续读，较早轮次用 `next_turn_cursor` 续读。遇到 `partial` 或 `pagination_error` 时应保留已读内容并检查分页状态。
 
 ```sh
 termbridge daemon stop
@@ -182,4 +186,4 @@ termbridge uninstall
 termbridge uninstall --purge
 ```
 
-卸载会停止受管终端并移除登录服务、命令入口和自身的 MCP/skill 配置；默认保留日志，`--purge` 额外删除状态目录。故障排查见 [TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md)。
+卸载会停止受管终端并移除登录服务、命令入口和自身的 MCP/skill 配置；默认保留日志，`--purge` 额外删除状态目录。交接（启动、配置项、部署/回退、备份恢复、已知限制）见 [HANDOFF.md](docs/HANDOFF.md)。故障排查见 [TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md)。

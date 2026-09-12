@@ -25,6 +25,19 @@ test("event cursors resume, stay project-scoped and expose expired prefixes", ()
   } finally { db.close(); }
 });
 
+test("duplicate operation_id keeps the first reservation and forgetReservation frees a unused QUEUED row", () => {
+  const db = new DatabaseSync(":memory:"), store = new ActivityStore(db);
+  try {
+    const a = { run_id: "run-a", operation_id: "op", terminal_id: "t", generation: 1, command: "true", status: "QUEUED" as const, created_at: 1, started_at: null, ended_at: null, cwd_start: null, cwd_end: null, exit_code: null, reason: null, start_seq: 1, end_seq: null };
+    const b = { ...a, run_id: "run-b" };
+    assert.equal(store.reserveRun("project", a).run_id, "run-a");
+    assert.equal(store.reserveRun("project", b).run_id, "run-a");
+    store.forgetReservation("run-a");
+    assert.equal(store.run("run-a"), null);
+    assert.equal(store.reserveRun("project", b).run_id, "run-b");
+  } finally { db.close(); }
+});
+
 test("large command previews cannot overflow list frames and keep full operation records", () => {
   const db = new DatabaseSync(":memory:"), store = new ActivityStore(db);
   try {

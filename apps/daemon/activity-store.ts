@@ -41,13 +41,25 @@ export class ActivityStore {
       .run(run.run_id, project, run.operation_id, run.terminal_id, run.generation, run.status, run.created_at, JSON.stringify(run));
     return this.runByOperation(project, run.operation_id)!;
   }
+  /** Drop a reservation that never reached the worker (e.g. RUN_BUSY) so the operation_id can be retried. */
+  forgetReservation(runId: string): void {
+    this.db.prepare("DELETE FROM command_runs WHERE run_id = ? AND status IN ('QUEUED','REJECTED')").run(runId);
+  }
   runByOperation(project: string, operation: string): CommandRun | null {
     return this.decode(this.db.prepare("SELECT record FROM command_runs WHERE project_key = ? AND operation_id = ?").get(project, operation)) as CommandRun | null;
   }
   run(id: string): CommandRun | null { return this.decode(this.db.prepare("SELECT record FROM command_runs WHERE run_id = ?").get(id)) as CommandRun | null; }
   runs(project: string, options: { id?: string; generation?: number; limit?: number } = {}): Array<CommandRun & { command_truncated: boolean }> {
-    return this.db.prepare("SELECT record FROM command_runs WHERE project_key = ? AND (? IS NULL OR terminal_id = ?) AND (? IS NULL OR generation = ?) ORDER BY created_at DESC, run_id LIMIT ?")
-      .all(project, options.id ?? null, options.id ?? null, options.generation ?? null, options.generation ?? null, options.limit ?? 50).map(row => {
+    const limit = options.limit ?? 50;
+    // Bind optional filters as separate statements so sqlite can use
+    // runs_terminal / runs_project. `? IS NULL OR col = ?` forces a scan or the
+    // wrong index and is ~10x slower at a thousand runs.
+    const rows = options.id
+      ? options.generation != null
+        ? this.db.prepare("SELECT record FROM command_runs WHERE terminal_id = ? AND generation = ? AND project_key = ? ORDER BY created_at DESC, run_id LIMIT ?").all(options.id, options.generation, project, limit)
+        : this.db.prepare("SELECT record FROM command_runs WHERE terminal_id = ? AND project_key = ? ORDER BY created_at DESC, run_id LIMIT ?").all(options.id, project, limit)
+      : this.db.prepare("SELECT record FROM command_runs WHERE project_key = ? ORDER BY created_at DESC, run_id LIMIT ?").all(project, limit);
+    return rows.map(row => {
         const run = this.decode(row) as CommandRun;
         // Bound list/diagnostic frames even when every stored command is 64 KiB.
         // The single-run API retains the full command for inspection and dedup.
@@ -97,6 +109,11 @@ export class ActivityStore {
   }
   group(id: string): Record<string, unknown> | null { return this.decode(this.db.prepare("SELECT record FROM task_groups WHERE group_id = ?").get(id)); }
   deleteRuns(id: string): void { this.db.prepare("DELETE FROM command_runs WHERE terminal_id = ?").run(id); }
+  orphanRuns(): Array<{ run_id: string; terminal_id: string }> {
+    return this.db.prepare(
+      "SELECT r.run_id AS run_id, r.terminal_id AS terminal_id FROM command_runs r LEFT JOIN terminals t ON t.id = r.terminal_id WHERE t.id IS NULL"
+    ).all() as Array<{ run_id: string; terminal_id: string }>;
+  }
   activeGroups(): Record<string, unknown>[] {
     return this.db.prepare("SELECT record FROM task_groups WHERE json_extract(record, '$.status') IN ('STARTING','STOPPING','READY')").all().map(row => this.decode(row)!);
   }

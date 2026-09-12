@@ -3,14 +3,15 @@ import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
 
-import { stateRoot } from "../../packages/security/index.js";
+import { ensurePrivateDir, restrictSqlite, stateRoot } from "../../packages/security/index.js";
 
 /** A dedicated SQLite write transaction holds an OS file lock for the
  * daemon's lifetime, including while its event loop is stalled. The kernel
  * releases it after a crash. Never unlink this file to reclaim a lock. */
 export function acquireInstanceLock(file = path.join(stateRoot(), "run", "daemon-lock.sqlite")): { close(): void } | null {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
+  ensurePrivateDir(path.dirname(file));
   const db = new DatabaseSync(file);
+  restrictSqlite(file);
   try {
     // The single RESERVED writer lock is sufficient. EXCLUSIVE additionally
     // upgrades past other starters' transient read locks and can make both

@@ -1,7 +1,46 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { test } from "node:test";
 
 import { ScreenModel } from "../../packages/screen-model/index.js";
+
+test("corrupt or shapeless checkpoint files are ignored instead of thrown", async () => {
+  const previous = process.env.TERMBRIDGE_HOME;
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "tb-ckpt-"));
+  process.env.TERMBRIDGE_HOME = home;
+  try {
+    const { writeScreenCheckpoint, readScreenCheckpoint, checkpointPath } = await import("../../packages/screen-model/checkpoint.js");
+    await writeScreenCheckpoint("t1", 1, { cols: 80, rows: 24, cursor: { x: 0, y: 0 }, alt_screen: false, visible: ["ok"], scrollback: [], version: 3 });
+    assert.equal(readScreenCheckpoint("t1", 1)?.visible[0], "ok");
+    fs.writeFileSync(checkpointPath("t1", 1), "{not-json");
+    assert.equal(readScreenCheckpoint("t1", 1), null);
+    fs.writeFileSync(checkpointPath("t1", 1), JSON.stringify({ cols: 80 }));
+    assert.equal(readScreenCheckpoint("t1", 1), null);
+  } finally {
+    if (previous === undefined) delete process.env.TERMBRIDGE_HOME;
+    else process.env.TERMBRIDGE_HOME = previous;
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("idle snapshot() reuses the last complete snapshot instead of rebuilding", async () => {
+  const { cacheStatsReset, cacheStatsSnapshot } = await import("../../packages/protocol/cache-stats.js");
+  cacheStatsReset();
+  const screen = new ScreenModel(80, 10, 500);
+  try {
+    screen.write("idle-cache\n");
+    await screen.flush();
+    cacheStatsReset();
+    const first = screen.snapshot();
+    const second = screen.snapshot();
+    const stats = cacheStatsSnapshot()["screen.snapshot"];
+    assert.equal(first.version, second.version);
+    assert.equal(first, second);
+    assert.ok((stats?.hits ?? 0) >= 1, `expected a snapshot cache hit, got ${JSON.stringify(stats)}`);
+  } finally { screen.dispose(); }
+});
 
 test("snapshot watermark describes parsed output and cached snapshots remain immutable", async () => {
   const screen = new ScreenModel(80, 10, 500);

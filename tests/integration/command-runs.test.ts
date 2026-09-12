@@ -33,7 +33,12 @@ async function setup() {
   }
   async function finish(run: CommandRun) {
     const deadline = Date.now() + 10000;
-    while (["QUEUED", "RUNNING"].includes(registry.activity.run(run.run_id)!.status) && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 25));
+    while (Date.now() < deadline) {
+      const saved = readSavedRun(id, 1, run.run_id);
+      if (saved) registry.activity.updateRun(saved);
+      if (!["QUEUED", "RUNNING"].includes(registry.activity.run(run.run_id)!.status)) break;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
     const result = registry.activity.run(run.run_id)!;
     assert.equal(result.status, "COMPLETED", JSON.stringify(result));
     return result;
@@ -66,12 +71,40 @@ test("a running command rejects another run and Ctrl+C records completion", { ti
   const h = await setup();
   const first = await h.start(process.platform === "win32" ? "Start-Sleep -Seconds 60" : "sleep 60");
   assert.equal(first.accepted.ok, true);
+  const started = Date.now() + 5000;
+  while (Date.now() < started) {
+    const saved = readSavedRun(h.id, 1, first.run.run_id);
+    if (saved) h.registry.activity.updateRun(saved);
+    if (h.registry.activity.run(first.run.run_id)!.status !== "QUEUED") break;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  assert.equal(h.registry.activity.run(first.run.run_id)!.status, "RUNNING", "Ctrl+C is only meaningful once the tracked command has started");
   const next = await h.start("echo must-not-execute");
   assert.equal(next.accepted.code, "RUN_BUSY");
   await h.sessions.stop({ id: h.id, generation: 1, projectRoot: home });
   const result = await h.finish(first.run);
   assert.notEqual(result.exit_code, 0);
   assert.notEqual(h.registry.get(h.id)!.status, "EXITED");
+});
+
+test("soft stop on a queued run settles and does not leak RUN_BUSY", { timeout: 20000 }, async () => {
+  const h = await setup();
+  const first = await h.start("sleep 60");
+  assert.equal(first.accepted.ok, true);
+  await h.sessions.stop({ id: h.id, generation: 1, projectRoot: home });
+  const deadline = Date.now() + 5000;
+  let status = h.registry.activity.run(first.run.run_id)!.status;
+  while (Date.now() < deadline && ["QUEUED", "RUNNING"].includes(status)) {
+    const saved = readSavedRun(h.id, 1, first.run.run_id);
+    if (saved) h.registry.activity.updateRun(saved);
+    status = h.registry.activity.run(first.run.run_id)!.status;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  assert.notEqual(status, "QUEUED", `soft stop left the run ${status}; it must not stay QUEUED`);
+  const next = await h.start("printf ok");
+  assert.equal(next.accepted.ok, true, next.accepted.message);
+  assert.notEqual(next.accepted.code, "RUN_BUSY");
+  await h.finish(next.run);
 });
 
 test("zsh prompt hooks still execute after a failed tracked command", { skip: process.platform === "win32" }, async () => {

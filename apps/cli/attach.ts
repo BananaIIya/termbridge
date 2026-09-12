@@ -99,9 +99,15 @@ export async function runAttach(options: AttachOptions): Promise<number> {
     return 1;
   }
 
-  process.stderr.write(options.banner || (options.readOnly
-    ? `Attached to ${id} (read-only). Ctrl+] or Ctrl+C detaches.\n`
-    : `Attached to ${id}. Ctrl+] detaches. Ctrl+C goes to the shell.\n`));
+  const colsNow = process.stdout.columns || cols;
+  const defaultBanner = options.readOnly
+    ? (colsNow < 48
+      ? `ro ${id.slice(0, 8)}  ^] or ^C detaches\n`
+      : `Attached to ${id} (read-only). Ctrl+] or Ctrl+C detaches.\n`)
+    : (colsNow < 48
+      ? `${id.slice(0, 8)}  ^] detaches  ^C to shell\n`
+      : `Attached to ${id}. Ctrl+] detaches. Ctrl+C goes to the shell.\n`);
+  process.stderr.write(options.banner || defaultBanner);
   if (attached.screen?.visible) {
     process.stdout.write(attached.screen.visible.join("\r\n") + "\r\n");
   }

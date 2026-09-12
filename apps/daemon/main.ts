@@ -8,10 +8,12 @@ import {
   daemonLogPath,
   ensureStateDirs,
   launchAgentLogPath,
+  lockDownStateTree,
   pipeNameForUser,
   processExists,
   readPidFile,
   readWorkerMeta,
+  restrictToCurrentUser,
   stateRoot,
   writePidFile
 } from "../../packages/security/index.js";
@@ -48,7 +50,8 @@ function log(message: string): void {
   try {
     const file = daemonLogPath();
     rotateLog(file);
-    fs.appendFileSync(file, line);
+    fs.appendFileSync(file, line, { mode: 0o600 });
+    restrictToCurrentUser(file, "file");
   } catch {
     // ignore
   }
@@ -73,7 +76,9 @@ process.on("unhandledRejection", (error) => {
 });
 
 async function main(): Promise<void> {
+  if (process.platform !== "win32") process.umask(0o077);
   ensureStateDirs();
+  lockDownStateTree();
   let lock = acquireInstanceLock();
   if (!lock && process.env.TERMBRIDGE_LAUNCHD === "1" && await daemonAlreadyResponding()) {
     await requestPeerShutdown();
@@ -102,6 +107,7 @@ async function main(): Promise<void> {
         if (process.env.TERMBRIDGE_LAUNCHD === "1") {
           log(`launchd taking over from pid=${existing.pid}`);
           await requestPeerShutdown();
+          await waitForPidExit(existing.pid, existing.startedAt, 10_000);
         } else {
           log(`already running pid=${existing.pid}`);
           process.stdout.write(`${JSON.stringify({ ok: true, already_running: true, pid: existing.pid })}\n`);
@@ -193,6 +199,10 @@ async function main(): Promise<void> {
       sessions.disconnectAll();
     }
     await ipc.close();
+    const hold = Number(process.env.TERMBRIDGE_SHUTDOWN_HOLD_MS);
+    if (Number.isFinite(hold) && hold > 0) {
+      await new Promise((resolve) => setTimeout(resolve, Math.min(hold, 30_000)));
+    }
     registry.close();
     process.exit(signal === "uncaughtException" ? 1 : 0);
   };
@@ -204,7 +214,8 @@ async function main(): Promise<void> {
 
 function truncateFile(file: string): void {
   try {
-    fs.writeFileSync(file, "");
+    fs.writeFileSync(file, "", { mode: 0o600 });
+    restrictToCurrentUser(file, "file");
   } catch {
     // ignore
   }
@@ -223,8 +234,10 @@ function maybeStopCrashLoop(): void {
   const now = Date.now();
   times = times.filter((stamp) => now - stamp < 60_000).concat(now);
   try {
-    fs.mkdirSync(path.dirname(marker), { recursive: true });
-    fs.writeFileSync(marker, JSON.stringify(times));
+    fs.mkdirSync(path.dirname(marker), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(marker, JSON.stringify(times), { mode: 0o600 });
+    restrictToCurrentUser(path.dirname(marker), "dir");
+    restrictToCurrentUser(marker, "file");
   } catch {
     // ignore
   }
@@ -235,6 +248,7 @@ function maybeStopCrashLoop(): void {
 }
 
 async function requestPeerShutdown(): Promise<void> {
+  const peer = readPidFile();
   try {
     const client = new DaemonClient();
     try {
@@ -245,11 +259,15 @@ async function requestPeerShutdown(): Promise<void> {
   } catch {
     // peer may already be gone
   }
-  const deadline = Date.now() + 8000;
+  if (peer?.pid) await waitForPidExit(peer.pid, peer.startedAt, 10_000);
+}
+
+async function waitForPidExit(pid: number, startedAt: number | null | undefined, ms: number): Promise<void> {
+  const deadline = Date.now() + ms;
   while (Date.now() < deadline) {
-    const peer = readPidFile();
-    if (!peer || !processMatchesStart(peer.pid, peer.startedAt, { fresh: true })) return;
-    await new Promise((resolve) => setTimeout(resolve, 100));
+    if (!processExists(pid)) return;
+    if (startedAt != null && !processMatchesStart(pid, startedAt, { fresh: true })) return;
+    await new Promise((resolve) => setTimeout(resolve, 50));
   }
 }
 

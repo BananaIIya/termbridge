@@ -12,6 +12,7 @@ export class OutputPump {
   private paused = false;
   private closed = false;
   private dropped = 0;
+  private failure: string | null = null;
   static readonly CHUNK_BYTES = 16 * 1024;
   static readonly HIGH_WATER_BYTES = 64 * 1024;
   // Normal PTYs stop at HIGH_WATER_BYTES. This cap also bounds already queued
@@ -29,6 +30,7 @@ export class OutputPump {
   get pendingBytes(): number { return this.bytes; }
   get degraded(): boolean { return this.retryAt > 0; }
   get droppedBytes(): number { return this.dropped; }
+  get lastError(): string | null { return this.failure; }
 
   push(text: string): void {
     if (this.closed || !text) return;
@@ -53,10 +55,11 @@ export class OutputPump {
     else this.schedule(50);
   }
 
-  flush(): Promise<void> {
-    if (this.closed) return Promise.resolve();
+  flush(force = false): Promise<void> {
+    if (this.closed && !force) return Promise.resolve();
     if (this.retryAt && Date.now() + 60_000 < this.retryAt) this.retryAt = 0;
-    if (Date.now() < this.retryAt) return Promise.resolve();
+    if (!force && Date.now() < this.retryAt) return Promise.resolve();
+    if (force) this.retryAt = 0;
     if (this.task) return this.task;
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
@@ -71,6 +74,24 @@ export class OutputPump {
     let timer: NodeJS.Timeout | undefined;
     await Promise.race([this.flush(), new Promise<void>((resolve) => { timer = setTimeout(resolve, ms); })]);
     if (timer) clearTimeout(timer);
+  }
+
+  /** Exit path: ignore backoff and keep retrying until idle or the budget expires. */
+  async flushUntilIdle(ms: number): Promise<void> {
+    const deadline = Date.now() + ms;
+    const wasClosed = this.closed;
+    this.closed = false;
+    this.retryAt = 0;
+    this.delay = 20;
+    try {
+      while (this.bytes > 0 && Date.now() < deadline) {
+        this.retryAt = 0;
+        await this.flush(true);
+        if (this.bytes > 0) await new Promise((resolve) => setTimeout(resolve, 15));
+      }
+    } finally {
+      this.closed = wasClosed;
+    }
   }
 
   close(): void {
@@ -109,12 +130,14 @@ export class OutputPump {
       this.retryBatch = data;
       try { await this.io.append(data); }
       catch (error) {
+        this.failure = error instanceof Error ? error.message : String(error);
         this.retryAt = Date.now() + this.delay;
         this.schedule(this.delay);
         this.delay = Math.min(5000, this.delay * 2);
         try { this.io.error?.(error); } catch { /* diagnostics cannot break retries */ }
         return;
       }
+      this.failure = null;
       this.retryAt = 0;
       this.delay = 250;
       this.retryBatch = null;

@@ -28,7 +28,7 @@ let loaded = false;
 try {
   const plist = launchAgentPlist({ executable: process.execPath,
     args: [path.resolve("dist/apps/daemon/main.js")], cwd: process.cwd(), state: home,
-    env: { ...process.env, TERMBRIDGE_SHELL: "/bin/zsh" } }).replaceAll(LAUNCH_AGENT_LABEL, label).replace("<integer>10</integer>", "<integer>1</integer>");
+    env: { ...process.env, TERMBRIDGE_SHELL: "/bin/zsh" }, label }).replace("<integer>10</integer>", "<integer>1</integer>");
   // Isolate interactive startup files for workers in this temporary service.
   // spawnManagedPty only keeps ZDOTDIR via TERMBRIDGE_ZDOTDIR (copied into the
   // plist from the test helper) -- injecting ZDOTDIR here would be stripped.
@@ -69,7 +69,7 @@ try {
   assert.equal(recovered.terminal.worker_pid, workerPid, "worker must survive an automatically restarted daemon");
   const doctor = await client.request<{ capabilities: { native_screen_capture: boolean } }>("terminal.doctor", { project_root: home });
   assert.equal(doctor.capabilities.native_screen_capture, false);
-  assert.equal((await client.request("terminal.delete", { id, project_root: home })).ok, true);
+  assert.equal((await client.request("terminal.delete", { generation: 1, id, project_root: home })).ok, true);
   await client.request("daemon.shutdown", { kill_workers: true });
   console.log(JSON.stringify({ ok: true, bootstrap: true, clean_stop: true, worker_survived: true, restart_recovered: true, crash_restart: true }));
 } catch (error) {

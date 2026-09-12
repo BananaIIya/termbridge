@@ -12,11 +12,15 @@ import {
   encodeFrame,
   FrameParser,
   HEARTBEAT_MISS_LIMIT,
+  invalidInputText,
   isUnsafeRegex,
+  MAX_INPUT_BYTES,
   MAX_READ_BYTES,
   MAX_READ_LINES,
   MAX_SEARCH_HITS,
   MCP_INSTRUCTIONS,
+  ReasonCode,
+  failResult,
   recordHeartbeatResult,
   SequencedOutputWriter,
   stripAnsi
@@ -24,6 +28,13 @@ import {
 import { claimPasteCommand } from "../../packages/ipc-client/index.js";
 import { daemonEntry } from "../../packages/ipc-client/index.js";
 import { workerEntry } from "../../apps/daemon/worker-spawn.js";
+
+test("RESOURCE_EXHAUSTED is a public reason code for inflight and OS resource failures", () => {
+  assert.equal(ReasonCode.RESOURCE_EXHAUSTED, "RESOURCE_EXHAUSTED");
+  const result = failResult(ReasonCode.RESOURCE_EXHAUSTED, "too many in-flight requests");
+  assert.equal(result.ok, false);
+  assert.equal(result.code, "RESOURCE_EXHAUSTED");
+});
 
 test("cursor round-trips", () => {
   const encoded = encodeCursor({ terminalId: "abc-123", generation: 2, nextSeq: 40 });
@@ -35,6 +46,15 @@ test("invalid cursors are rejected", () => {
   assert.equal(decodeCursor("nope"), null);
   assert.equal(decodeCursor("tb1:id:0:1"), null);
   assert.equal(decodeCursor("tb1:id:1:no"), null);
+});
+
+test("invalidInputText rejects empty, NUL and oversize payloads", () => {
+  assert.equal(invalidInputText(""), "text is empty");
+  assert.equal(invalidInputText("", { allowEmpty: true }), null);
+  assert.match(invalidInputText("a\0b") || "", /NUL/);
+  assert.equal(invalidInputText("中文😀"), null);
+  assert.match(invalidInputText("x".repeat(MAX_INPUT_BYTES + 1)) || "", /exceeds/);
+  assert.equal(invalidInputText("x".repeat(MAX_INPUT_BYTES)), null);
 });
 
 test("instructions stay within 512 characters", () => {

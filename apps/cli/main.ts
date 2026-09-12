@@ -237,10 +237,12 @@ async function runClientCommand(client: DaemonClient, cmd: string, sub?: string)
   if (cmd === "delete") {
     const id = arg("--id") || sub;
     if (!id) throw new Error("delete requires an id");
+    const generation = Number(arg("--generation"));
+    if (!Number.isInteger(generation) || generation < 1) {
+      throw new Error("delete requires --generation with a positive integer from inspect");
+    }
     const result = await client.request("terminal.delete", {
-      id,
-      keep_logs: has("--keep-logs"),
-      project_root: project
+      id, generation, keep_logs: has("--keep-logs"), project_root: project
     });
     printResult(result);
     return;
@@ -385,13 +387,13 @@ Usage:
   termbridge inspect [--id ID|--name NAME] [--project PATH]
   termbridge read --cursor CURSOR
   termbridge send --id ID --generation N --text TEXT
-  termbridge stop --id ID --generation N
-  termbridge delete --id ID [--keep-logs]
+  termbridge stop --id ID --generation N [--force]
+  termbridge delete --id ID --generation GENERATION [--keep-logs]
   termbridge attach [--name NAME|--id ID] [--project PATH] [--create] [--read-only]
   termbridge attach-or-create [--name NAME] [--project PATH]
   termbridge claim-prepare --name NAME [--project PATH] [--command CMD]
   termbridge claim --token TOKEN [--no-attach]
-  termbridge wait [--id ID|--name NAME] [--pattern TEXT] [--regex] [--timeout MS] [--exit]
+  termbridge wait [--id ID|--name NAME] [--cursor CURSOR] [--pattern TEXT] [--regex] [--timeout MS] [--exit]
   termbridge search --query TEXT [--id ID|--name NAME] [--regex]
   termbridge lease --id ID --generation N [--ttl MS] [--release]
   termbridge ui [--port 17890]
@@ -399,6 +401,11 @@ Usage:
   termbridge codex list [--project PATH] [--limit N]
   termbridge codex read --thread ID [--project PATH] [--limit N]
   termbridge codex read --latest [--project PATH] [--limit N]
+
+Notes:
+  stop       Default sends Ctrl+C; the shell stays up. --force kills the worker and PTY.
+  delete     Stops a running terminal, then removes its registry row. --keep-logs retains output logs.
+  uninstall  Stops managed terminals first. --purge deletes local state. --force continues if stop fails.
 
 Extended terminal workflows (use --project PATH to select a project):
 ${EXTENSIONS_HELP}

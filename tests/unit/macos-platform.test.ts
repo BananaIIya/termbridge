@@ -16,9 +16,12 @@ import {
   releaseIdleSleepAssertion
 } from "../../packages/process-control/index.js";
 import {
+  defaultStateRoot,
   excludeVolatileStateFromBackups,
   includeVolatileStateInBackups,
   isPathAllowed,
+  launchAgentLabel,
+  launchAgentPlistPath,
   normalizePath,
   pipeNameForUser,
   prepareSocketDirectory,
@@ -77,7 +80,7 @@ test("LaunchAgent plist parses with literal paths and restart/worker policies", 
   const file = path.join(root, "test.plist");
   const special = `/Users/test/项目 & ' $x <local>`;
   try {
-    fs.writeFileSync(file, launchAgentPlist({ executable: process.execPath, args: [`${special}/daemon.js`], cwd: special, state: root }));
+    fs.writeFileSync(file, launchAgentPlist({ executable: process.execPath, args: [`${special}/daemon.js`], cwd: special, state: root, label: "io.termbridge.daemon" }));
     const plist = JSON.parse(execFileSync("/usr/bin/plutil", ["-convert", "json", "-o", "-", file], { encoding: "utf8" }));
     assert.deepEqual(plist.ProgramArguments, [process.execPath, `${special}/daemon.js`]);
     assert.equal(plist.WorkingDirectory, special);
@@ -92,12 +95,13 @@ test("LaunchAgent plist parses with literal paths and restart/worker policies", 
     assert.equal(plist.EnvironmentVariables.TERMBRIDGE_LAUNCHD, "1");
     assert.equal(plist.EnvironmentVariables.TERMBRIDGE_ZDOTDIR, undefined);
     assert.match(plist.EnvironmentVariables.PATH, /opt\/homebrew\/bin/);
-    assert.equal(plist.Umask, undefined);
+    // 63 decimal is umask 077: login-start files stay 0600/0700 even if the user umask is 000.
+    assert.equal(plist.Umask, 63);
 
     const zdot = "/tmp/tb-isolated-zdot";
     fs.writeFileSync(file, launchAgentPlist({
       executable: process.execPath, args: [`${special}/daemon.js`], cwd: special, state: root,
-      env: { TERMBRIDGE_ZDOTDIR: zdot }
+      env: { TERMBRIDGE_ZDOTDIR: zdot }, label: "io.termbridge.daemon"
     }));
     const withZdot = JSON.parse(execFileSync("/usr/bin/plutil", ["-convert", "json", "-o", "-", file], { encoding: "utf8" }));
     assert.equal(withZdot.EnvironmentVariables.TERMBRIDGE_ZDOTDIR, zdot);
@@ -124,19 +128,23 @@ test("Mac keeps the volatile state tree out of Time Machine and Spotlight, rever
   process.env.TERMBRIDGE_HOME = root;
   try {
     const dir = path.join(root, "state");
+    const workers = path.join(dir, "workers");
+    const logs = path.join(dir, "logs");
     assert.match(execFileSync("/usr/bin/tmutil", ["isexcluded", dir.replace(/\/state$/, "")], { encoding: "utf8" }), /Included/);
 
     const result = excludeVolatileStateFromBackups();
     assert.equal(result.spotlight, true);
-    assert.ok(fs.existsSync(path.join(dir, ".metadata_never_index")));
+    assert.equal(fs.existsSync(path.join(dir, ".metadata_never_index")), false, "whole state/ must not be Spotlight-skipped");
+    assert.ok(fs.existsSync(path.join(logs, ".metadata_never_index")));
     if (result.timeMachine) {
-      assert.match(execFileSync("/usr/bin/tmutil", ["isexcluded", dir], { encoding: "utf8" }), /Excluded/);
+      assert.match(execFileSync("/usr/bin/tmutil", ["isexcluded", workers], { encoding: "utf8" }), /Excluded/);
+      assert.match(execFileSync("/usr/bin/tmutil", ["isexcluded", dir], { encoding: "utf8" }), /Included/, "registry and tblogs must stay in Time Machine");
     }
 
     includeVolatileStateInBackups();
-    assert.equal(fs.existsSync(path.join(dir, ".metadata_never_index")), false);
+    assert.equal(fs.existsSync(path.join(logs, ".metadata_never_index")), false);
     if (result.timeMachine) {
-      assert.match(execFileSync("/usr/bin/tmutil", ["isexcluded", dir], { encoding: "utf8" }), /Included/);
+      assert.match(execFileSync("/usr/bin/tmutil", ["isexcluded", workers], { encoding: "utf8" }), /Included/);
     }
   } finally {
     if (previous === undefined) delete process.env.TERMBRIDGE_HOME;
@@ -188,4 +196,29 @@ test("Mac refreshStartTimes warms many pids without changing identity answers", 
   // neighbour's cached value.
   refreshStartTimes([process.pid, 999_999]);
   assert.equal(processMatchesStartStrict(999_999, started, { fresh: false }), false);
+});
+
+test("isolated TERMBRIDGE_HOME must not use the production LaunchAgent plist", mac, () => {
+  const isolated = fs.mkdtempSync(path.join(os.tmpdir(), "tb-agent-home-"));
+  const previousHome = process.env.TERMBRIDGE_HOME;
+  const previousLabel = process.env.TERMBRIDGE_LAUNCH_AGENT_LABEL;
+  const productionPlist = path.join(os.homedir(), "Library", "LaunchAgents", "io.termbridge.daemon.plist");
+  process.env.TERMBRIDGE_HOME = isolated;
+  delete process.env.TERMBRIDGE_LAUNCH_AGENT_LABEL;
+  try {
+    const label = launchAgentLabel();
+    const file = launchAgentPlistPath();
+    assert.match(label, /^io\.termbridge\.daemon\.home-[0-9a-f]{12}$/);
+    assert.notEqual(file, productionPlist);
+    assert.ok(file.startsWith(isolated), file);
+    assert.notEqual(path.resolve(isolated), path.resolve(defaultStateRoot()));
+    process.env.TERMBRIDGE_LAUNCH_AGENT_LABEL = "io.termbridge.daemon";
+    assert.throws(() => launchAgentLabel(), /production LaunchAgent label/);
+  } finally {
+    if (previousHome === undefined) delete process.env.TERMBRIDGE_HOME;
+    else process.env.TERMBRIDGE_HOME = previousHome;
+    if (previousLabel === undefined) delete process.env.TERMBRIDGE_LAUNCH_AGENT_LABEL;
+    else process.env.TERMBRIDGE_LAUNCH_AGENT_LABEL = previousLabel;
+    fs.rmSync(isolated, { recursive: true, force: true });
+  }
 });

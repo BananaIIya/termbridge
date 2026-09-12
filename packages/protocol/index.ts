@@ -1,6 +1,18 @@
 import { matchRegexBatch } from "./budgeted-regex.js";
 export { MAX_REGEX_BATCH_CHARS, MAX_REGEX_BATCH_LINES } from "./budgeted-regex.js";
+export { rpcTrace } from "./rpc-trace.js";
+export {
+  cacheHit,
+  cacheMiss,
+  cacheInvalidate,
+  cacheExtra,
+  cacheStatsSnapshot,
+  cacheStatsReset,
+  cacheEnabled
+} from "./cache-stats.js";
 export const PROTOCOL_VERSION = 1;
+/** Inspect/MCP default off-screen tail. Full history is terminal.read. */
+export const INSPECT_SCROLLBACK_LINES = 50;
 export const CURSOR_PREFIX = "tb1";
 export const PRODUCT_VERSION = "0.1.0";
 
@@ -9,7 +21,17 @@ export const DEFAULT_READ_LINES = 200;
 export const MAX_READ_BYTES = 1024 * 1024;
 export const MAX_READ_LINES = 5000;
 export const MAX_SEARCH_HITS = 100;
+export const MAX_INPUT_BYTES = 65536;
 export const HEARTBEAT_MISS_LIMIT = 3;
+
+/** Returns an error message when `text` is not legal PTY input. */
+export function invalidInputText(text: string, options?: { allowEmpty?: boolean }): string | null {
+  if (typeof text !== "string") return "text must be a string";
+  if (text.includes("\0")) return "NUL bytes are not allowed";
+  if (Buffer.byteLength(text) > MAX_INPUT_BYTES) return `text exceeds ${MAX_INPUT_BYTES} bytes`;
+  if (!options?.allowEmpty && text.length === 0) return "text is empty";
+  return null;
+}
 
 export function clampPositiveInt(value: unknown, fallback: number, max: number, min = 1): number {
   const n = typeof value === "number" ? value : Number(value);
@@ -71,6 +93,8 @@ export const ReasonCode = {
   AUTH_SCOPE_DENIED: "AUTH_SCOPE_DENIED",
   PATH_NOT_ALLOWED: "PATH_NOT_ALLOWED",
   DAEMON_UNAVAILABLE: "DAEMON_UNAVAILABLE",
+  PROTOCOL_MISMATCH: "PROTOCOL_MISMATCH",
+  RESOURCE_EXHAUSTED: "RESOURCE_EXHAUSTED",
   WAIT_TIMEOUT: "WAIT_TIMEOUT",
   CLAIM_INVALID: "CLAIM_INVALID",
   CLAIM_EXPIRED: "CLAIM_EXPIRED",
@@ -427,9 +451,11 @@ export type TerminalSummary = {
   pid: number | null;
   worker_pid?: number | null;
   cwd: string;
+  created_at?: number;
   last_output_at: number | null;
   latest_seq: number;
   reachable: boolean;
+  snapshot?: { sampled_at: number | null; stale: boolean; consecutive_failures: number; last_failure_at: number | null };
   exit_code?: number | null;
   exit_signal?: number | null;
   termination_reason?: string | null;

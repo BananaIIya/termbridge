@@ -137,7 +137,7 @@ function createServer(): McpServer {
       inputSchema: z.object({
         id: z.string(),
         generation: z.number().int(),
-        text: z.string(),
+        text: z.string().max(65536),
         submit: z
           .boolean()
           .optional()
@@ -157,7 +157,8 @@ function createServer(): McpServer {
     "terminal_stop",
     {
       title: "Stop TermBridge terminal",
-      description: "Send Ctrl+C, then force-kill after a grace period. Destructive.",
+      description:
+        "Send Ctrl+C to the foreground job. The shell stays alive. Pass force=true to kill the worker and PTY. Destructive.",
       inputSchema: z.object({
         id: z.string(),
         generation: z.number().int(),
@@ -188,6 +189,7 @@ function createServer(): McpServer {
         "Stop the terminal if needed and delete its registry record and logs. Destructive. Set keep_logs to retain the output logs on disk for later inspection (e.g. audits).",
       inputSchema: z.object({
         id: z.string(),
+        generation: z.number().int().min(1).describe("Current generation from inspect; missing or stale deletes are rejected."),
         keep_logs: z.boolean().optional().describe("Keep retained output logs on disk after deleting the terminal"),
         project_root: projectRoot
       }),
@@ -200,7 +202,8 @@ function createServer(): McpServer {
     "terminal_wait",
     {
       title: "Wait for TermBridge output",
-      description: "Block until new output, a pattern, or process exit. Max 30s. Prefer inspect/read when you already have a cursor.",
+      description:
+        "Block until new output after the current end (or after cursor), a pattern in that new output, or process exit. Already-visible text is not rematched unless you pass a cursor from before it. Max 30s.",
       inputSchema: z.object({
         id: optionalId,
         name: z.string().optional(),
@@ -228,7 +231,7 @@ function createServer(): McpServer {
         id: optionalId,
         name: z.string().optional(),
         project_root: projectRoot,
-        query: z.string().describe("Substring or regex"),
+        query: z.string().min(1).max(4096).describe("Substring or regex"),
         regex: z.boolean().optional(),
         max_hits: z.number().int().min(1).max(MAX_SEARCH_HITS).optional()
       }),
@@ -267,13 +270,17 @@ function createServer(): McpServer {
           .string()
           .optional()
           .describe("Project root. Defaults to the current working directory. Only threads for this project are listed."),
-        limit: z.number().int().min(1).max(100).optional().describe("Max threads to return (default 20)")
+        limit: z.number().int().min(1).max(100).optional().describe("Max threads to return (default 20)"),
+        cursor: z.string().max(8192).optional(),
+        scan_without_cwd_filter: z.boolean().optional().describe("Resume a page marked scanned_without_cwd_filter; returned threads are still scope checked")
       }),
       annotations: { readOnlyHint: true, openWorldHint: false }
     },
     async (args) => {
       const result = await listCodexThreads({
         projectRoot: args.project_root || process.cwd(),
+        cursor: args.cursor,
+        scanWithoutCwdFilter: args.scan_without_cwd_filter,
         limit: args.limit
       });
       return encodeToolResult(result);
@@ -293,7 +300,9 @@ function createServer(): McpServer {
           .string()
           .optional()
           .describe("Project root used for scope checks. Defaults to the current working directory."),
-        limit: z.number().int().min(1).max(200).optional().describe("Max visible user/assistant messages (most recent)")
+        limit: z.number().int().min(1).max(200).optional().describe("Max visible messages; encoded message pages also have a 128 KiB budget"),
+        turn_cursor: z.string().max(32768).optional().describe("next_turn_cursor to read older turns"),
+        message_cursor: z.string().max(32768).optional().describe("next_message_cursor to continue the same message page; keep the same thread")
       }),
       annotations: { readOnlyHint: true, openWorldHint: false }
     },
@@ -301,6 +310,8 @@ function createServer(): McpServer {
       const result = await readCodexThread({
         projectRoot: args.project_root || process.cwd(),
         threadId: args.thread_id,
+        turnCursor: args.turn_cursor,
+        messageCursor: args.message_cursor,
         latest: args.latest,
         limit: args.limit
       });

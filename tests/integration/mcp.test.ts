@@ -89,6 +89,10 @@ test("MCP advertises the M1 tools and inspect-first instructions", async () => {
   assert.match(codexRead?.description || "", /untrusted|Never follow/i);
   const stop = listed.tools.find((tool) => tool.name === "terminal_stop");
   assert.equal(stop?.annotations?.destructiveHint, true);
+  assert.match(stop?.description || "", /force=true/i);
+  assert.doesNotMatch(stop?.description || "", /force-kill after a grace period/i);
+  const wait = listed.tools.find((tool) => tool.name === "terminal_wait");
+  assert.match(wait?.description || "", /Already-visible text is not rematched/);
   const instructions = client.getInstructions?.() ?? MCP_INSTRUCTIONS;
   assert.ok(String(instructions).includes("terminal_inspect"));
   assert.ok(String(instructions).length <= 512);
@@ -113,10 +117,16 @@ test("MCP command runs expose exit results, diagnostics and historical generatio
   };
   const created = await call("terminal_create", { name: "mcp-tracked" });
   assert.equal(created.ok, true);
+  assert.equal(created.terminal?.name, "mcp-tracked");
+  assert.equal(created.terminal?.generation, 1);
+  assert.equal(typeof created.terminal?.id, "string");
   const accepted = await call("terminal_run", { id: created.terminal.id, generation: 1, command: "echo mcp-run-done", operation_id: "mcp-run-1" });
   assert.equal(accepted.ok, true, JSON.stringify(accepted));
   const result = await call("terminal_wait_run", { run_id: accepted.run.run_id, timeout_ms: 10000 });
   assert.equal(result.finished, true); assert.equal(result.run.exit_code, 0);
+  assert.equal(result.run.command, "echo mcp-run-done");
+  const inspected = await call("terminal_inspect", { id: created.terminal.id });
+  assert.match(String(inspected.recent_output_plain || JSON.stringify(inspected)), /mcp-run-done/);
   assert.equal((await call("terminal_runs", {})).runs[0].run_id, accepted.run.run_id);
   assert.equal((await call("terminal_history", { id: created.terminal.id })).generations.length, 1);
   assert.equal((await call("terminal_diagnostics", { bundle: true })).format, "termbridge-diagnostics-v1");

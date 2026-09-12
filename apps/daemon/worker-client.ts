@@ -1,7 +1,7 @@
 import net from "node:net";
 
-import { encodeFrame, FrameParser, type JsonRpcNotification, type JsonRpcRequest, type JsonRpcResponse } from "../../packages/protocol/index.js";
-import { readOrCreateToken } from "../../packages/security/index.js";
+import { encodeFrame, FrameParser, rpcTrace, type JsonRpcNotification, type JsonRpcRequest, type JsonRpcResponse } from "../../packages/protocol/index.js";
+import { currentAuthToken } from "../../packages/security/index.js";
 
 export class WorkerClient {
   private socket: net.Socket | null = null;
@@ -13,12 +13,17 @@ export class WorkerClient {
 
   constructor(
     private readonly pipe: string,
-    private readonly token = readOrCreateToken()
+    private readonly tokenOverride?: string
   ) {}
+
+  private auth(): string {
+    return this.tokenOverride ?? currentAuthToken();
+  }
 
   async connect(timeoutMs = 4000): Promise<void> {
     if (this.socket && !this.socket.destroyed) return;
     if (this.connecting) return this.connecting.promise;
+    const t0 = performance.now();
     const socket = net.connect(this.pipe);
     const parser = new FrameParser();
     const promise = new Promise<void>((resolve, reject) => {
@@ -41,6 +46,7 @@ export class WorkerClient {
         settled = true;
         clearTimeout(timer);
         this.socket = socket;
+        rpcTrace({ src: "worker-client", kind: "connect", pipe: this.pipe, ms: Number((performance.now() - t0).toFixed(3)) });
         resolve();
       });
       socket.on("data", (chunk) => {
@@ -100,7 +106,9 @@ export class WorkerClient {
     const socket = this.socket;
     if (!socket || socket.destroyed) throw new Error("worker is not connected");
     const id = this.nextId++;
-    const payload: JsonRpcRequest = { jsonrpc: "2.0", id, method, params, auth: this.token };
+    const payload: JsonRpcRequest = { jsonrpc: "2.0", id, method, params, auth: this.auth() };
+    const reqFrame = encodeFrame(payload);
+    const t0 = performance.now();
     const raw = await new Promise<JsonRpcResponse>((resolve, reject) => {
       const entry = { socket, resolve };
       const timer = setTimeout(() => {
@@ -113,12 +121,23 @@ export class WorkerClient {
       };
       this.pending.set(id, entry);
       try {
-        socket.write(encodeFrame(payload));
+        socket.write(reqFrame);
       } catch (error) {
         clearTimeout(timer);
         this.pending.delete(id);
         reject(error);
       }
+    });
+    const ms = Number((performance.now() - t0).toFixed(3));
+    const respBytes = Buffer.byteLength(JSON.stringify(raw), "utf8") + 4;
+    rpcTrace({
+      src: "worker-client",
+      kind: "rpc",
+      method,
+      reqBytes: reqFrame.length,
+      respBytes,
+      ms,
+      error: "error" in raw
     });
     if ("error" in raw) {
       throw new Error(raw.error.message);
@@ -128,7 +147,7 @@ export class WorkerClient {
 
   notify(method: string, params: Record<string, unknown> = {}): void {
     if (!this.socket || this.socket.destroyed) return;
-    this.socket.write(encodeFrame({ jsonrpc: "2.0", method, params, auth: this.token }));
+    this.socket.write(encodeFrame({ jsonrpc: "2.0", method, params, auth: this.auth() }));
   }
 
   close(): void {

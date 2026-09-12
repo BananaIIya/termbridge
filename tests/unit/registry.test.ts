@@ -2,10 +2,13 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { test } from "node:test";
+import { after, test } from "node:test";
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), "tb-registry-"));
 process.env.TERMBRIDGE_HOME = home;
+after(() => {
+  try { fs.rmSync(home, { recursive: true, force: true }); } catch { /* ignore */ }
+});
 
 const { Registry } = await import("../../apps/daemon/registry.js");
 
