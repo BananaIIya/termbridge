@@ -4,9 +4,14 @@ import path from "node:path";
 import { quotePosixArg } from "../../packages/platform/index.js";
 
 // Keep the user's interactive zsh customizations out of automated PTY tests.
+// spawnManagedPty strips a host ZDOTDIR unless TERMBRIDGE_ZDOTDIR is set (or
+// ZDOTDIR lives under TERMBRIDGE_HOME). Setting only ZDOTDIR in tmp therefore
+// does nothing: workers start with the user's real startup files.
 if (process.platform !== "win32") {
-  process.env.ZDOTDIR = fs.mkdtempSync(path.join(os.tmpdir(), "tb-zsh-test-"));
-  process.on("exit", () => fs.rmSync(process.env.ZDOTDIR!, { recursive: true, force: true }));
+  const zdotdir = fs.mkdtempSync(path.join(os.tmpdir(), "tb-zsh-test-"));
+  process.env.ZDOTDIR = zdotdir;
+  process.env.TERMBRIDGE_ZDOTDIR = zdotdir;
+  process.on("exit", () => fs.rmSync(zdotdir, { recursive: true, force: true }));
 }
 
 export function outputCommand(text: string): string {

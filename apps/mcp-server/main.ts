@@ -19,6 +19,7 @@ import {
   PRODUCT_VERSION
 } from "../../packages/protocol/index.js";
 import { encodeToolResult } from "./result.js";
+import { registerExtensionTools } from "./extensions.js";
 
 assertInstructionsBudget();
 
@@ -57,6 +58,8 @@ function createServer(): McpServer {
       throw error;
     }
   }
+
+  registerExtensionTools(server, call);
 
   server.registerTool(
     "terminal_inspect",
@@ -130,7 +133,7 @@ function createServer(): McpServer {
     "terminal_send",
     {
       title: "Write to TermBridge terminal",
-      description: "Run a command in a TermBridge-managed session. Codex native tabs are read-only. Must pass the current generation from inspect.",
+      description: "Write raw interactive input to a TermBridge-managed session. Use terminal_run when a command needs a tracked exit result. Codex native tabs are read-only. Must pass the current generation from inspect.",
       inputSchema: z.object({
         id: z.string(),
         generation: z.number().int(),

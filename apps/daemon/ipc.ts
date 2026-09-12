@@ -17,16 +17,18 @@ import {
   type JsonRpcRequest,
   type JsonRpcResponse
 } from "../../packages/protocol/index.js";
-import { loadConfig, pipeNameForUser, readOrCreateToken } from "../../packages/security/index.js";
+import { loadConfig, normalizePath, pipeNameForUser, readOrCreateToken } from "../../packages/security/index.js";
 import { isProcessInJob } from "../../packages/process-control/index.js";
 import { buildDoctor } from "./doctor.js";
 import { independenceReport } from "./process-tree.js";
 import { Registry } from "./registry.js";
-import { SessionManager } from "./sessions.js";
+import { SessionManager, type AttachListener } from "./sessions.js";
+import { FeatureService } from "./features.js";
+import { RUNTIME } from "../../packages/protocol/runtime.js";
 
 type SocketAttach = {
   id: string;
-  listener: (event: { type: "output" | "exit"; data?: string; seq?: number; exitCode?: number | null }) => void;
+  listener: AttachListener;
 };
 
 type ConnectionState = {
@@ -35,6 +37,7 @@ type ConnectionState = {
 };
 
 export class IpcServer {
+  readonly features: FeatureService;
   private server: net.Server | null = null;
   private readonly token: string;
   private readonly startedAt = Date.now();
@@ -50,6 +53,7 @@ export class IpcServer {
     private readonly sessions: SessionManager
   ) {
     this.token = readOrCreateToken();
+    this.features = new FeatureService(registry, sessions);
   }
 
   listen(pipe = pipeNameForUser()): Promise<string> {
@@ -66,6 +70,7 @@ export class IpcServer {
   }
 
   close(): Promise<void> {
+    this.features.close();
     return new Promise((resolve) => {
       for (const socket of this.sockets) {
         try {
@@ -196,6 +201,18 @@ export class IpcServer {
     }
     const projectRoot = bindProjectRoot(state, params);
     switch (method) {
+      case "terminal.run": return this.features.run(projectRoot, params, clientId);
+      case "terminal.wait_run": return this.features.waitRun(projectRoot, String(params.run_id ?? ""), Number(params.timeout_ms ?? 5000));
+      case "terminal.runs": return this.features.listRuns(projectRoot, params);
+      case "terminal.events": return this.features.events(projectRoot, params);
+      case "terminal.history": return this.features.history(projectRoot, String(params.id ?? ""));
+      case "terminal.history_read": return this.features.historyRead(projectRoot, params);
+      case "terminal.history_search": return this.features.historyRead(projectRoot, params, true);
+      case "terminal.diagnostics": return this.features.diagnostics(projectRoot, params.bundle === true);
+      case "tasks.plan": return this.features.taskPlan(projectRoot, params);
+      case "tasks.start": return this.features.startTasks(projectRoot, params);
+      case "tasks.status": return this.features.taskStatus(projectRoot, params.group_id ? String(params.group_id) : undefined);
+      case "tasks.stop": return this.features.stopTasks(projectRoot, String(params.group_id ?? ""));
       case "ping":
         return { ok: true, pong: true, protocol: PROTOCOL_VERSION };
       case "health":
@@ -230,7 +247,7 @@ export class IpcServer {
         });
       case "terminal.send":
         if (isNotification) {
-          this.sessions.sendQuiet({
+          const sent = this.sessions.sendQuiet({
             id: String(params.id ?? ""),
             generation: Number(params.generation),
             text: String(params.text ?? ""),
@@ -238,6 +255,7 @@ export class IpcServer {
             clientId,
             projectRoot
           });
+          if (!sent.ok) socket.write(encodeFrame({ jsonrpc: "2.0", method: "terminal.input_rejected", params: { id: String(params.id ?? ""), code: sent.code, message: sent.message, holder: sent.holder, until: sent.until } }));
           return;
         }
         return this.sessions.send({
@@ -301,10 +319,10 @@ export class IpcServer {
           };
           writer.write(encodeFrame(note));
         };
-        const listener = (event: { type: "output" | "exit"; data?: string; seq?: number; exitCode?: number | null }) => {
+        const listener: AttachListener = (event) => {
           const note: JsonRpcNotification =
             event.type === "exit"
-              ? { jsonrpc: "2.0", method: "terminal.exit", params: { id, exit_code: event.exitCode ?? null } }
+              ? { jsonrpc: "2.0", method: "terminal.exit", params: { id, exit_code: event.exitCode ?? null, ...event.details } }
               : { jsonrpc: "2.0", method: "terminal.output", params: { id, data: event.data, seq: event.seq } };
           writer.write(encodeFrame(note), event.type === "output" ? event.seq : undefined);
         };
@@ -368,14 +386,13 @@ export class IpcServer {
           projectRoot
         });
       case "ui.status": {
-        const snap = this.sessions.snapshot();
+        const ids = new Set(this.registry.historyTerminals(normalizePath(projectRoot).key).map(row => String(row.id)));
+        const workers = this.sessions.workerHealth().filter(worker => ids.has(worker.id));
         return {
-          ok: true,
-          code: ReasonCode.OK,
-          message: "ok",
-          daemon: this.health(),
-          state_transitions: this.sessions.stateTransitions(20),
-          ...snap
+          daemon: { ...this.health(), live_terminals: this.sessions.liveIds().filter(id => ids.has(id)), workers },
+          state_transitions: this.sessions.stateTransitions(200).filter(transition => ids.has(transition.id)).slice(-20),
+          workers,
+          ...await this.features.diagnostics(projectRoot)
         };
       }
       case "daemon.shutdown": {
@@ -402,6 +419,7 @@ export class IpcServer {
       ok: true,
       product: "termbridged",
       version: PRODUCT_VERSION,
+      runtime: RUNTIME,
       protocol: PROTOCOL_VERSION,
       pid: process.pid,
       ppid: process.ppid,
@@ -424,6 +442,9 @@ function writeResponse(socket: net.Socket, response: JsonRpcResponse): void {
 }
 
 const WRITE_METHODS = new Set([
+  "terminal.run",
+  "tasks.start",
+  "tasks.stop",
   "terminal.create",
   "terminal.send",
   "terminal.stop",

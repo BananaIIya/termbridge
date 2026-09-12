@@ -1,0 +1,126 @@
+# 命令、任务组、事件与历史记录
+
+本轮扩展面向 macOS（zsh / bash）和现有 Windows PowerShell 接口；Linux 和 SSH 暂不扩展。命令跟踪需要新版 Worker。普通 `send` / attach 继续用于交互输入，只有通过 `run` 提交的命令才生成运行记录。
+
+## 命令结果与重试
+
+先用 `inspect` 取得终端的 `id` 和当前 `generation`，在空闲 shell 中执行：
+
+```sh
+termbridge run --project . --id ID --generation 1 \
+  --command 'npm run build' --operation-id build-20260909-01 --wait
+termbridge wait-run --project . --run-id RUN_ID --timeout 30000
+termbridge run-status --project . --run-id RUN_ID
+termbridge runs --project . --id ID
+```
+
+记录包含 `run_id`、`operation_id`、终端 / generation、命令、状态、开始 / 结束时间、开始 / 结束时的实际 cwd，以及退出码。工作目录通过 shell 集成读取；`cd` 会影响后续命令。命令完成后 shell 可以继续存活。`start_seq` / `end_seq` 是观察到的持久输出边界，文件标记和 PTY 输出经不同通道到达，不能用它们保证精确切出命令独占的输出。
+
+状态：`QUEUED`、`RUNNING`、`COMPLETED`、`INTERRUPTED`、`REJECTED`、`UNCERTAIN`。`COMPLETED` 还需检查 `exit_code === 0`；强制停止或 Worker 丢失可返回 `INTERRUPTED` 和未知退出码。`UNCERTAIN` 表示发送确认不明确，继续查询原记录，不能据此判断命令没有执行。等待超时只结束等待，命令继续运行。
+
+- `operation_id` 在同一项目内唯一。重复相同参数只返回已有记录；换命令、终端或 generation 返回 `OPERATION_CONFLICT`。被拒绝的操作也保留此身份，主动重试需使用新的 ID。
+- CLI 可自动生成 ID，但自动化调用应自己提供并保存 ID。MCP `terminal_run` 必须显式提供。断线后复用原 ID 查询，避免重复输入；这不等于能回滚命令已经产生的外部副作用。
+- 每个终端同时只接受一个 tracked run。已有命令运行时返回 `RUN_BUSY`；无法确认空闲提示符（例如交互程序、未提交输入、自定义 shell 集成被覆盖）返回 `RUN_NOT_READY`。
+- 返回前先持久保存操作，再交付 Worker。daemon 重启后从 Worker 的结果文件恢复，不自动重放。
+- `run --wait` / `wait-run` 的 CLI 退出状态：命令成功为 **0**，失败 / 中断 / 请求失败为 **1**，等待超时为 **2**。命令原始退出码在 JSON 的 `run.exit_code` 中。单次等待最长 30 秒；长任务重复等待同一个 ID。
+- 原生可执行文件在 PowerShell 下使用 `$LASTEXITCODE`，无非零原生退出码时失败状态映射为 1；包含多条语句的脚本仍需自行传播需要的失败状态。子进程后台化后，跟踪的是 shell 命令自身的结束，不能据此判断后台服务结束。
+
+命令文本和 cwd 存在本机运行记录中，直到删除终端且不保留日志；它们不会进入脱敏诊断包。删除这些记录也结束其操作 ID 的去重保留期。操作记录不会随日志轮转自动清理。列表和诊断页的命令预览最多 4,096 个字符，截断时带 `command_truncated: true`；用 `run-status` 查询完整记录。
+
+## 项目任务组
+
+项目根目录放置 `.termbridge.json`。仓库提供不会自动执行的 `.termbridge.example.json`，按项目实际命令调整后复制使用。
+
+```json
+{
+  "version": 1,
+  "tasks": {
+    "build": { "command": "npm run build", "timeout_ms": 300000 },
+    "api": {
+      "type": "service",
+      "command": "npm run dev",
+      "depends_on": ["build"],
+      "cwd": ".",
+      "env": { "PORT": "3000", "API_TOKEN": { "from_env": "DEV_API_TOKEN" } },
+      "ready": { "type": "http", "url": "http://127.0.0.1:3000/health", "timeout_ms": 30000 }
+    }
+  },
+  "groups": { "dev": ["api"] }
+}
+```
+
+```sh
+termbridge tasks plan --project . --group dev
+termbridge tasks start --project . --group dev --operation-id dev-001 --wait
+termbridge tasks status --project . --group-id GROUP_ID
+termbridge tasks stop --project . --group-id GROUP_ID
+```
+
+`plan` 只检查并返回执行顺序。启动前验证依赖、循环、目录和全部环境引用；依赖按拓扑顺序依次启动，共有依赖只执行一次。最多 30 个任务，配置文件最多 1 MiB，单条命令最多 64 KiB。任务名最多 24 个字符。`cwd` 必须是项目内部目录，符号链接逃逸也会拒绝。任务配置不能设置保留的 `TERMBRIDGE_*` 变量。
+
+`env` 支持字面量和 `{ "from_env": "NAME" }`。引用来自 **daemon 启动时的环境**，不是后来启动 CLI 的环境；缺失时整个组在创建进程前失败。通过 LaunchAgent / Scheduled Task 启动 daemon 时，需在其环境中提供变量。环境值不会写入任务组数据库记录或诊断包；命令本身仍然可能打印它们。`plan` 隐去环境字面量。
+
+任务默认 `type: "command"`，退出码为 0 后执行依赖它的任务；`timeout_ms` 默认 5 分钟，最大 1 小时。`type: "service"` 支持一种就绪检查：
+
+| ready.type | 条件 | 例子 |
+|---|---|---|
+| `log` | 该 generation 的日志包含字面字符串 | `{"type":"log","pattern":"Listening","timeout_ms":30000}` |
+| `port` | IPv4 回环端口可建立 TCP 连接 | `{"type":"port","port":3000}` |
+| `http` | 回环 HTTP(S) URL 返回 2xx，不跟随重定向 | `{"type":"http","url":"http://127.0.0.1:3000/health"}` |
+
+服务检查默认 30 秒，最大 5 分钟。没有 `ready` 时只确认命令已进入 `RUNNING`；生产性检查建议指定条件。端口 / HTTP 检查不能证明响应者就是当前进程，应使用独占开发端口。日志匹配包括终端保留输出，不是应用健康的长期保证。
+
+任务组全是短命令时结束为 `COMPLETED`；服务就绪为 `READY`，随后服务退出会将组标记 `FAILED`。超时 / 启动失败保留已创建的终端用于诊断，未启动的依赖不执行。`tasks stop` 逆序强制停止该组创建的原 generation；不会停止普通终端，发现 generation 被替换则返回 `NEEDS_ATTENTION`。命令超时不会偷偷终止进程，需要显式停止该组。
+
+启动使用独立的组 operation ID 去重；配置内容改变后复用旧 ID 会冲突。daemon 在启动编排中重启时，组显示 `NEEDS_ATTENTION`，已启动 Worker 继续存活，待执行命令不重放。查看记录、停止原组后，使用新 ID 开始新组。
+
+## 可续读事件与本机通知
+
+```sh
+termbridge events --project .
+termbridge events --project . --watch --cursor-file ./events.cursor.json
+termbridge events --project . --watch --cursor-file ./events.cursor.json --notify
+```
+
+事件包括 `run.running/completed/interrupted/rejected/uncertain`、`terminal.*` 状态变化、节流后的 `output.ready`、`storage.degraded/healthy` 和 `tasks.*` 状态变化。只包含事件元数据，读取输出仍用日志 API。
+
+每个项目保留最近 **5,000** 条事件。`next_cursor` 可跨 daemon 重启续读，游标必须属于同一项目；过旧时返回 `gap: true` 并继续提供尚保留的记录。消费者按 `event_id` 去重。查询一页最多 500 条，通过 `has_more` 判断是否继续读取。`--watch` 输出 JSONL；初次默认从当前时刻开始，`--from-start` 读取已保留事件。游标文件在输出后更新，异常退出可能让最后一批再次出现。
+
+`--notify` 是显式启用的本机系统通知，用于命令完成 / 中断、终端丢失、存储降级、任务就绪 / 失败；通知标题不含命令和输出。系统设置可能禁用通知；事件记录不依赖通知投递成功。UI 自行保存项目的事件游标。
+
+## 诊断页面与导出
+
+```sh
+termbridge ui --project . --port 4318
+termbridge diagnostics --live --project .
+termbridge diagnostics --bundle --project .
+termbridge diagnostics --output ./termbridge-diagnostics.json --project .
+```
+
+打开 `http://127.0.0.1:4318/`。页面每 2 秒刷新，显示 daemon / Worker 的加载时构建指纹、版本兼容性、存储状态、待落盘 / 丢弃字节数、重连次数、最近重连错误、命令结果、任务组、事件及历史 generation。
+
+构建指纹比较进程启动时加载的代码。新旧进程混用会显示 `Mixed builds detected`，旧 Worker 无诊断接口显示 `Some builds unavailable`。查看历史日志不会重启旧进程。页面仅提供本地只读接口。
+
+`--output` 和页面的 Export diagnostics 总是使用字段白名单脱敏：不含命令、终端输出、环境值、个人路径、终端名称、认证信息或原始错误文本。直接查看 `--live` 可显示敏感运行信息。已有离线诊断入口 `termbridge diagnostics [--summary] [--kind KIND] [--limit N]` 继续可用，不要求 daemon 在线。写入已有导出文件需显式 `--force`。
+
+## 历史 generation 与导出
+
+```sh
+termbridge history list --project . --id ID
+termbridge history read --project . --id ID --generation 1
+termbridge history search --project . --id ID --generation 1 --query ERROR
+termbridge history export --project . --id ID --generation 1 --output run.txt
+termbridge history export --project . --id ID --generation 1 --format html --output run.html
+```
+
+历史读取使用独立的 `tbh1:` 游标，可读取旧 generation；普通实时 `tb1:` 游标依然拒绝跨 generation 使用。读取结果包含 `gap`、`truncated`、`next_cursor` 和 `done`。日志保留策略已经清除的内容无法恢复。`delete --keep-logs` 后仍可用原终端 ID 读取历史。
+
+CLI 遍历该 generation 的保留日志，纯文本去掉 ANSI 样式，HTML 转义终端内容。导出默认上限 50 MiB，超过时清理临时文件并失败，可显式增加 `--max-bytes`。有日志缺口时插入可见标记。默认不覆盖已有文件。页面的 Save displayed text 仅保存当前显示页 / 搜索结果，整份导出使用 CLI。
+
+## MCP 与升级
+
+新增 `terminal_run`、`terminal_wait_run`、`terminal_runs`、`terminal_events`、`terminal_diagnostics`、`terminal_history`、`terminal_history_read`、`terminal_history_search`、`terminal_tasks`。后者通过 `action: plan/start/status/stop` 管理任务组。
+
+构建：`npm run typecheck && npm run build`。代码更新后需让 daemon 和 MCP 进程重新加载版本；旧 Worker 不会热替换，已有会话仍保留原版本功能。需要命令跟踪时创建新版 Worker，或在旧任务结束后重建终端。诊断页可核对各进程是否已加载新构建。本次实现不会自动安装、重启用户 daemon 或终止现有任务。
+
+本次真实验证环境为 macOS；Windows PowerShell 分支需 Windows 实机回归，系统通知需设备端验证。Shell hook 处理参考 [zsh hook 文档](https://zsh.sourceforge.io/Doc/Release/Functions.html)，PowerShell 退出状态参考 [Microsoft 自动变量文档](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_automatic_variables)。

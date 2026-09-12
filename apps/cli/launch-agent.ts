@@ -30,7 +30,7 @@ export function launchAgentPlist(input: {
     TERMBRIDGE_LAUNCHD: "1"
   };
   // Keep only the settings needed at login; do not persist arbitrary credentials.
-  for (const key of ["TERMBRIDGE_SHELL", "TERMBRIDGE_CODEX_BIN", "TERMBRIDGE_CODEX_TRANSPORT", "LANG", "LC_CTYPE", "LC_ALL"]) {
+  for (const key of ["TERMBRIDGE_SHELL", "TERMBRIDGE_ZDOTDIR", "TERMBRIDGE_CODEX_BIN", "TERMBRIDGE_CODEX_TRANSPORT", "LANG", "LC_CTYPE", "LC_ALL"]) {
     if (input.env?.[key]) env[key] = input.env[key]!;
   }
   // The daemon caps this file on every start; keep both sides on one helper so

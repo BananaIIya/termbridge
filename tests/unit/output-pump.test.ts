@@ -61,3 +61,45 @@ test("slow disk pauses producer, bounds records and resumes without losing UTF-8
   assert.equal(output, expected); assert.equal(pump.pendingBytes, 0); assert.equal(resumes, 1);
   pump.close();
 });
+
+test("persistent storage failure keeps backpressure until recovery", async () => {
+  let available = false; let paused = false; let resumes = 0;
+  const written: Buffer[] = [];
+  const pump = new OutputPump({
+    append: async (data) => { if (!available) throw Error("ENOSPC"); written.push(Buffer.from(data)); },
+    durable() {}, pause() { paused = true; }, resume() { paused = false; resumes++; }
+  });
+  try {
+    pump.push("small-first"); await pump.flush();
+    let expected = "small-first";
+    while (!paused) { const chunk = "中文🙂".repeat(1000); expected += chunk; pump.push(chunk); }
+    const pending = pump.pendingBytes;
+    await sleep(300);
+    assert.equal(paused, true);
+    assert.equal(resumes, 0);
+    assert.equal(pump.pendingBytes, pending);
+    assert.ok(pending < OutputPump.HIGH_WATER_BYTES + 10000);
+    available = true;
+    await sleep(550); await pump.flush();
+    assert.equal(paused, false);
+    assert.equal(resumes, 1);
+    assert.equal(pump.pendingBytes, 0);
+    assert.equal(Buffer.concat(written).toString(), expected);
+  } finally { pump.close(); }
+});
+
+test("unpausable output has a hard byte cap and reports every discarded byte", async () => {
+  const records: Buffer[] = [];
+  const pump = new OutputPump({ append: async data => { records.push(data); }, durable() {}, pause() {}, resume() {} });
+  const text = "中文🙂".repeat(1000000);
+  try {
+    pump.push(text);
+    assert.ok(pump.pendingBytes <= OutputPump.MAX_PENDING_BYTES);
+    assert.equal(pump.pendingBytes + pump.droppedBytes, Buffer.byteLength(text));
+    assert.ok(pump.droppedBytes > 0);
+    await pump.flush();
+    const result = Buffer.concat(records).toString();
+    assert.ok(text.startsWith(result));
+    assert.ok(!result.includes("�"));
+  } finally { pump.close(); }
+});

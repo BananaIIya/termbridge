@@ -150,12 +150,14 @@ for (const shell of ["/bin/zsh", "/bin/bash"]) {
     // zsh takes HISTFILE from /etc/zshrc as ${ZDOTDIR:-$HOME}/.zsh_history; bash
     // honours HISTFILE directly. Both keep this test off the real history file.
     const histFile = path.join(dot, shell.endsWith("zsh") ? ".zsh_history" : ".bash_history");
-    // tests/helpers/shell.ts owns ZDOTDIR for the whole file and removes it on
-    // exit, so put the originals back rather than deleting them.
+    // tests/helpers/shell.ts owns ZDOTDIR / TERMBRIDGE_ZDOTDIR for the whole file
+    // and removes them on exit, so put the originals back rather than deleting them.
     const previousZdotdir = process.env.ZDOTDIR;
+    const previousTbZdotdir = process.env.TERMBRIDGE_ZDOTDIR;
     const previousHistfile = process.env.HISTFILE;
     process.env.TERMBRIDGE_SHELL = shell;
     process.env.ZDOTDIR = dot;
+    process.env.TERMBRIDGE_ZDOTDIR = dot;
     process.env.HISTFILE = histFile;
     const secret = `s3cret-${randomUUID()}`;
     const id = randomUUID();
@@ -199,19 +201,51 @@ for (const shell of ["/bin/zsh", "/bin/bash"]) {
       killHomeWorkers();
       if (previousZdotdir === undefined) delete process.env.ZDOTDIR;
       else process.env.ZDOTDIR = previousZdotdir;
+      if (previousTbZdotdir === undefined) delete process.env.TERMBRIDGE_ZDOTDIR;
+      else process.env.TERMBRIDGE_ZDOTDIR = previousTbZdotdir;
       if (previousHistfile === undefined) delete process.env.HISTFILE;
       else process.env.HISTFILE = previousHistfile;
     }
   });
 }
 
-// Writing the interrupt character only raises SIGINT while the line discipline
-// has ISIG enabled, and an interactive zsh intermittently still has its editing
-// modes installed when the byte lands: the terminal then echoes "^C", the
-// foreground job receives it as ordinary input and keeps running. A soft stop
-// therefore also signals the terminal's foreground process group -- but only
-// when a job actually holds it, because signalling an idle zsh at its prompt
-// leaves it unable to read the next command.
+test("a managed zsh uses TERMBRIDGE_ZDOTDIR instead of the host ZDOTDIR", {
+  skip: process.platform !== "darwin", timeout: 30000
+}, async () => {
+  const host = fs.mkdtempSync(path.join(os.tmpdir(), "tb-host-zdot-"));
+  const isolated = fs.mkdtempSync(path.join(home, "isolated-zdot-"));
+  fs.writeFileSync(path.join(host, ".zshrc"), "printf '%s\\n' HOST_ZSHRC_LEAK\n");
+  const previousZdotdir = process.env.ZDOTDIR;
+  const previousTbZdotdir = process.env.TERMBRIDGE_ZDOTDIR;
+  process.env.TERMBRIDGE_SHELL = "/bin/zsh";
+  process.env.ZDOTDIR = host;
+  process.env.TERMBRIDGE_ZDOTDIR = isolated;
+  let output = "";
+  const { pty } = spawnManagedPty({
+    cwd: home, cols: 80, rows: 24,
+    initialCommand: `printf 'zdot-%s\\n' "$ZDOTDIR"`
+  });
+  pty.onData((data: string) => { output += data; });
+  try {
+    await until(
+      async () => output.includes(`zdot-${isolated}`),
+      () => `managed shell did not use TERMBRIDGE_ZDOTDIR; tail=${JSON.stringify(output.slice(-200))}`
+    );
+    assert.equal(output.includes("HOST_ZSHRC_LEAK"), false, "host ZDOTDIR leaked into the managed shell");
+  } finally {
+    try { pty.kill(); } catch { /* already gone */ }
+    if (previousZdotdir === undefined) delete process.env.ZDOTDIR;
+    else process.env.ZDOTDIR = previousZdotdir;
+    if (previousTbZdotdir === undefined) delete process.env.TERMBRIDGE_ZDOTDIR;
+    else process.env.TERMBRIDGE_ZDOTDIR = previousTbZdotdir;
+    fs.rmSync(host, { recursive: true, force: true });
+  }
+});
+
+// A soft stop signals the terminal's foreground process group -- but only when
+// a job actually holds it, because signalling an idle zsh at its prompt leaves
+// it unable to read the next command. The shell also owns the terminal while it
+// is forking; that window is the deferred-handoff case below.
 test("a soft stop signals the foreground job's group and leaves an idle shell alone", {
   skip: process.platform !== "darwin", timeout: 60000
 }, async () => {

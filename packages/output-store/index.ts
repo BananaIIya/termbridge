@@ -86,7 +86,9 @@ export class OutputStore {
   latestSeq = 0;
   /** Durable watermark: advanced only after the record reached the disk segment. */
   durableSeq = 0;
-  persistenceState: "healthy" | "degraded" = "healthy";
+  private writeDegraded = false;
+  private indexDegraded = false;
+  get persistenceState(): "healthy" | "degraded" { return this.writeDegraded || this.indexDegraded ? "degraded" : "healthy"; }
   oldestSeq = 1;
   readonly logDir: string;
   private readonly retention?: { maxDiskBytes: number; maxAgeMs: number };
@@ -158,7 +160,7 @@ export class OutputStore {
   }
 
   read(options: ReadOptions): ReadSlice {
-    const gap = options.fromSeq < this.oldestSeq;
+    let gap = options.fromSeq < this.oldestSeq;
     const start = gap ? this.oldestSeq : options.fromSeq;
     const events: OutputEvent[] = [];
     let bytesLeft = options.maxBytes;
@@ -168,6 +170,7 @@ export class OutputStore {
     let truncated = false;
     let requiredBytes: number | undefined;
     for (const event of this.iterateEvents(start)) {
+      if (event.seq > nextSeq) { gap = true; nextSeq = event.seq; nextOffset = 0; }
       const offset = event.seq === start ? nextOffset : 0;
       let end = Math.min(event.bytes.length, offset + bytesLeft);
       // Never return half a UTF-8 code point, even with a one-byte limit.
@@ -195,6 +198,7 @@ export class OutputStore {
       nextSeq = event.seq + 1; nextOffset = 0;
       if (bytesLeft <= 0 || linesLeft <= 0) { truncated = nextSeq <= this.durableSeq; break; }
     }
+    if (!truncated && nextSeq <= this.durableSeq) { gap = true; nextSeq = this.durableSeq + 1; nextOffset = 0; }
     return { events, nextSeq, nextOffset, requiredBytes, truncated, gap, oldestSeq: this.oldestSeq, latestSeq: this.durableSeq };
   }
 
@@ -484,7 +488,7 @@ export class OutputStore {
     } catch (error) {
       // Durable only up to the last resolved job; the rest is the caller's to
       // retry (the next drain rewrites the same offset).
-      this.persistenceState = "degraded";
+      this.writeDegraded = true;
       for (let i = written; i < jobs.length; i += 1) jobs[i]!.reject(error);
       // When the failed suffix is still the newest live seqs (the common
       // single-writer case), rewind so the retry reuses the same seq numbers
@@ -494,15 +498,15 @@ export class OutputStore {
       }
       return;
     }
-    this.persistenceState = "healthy";
-    await this.pruneRetainedSegments();
+    this.writeDegraded = false;
+    try { await this.pruneRetainedSegments(); } catch { this.indexDegraded = true; }
     void this.persistIndexAsync(false);
   }
 
   private encodeRecord(event: OutputEvent): Buffer {
     if (this.format === "bin") {
       if (event.seq > 0xfffffff0) {
-        this.persistenceState = "degraded";
+        this.writeDegraded = true;
         throw new Error("Output sequence number is near the journal limit; rotate the terminal generation");
       }
       const rec = Buffer.allocUnsafe(16 + event.bytes.length);
@@ -573,7 +577,8 @@ export class OutputStore {
       lastWriteAt: now,
       positions: []
     });
-    // Persist before any record lands so a crash can never orphan a data segment.
+    // Register eagerly. If the index cannot be persisted, keep the journal
+    // writable in degraded mode; recovery also enumerates unindexed segments.
     await this.persistIndexAsync(true);
   }
 
@@ -587,12 +592,7 @@ export class OutputStore {
     if (!this.writable) return Promise.resolve();
     const run = async () => {
       if (!force) {
-        if (this.indexTimer) return;
-        this.indexTimer = setTimeout(() => {
-          this.indexTimer = null;
-          void this.persistIndexAsync(true);
-        }, INDEX_FLUSH_MS);
-        this.indexTimer.unref();
+        this.scheduleIndexFlush();
         return;
       }
       if (this.indexTimer) {
@@ -602,12 +602,23 @@ export class OutputStore {
       if (this.closed && !fs.existsSync(this.logDir)) return;
       try {
         await atomicWriteFileAsync(indexPath(this.logDir), `${JSON.stringify(this.index)}\n`, { fsync: false });
+        this.indexDegraded = false;
       } catch {
-        // directory may already have been deleted
+        this.indexDegraded = true;
+        if (!this.closed) this.scheduleIndexFlush();
       }
     };
-    this.persistChain = this.persistChain.then(run);
+    this.persistChain = this.persistChain.then(run, run);
     return this.persistChain;
+  }
+
+  private scheduleIndexFlush(): void {
+    if (this.indexTimer || this.closed) return;
+    this.indexTimer = setTimeout(() => {
+      this.indexTimer = null;
+      void this.persistIndexAsync(true);
+    }, INDEX_FLUSH_MS);
+    this.indexTimer.unref();
   }
 
   /** Sync index persist for non-hot paths (dropSegments, close fallback). */
@@ -620,8 +631,10 @@ export class OutputStore {
     if (this.closed && !fs.existsSync(this.logDir)) return;
     try {
       atomicWriteFileSync(indexPath(this.logDir), `${JSON.stringify(this.index)}\n`, { fsync: false });
+      this.indexDegraded = false;
     } catch {
-      // directory may already have been deleted
+      this.indexDegraded = true;
+      if (!this.closed) this.scheduleIndexFlush();
     }
   }
 }
@@ -789,15 +802,14 @@ function loadOrRebuildIndex(dir: string): StoreIndex {
     try {
       const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as StoreIndex;
       if (Array.isArray(parsed.segments)) {
-        const stale = parsed.segments.some((segment) => {
-          const full = path.join(dir, segment.file);
-          return fs.existsSync(full) && fs.statSync(full).size > segment.bytes;
-        });
-        const hasUnindexed = parsed.latestSeq === 0 && fs.readdirSync(dir).some((name) => {
-          return name.endsWith(".tblog") && fs.statSync(path.join(dir, name)).size > 0;
-        });
-        if (!stale && !hasUnindexed) return parsed;
-        if (parsed.segments.length) return refreshStaleIndex(dir, parsed);
+        const actual = new Set(fs.readdirSync(dir).filter((name) => name.endsWith(".tblog")));
+        const indexed = new Set(parsed.segments.map((segment) => segment.file));
+        if (actual.size !== indexed.size || [...actual].some((name) => !indexed.has(name))) return rebuildIndex(dir, parsed);
+        const changed = parsed.segments.filter((segment) => fs.statSync(path.join(dir, segment.file)).size !== segment.bytes);
+        if (!changed.length) return parsed;
+        const last = parsed.segments.at(-1);
+        if (changed.length === 1 && changed[0] === last && fs.statSync(path.join(dir, last.file)).size > last.bytes) return refreshStaleIndex(dir, parsed);
+        return rebuildIndex(dir, parsed);
       }
     } catch {
       // rebuild
@@ -823,14 +835,14 @@ function refreshStaleIndex(dir: string, parsed: StoreIndex): StoreIndex {
   return parsed;
 }
 
-function rebuildIndex(dir: string): StoreIndex {
+function rebuildIndex(dir: string, previous?: StoreIndex): StoreIndex {
   const files = fs
     .readdirSync(dir)
     .filter((name) => name.endsWith(".tblog"))
     .sort();
   const segments: SegmentMeta[] = [];
   let oldestSeq = 0;
-  let latestSeq = 0;
+  let latestSeq = previous?.latestSeq ?? 0;
   for (const name of files) {
     const full = path.join(dir, name);
     const events = readSegmentFile(full);
@@ -849,7 +861,7 @@ function rebuildIndex(dir: string): StoreIndex {
     if (first && (!oldestSeq || first.seq < oldestSeq)) oldestSeq = first.seq;
     if (last && last.seq > latestSeq) latestSeq = last.seq;
   }
-  const index: StoreIndex = { oldestSeq: oldestSeq || 1, latestSeq, segments };
+  const index: StoreIndex = { oldestSeq: oldestSeq || latestSeq + 1, latestSeq, segments };
   try {
     atomicWriteFileSync(indexPath(dir), `${JSON.stringify(index)}\n`);
   } catch {

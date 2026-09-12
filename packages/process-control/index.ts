@@ -457,14 +457,14 @@ export function watchForForegroundHandoff(
   onSignalled?: () => void
 ): PendingInterrupt | null {
   if (process.platform === "win32") return null;
+  if (!processMatchesStart(shellPid, startedAt)) return null;
   const initial = terminalProcessGroups(shellPid);
-  if (!initial) return null;
   // The handoff already completed, in the gap between the read that declined the
   // direct interrupt and this one. Nothing has signalled the job -- the gate saw
   // the shell still holding the terminal, and the byte we wrote landed in the
   // same unreliable window -- so signal it here instead of waiting for a handoff
   // that is already behind us.
-  if (initial.foreground !== initial.own) {
+  if (initial && initial.foreground !== initial.own) {
     try {
       process.kill(-initial.foreground, "SIGINT");
       onSignalled?.();
@@ -473,7 +473,10 @@ export function watchForForegroundHandoff(
     }
     return null;
   }
-  const shellGroup = initial.own;
+  // An unreadable first snapshot is not "the shell is idle". Keep watching and
+  // lock the group identity on the first successful read instead of dropping
+  // the interrupt because one ps failed.
+  let shellGroup = initial?.own ?? null;
   const deadline = Date.now() + HANDOFF_WINDOW_MS;
   let timer: NodeJS.Timeout | null = null;
   let cancelled = false;
@@ -494,15 +497,19 @@ export function watchForForegroundHandoff(
     // Reading the groups yields, so a cancel can land while ps is running. It
     // means something else has reached the terminal and this interrupt is stale.
     if (cancelled) return;
-    if (!groups || groups.own !== shellGroup) return;
-    if (groups.foreground !== shellGroup) {
-      try {
-        process.kill(-groups.foreground, "SIGINT");
-        onSignalled?.();
-      } catch {
-        // the job finished on its own
+    if (!processMatchesStart(shellPid, startedAt)) return;
+    if (groups) {
+      if (shellGroup != null && groups.own !== shellGroup) return;
+      if (shellGroup == null) shellGroup = groups.own;
+      if (groups.foreground !== groups.own) {
+        try {
+          process.kill(-groups.foreground, "SIGINT");
+          onSignalled?.();
+        } catch {
+          // the job finished on its own
+        }
+        return;
       }
-      return;
     }
     if (Date.now() >= deadline) return;
     timer = setTimeout(() => void poll(), HANDOFF_POLL_MS);

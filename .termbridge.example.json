@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "tasks": {
+    "check": {
+      "command": "npm run typecheck",
+      "timeout_ms": 300000
+    },
+    "build": {
+      "command": "npm run build",
+      "depends_on": ["check"],
+      "timeout_ms": 300000
+    },
+    "demo-server": {
+      "type": "service",
+      "command": "node -e \"require('http').createServer((req,res)=>res.end('TermBridge demo')).listen(Number(process.env.PORT),'127.0.0.1',()=>console.log('DEMO_READY'))\"",
+      "depends_on": ["build"],
+      "env": { "PORT": "4320" },
+      "ready": { "type": "http", "url": "http://127.0.0.1:4320/", "timeout_ms": 30000 }
+    }
+  },
+  "groups": {
+    "verify": ["build"],
+    "demo": ["demo-server"]
+  }
+}

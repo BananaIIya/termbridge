@@ -16,6 +16,7 @@ export type SpawnWorkerInput = {
   rows: number;
   command?: string;
   keepAwake?: boolean;
+  env?: Record<string, string>;
 };
 
 export type SpawnedWorker = {
@@ -64,7 +65,8 @@ export function spawnWorkerProcess(input: SpawnWorkerInput): SpawnedWorker {
       TERMBRIDGE_COLS: String(input.cols),
       TERMBRIDGE_ROWS: String(input.rows),
       TERMBRIDGE_COMMAND: input.command ?? "",
-      TERMBRIDGE_KEEP_AWAKE: input.keepAwake ? "1" : ""
+      TERMBRIDGE_KEEP_AWAKE: input.keepAwake ? "1" : "",
+      TERMBRIDGE_EXTRA_ENV: input.env ? JSON.stringify(input.env) : ""
     }
   });
   // spawn failures surface asynchronously; without a listener the error event would

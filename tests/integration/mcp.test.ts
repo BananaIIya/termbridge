@@ -58,15 +58,24 @@ test("MCP advertises the M1 tools and inspect-first instructions", async () => {
     "terminal_claim_prepare",
     "terminal_create",
     "terminal_delete",
+    "terminal_diagnostics",
     "terminal_doctor",
+    "terminal_events",
+    "terminal_history",
+    "terminal_history_read",
+    "terminal_history_search",
     "terminal_inspect",
     "terminal_lease",
     "terminal_list",
     "terminal_read",
+    "terminal_run",
+    "terminal_runs",
     "terminal_search",
     "terminal_send",
     "terminal_stop",
-    "terminal_wait"
+    "terminal_tasks",
+    "terminal_wait",
+    "terminal_wait_run"
   ]);
   const inspect = listed.tools.find((tool) => tool.name === "terminal_inspect");
   assert.match(inspect?.description || "", /visible Codex native tabs/);
@@ -95,4 +104,21 @@ test("MCP inspect returns NO_MANAGED_TERMINAL for an empty project", async () =>
     .join("\n");
   assert.match(text, /NO_MANAGED_TERMINAL/);
   assert.match(text, /terminal_create/);
+});
+
+test("MCP command runs expose exit results, diagnostics and historical generations", async () => {
+  const call = async (name: string, args: Record<string, unknown>) => {
+    const response = await client.callTool({ name, arguments: { project_root: home, ...args } });
+    return JSON.parse((response.content as { type: string; text: string }[]).find(item => item.type === "text")!.text);
+  };
+  const created = await call("terminal_create", { name: "mcp-tracked" });
+  assert.equal(created.ok, true);
+  const accepted = await call("terminal_run", { id: created.terminal.id, generation: 1, command: "echo mcp-run-done", operation_id: "mcp-run-1" });
+  assert.equal(accepted.ok, true, JSON.stringify(accepted));
+  const result = await call("terminal_wait_run", { run_id: accepted.run.run_id, timeout_ms: 10000 });
+  assert.equal(result.finished, true); assert.equal(result.run.exit_code, 0);
+  assert.equal((await call("terminal_runs", {})).runs[0].run_id, accepted.run.run_id);
+  assert.equal((await call("terminal_history", { id: created.terminal.id })).generations.length, 1);
+  assert.equal((await call("terminal_diagnostics", { bundle: true })).format, "termbridge-diagnostics-v1");
+  assert.ok((await call("terminal_events", {})).events.some((event: any) => event.kind === "run.completed"));
 });

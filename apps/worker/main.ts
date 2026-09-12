@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 import { OutputStore } from "../../packages/output-store/index.js";
+import { writeTerminalExit, type TerminalExit } from "../../packages/output-store/exit.js";
 import {
   clampReadBytes,
   clampReadLines,
@@ -21,6 +22,7 @@ import {
 import { writeScreenCheckpoint } from "../../packages/screen-model/checkpoint.js";
 import { ScreenModel } from "../../packages/screen-model/index.js";
 import {
+  execFileHidden,
   listWorkerMetas,
   loadConfig,
   prepareSocketDirectory,
@@ -31,14 +33,19 @@ import {
   workerPipeName,
   writeWorkerMeta
 } from "../../packages/security/index.js";
-import { processStartTime, sendCtrlC, sendSubmit, spawnManagedPty } from "../../packages/terminal-core/index.js";
+import { processStartTime, resolveShell, sendCtrlC, sendSubmit, spawnManagedPty } from "../../packages/terminal-core/index.js";
+import { CommandRunner } from "./command-runner.js";
+import { readSavedRun, type CommandRun } from "../../packages/command-runs/index.js";
+import { RUNTIME } from "../../packages/protocol/runtime.js";
 import {
   holdIdleSleepAssertion,
   killProcessTreeIfStarted,
   releaseIdleSleepAssertion,
   startKillJobHolder,
+  terminalProcessGroups,
   type PendingInterrupt
 } from "../../packages/process-control/index.js";
+import { classifyError, diagnosticsEnabled, recordDiagnostic, recordThrottled } from "../../packages/diagnostics/index.js";
 import { OutputPump } from "./output-pump.js";
 
 const id = process.env.TERMBRIDGE_WORKER_ID || "";
@@ -69,6 +76,7 @@ if (process.env.TERMBRIDGE_HOME) {
 
 process.on("uncaughtException", (error) => {
   processDegraded = true;
+  recordThrottled(`worker_error:uncaught:${id}`, 5000, "worker_error", { id, generation, phase: "uncaught", error: classifyError(error) });
   try {
     process.stderr.write(`worker uncaught ${error instanceof Error ? error.stack || error.message : String(error)}\n`);
   } catch {
@@ -76,6 +84,7 @@ process.on("uncaughtException", (error) => {
   }
 });
 process.on("unhandledRejection", (error) => {
+  recordThrottled(`worker_error:rejection:${id}`, 5000, "worker_error", { id, generation, phase: "rejection", error: classifyError(error) });
   try {
     process.stderr.write(`worker rejection ${error instanceof Error ? error.stack || error.message : String(error)}\n`);
   } catch {
@@ -150,6 +159,7 @@ retentionTimer.unref();
 const bodySubscribers = new Set<net.Socket>();
 const clients = new Set<net.Socket>();
 let exited: { code: number | null } | null = null;
+let requestedTermination: "force_stop" | "shutdown" | undefined;
 const SEQ_NOTE_MS = 200;
 const CHECKPOINT_MIN_MS = config.terminal.checkpoint_interval_ms;
 let lastSeqNoteAt = 0;
@@ -260,11 +270,90 @@ const pump = new OutputPump({
   }
 });
 const flushOutput = () => pump.flushWithin(200);
+const runs = new CommandRunner(id, generation, resolveShell().kind, {
+  write: (text) => { cancelPendingInterrupt(); sendSubmit(requireSpawned().pty, text); },
+  seq: () => store.durableSeq,
+  changed: (run) => {
+    const frame = encodeFrame({ jsonrpc: "2.0", method: "terminal.run", params: { id, generation, run } });
+    for (const socket of clients) if (!socket.destroyed) socket.write(frame);
+  }
+});
 
 /** A soft stop can leave an interrupt waiting for a job that has not taken the
  *  terminal yet. Anything else reaching the PTY makes that interrupt stale, so
  *  every such path cancels it rather than letting it land on a later command. */
 let pendingInterrupt: PendingInterrupt | null = null;
+
+/** How long to let the shell react before judging a soft stop. Long enough for a
+ *  fork/exec handoff plus the shell reprinting its prompt, short enough that the
+ *  observation still belongs to this stop and not to whatever came next. */
+const SOFT_STOP_SETTLE_MS = 1200;
+
+function shellChildren(shellPid: number): string[] {
+  try {
+    return execFileHidden("/bin/ps", ["-axo", "pid=,ppid=,pgid=,stat="], { env: { ...process.env, LC_ALL: "C" }, timeout: 2000 })
+      .split("\n")
+      .filter((line) => Number(line.trim().split(/\s+/)[1]) === shellPid)
+      .map((line) => line.trim());
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Record what a soft stop actually did. The "before" sample has to be taken
+ * before the interrupt goes out, or it describes the state the interrupt already
+ * produced. Outcomes, not prose:
+ *
+ * - `interrupted`   a job held the terminal and the shell has it back
+ * - `job_survived`  a job still holds the terminal, which is the fault being hunted
+ * - `shell_idle`    nothing was running, so there was nothing to interrupt
+ * - `shell_gone`    the shell exited during the settle window
+ */
+function beginSoftStopRecord(shellPid: number): (deferred: boolean, signalled: () => boolean) => void {
+  // Sampling costs two ps calls before the interrupt goes out, so the off switch
+  // has to reach further than recordDiagnostic.
+  if (!diagnosticsEnabled()) return () => {};
+  const before = terminalProcessGroups(shellPid);
+  const childrenBefore = shellChildren(shellPid).length;
+  // A tracked run the interrupt strands is invisible in the process state: the
+  // shell looks idle either way. Its status is what tells the two apart.
+  const activeRun = runs.snapshot().active_run_id;
+  const runStatusBefore = activeRun ? readSavedRun(id, generation, activeRun)?.status ?? null : null;
+  const hadJob = Boolean(before && before.foreground !== before.own) || childrenBefore > 0;
+  return (deferred: boolean, signalled: () => boolean) => {
+    const timer = setTimeout(() => {
+      const after = terminalProcessGroups(shellPid);
+      const children = shellChildren(shellPid);
+      const outcome = !after
+        ? "shell_gone"
+        : !hadJob
+          ? "shell_idle"
+          : after.foreground === after.own && children.length === 0
+            ? "interrupted"
+            : "job_survived";
+      recordDiagnostic("soft_stop", {
+        id,
+        generation,
+        outcome,
+        deferred,
+        // Whether a SIGINT actually reached a job's group, as opposed to only the
+        // interrupt byte being written. The settle window outlasts the handoff
+        // watch, so by now this is final.
+        signalled: signalled(),
+        shell_pid: shellPid,
+        before: before ? { own: before.own, foreground: before.foreground, children: childrenBefore } : null,
+        after: { own: after?.own ?? null, foreground: after?.foreground ?? null, children: children.length },
+        // Only the ps status columns, never a command line.
+        child_states: children.map((line) => line.split(/\s+/).slice(2).join(" ")).slice(0, 8),
+        run: activeRun
+          ? { run_id: activeRun, status_before: runStatusBefore, status_after: readSavedRun(id, generation, activeRun)?.status ?? null }
+          : null
+      });
+    }, SOFT_STOP_SETTLE_MS);
+    timer.unref();
+  };
+}
 
 function cancelPendingInterrupt(): void {
   pendingInterrupt?.cancel();
@@ -295,6 +384,7 @@ function applySend(params: Record<string, unknown>): { ok: boolean; code?: strin
   }
   const live = requireSpawned();
   cancelPendingInterrupt();
+  runs.input();
   const text = String(params.text ?? "");
   if (params.submit) sendSubmit(live.pty, text);
   else live.pty.write(text);
@@ -308,12 +398,26 @@ function flushQueuedSends(): void {
 }
 
 function attachPty(live: Spawned): void {
+  let reportedDrop = 0;
   live.pty.onData((data: string) => {
     pump.push(data);
+    // Output the journal could not take is silent data loss, and a reader only
+    // ever sees the running total. Record the onset, then at most one line a
+    // minute while it continues.
+    if (pump.droppedBytes > reportedDrop) {
+      reportedDrop = pump.droppedBytes;
+      recordThrottled(`output_dropped:${id}:${generation}`, 60_000, "output_dropped", {
+        id,
+        generation,
+        dropped_bytes: pump.droppedBytes,
+        pending_bytes: pump.pendingBytes,
+        degraded: pump.degraded
+      });
+    }
   });
   live.pty.onExit(({ exitCode, signal }) => {
     cancelPendingInterrupt();
-    finalizePromise = finalizeExit(signal ? null : exitCode ?? null);
+    finalizePromise = finalizeExit(signal ? null : exitCode ?? null, { signal });
   });
 }
 
@@ -325,11 +429,11 @@ let externalTeardown = false;
  * Flush, checkpoint and close the journal, then announce the exit.
  *
  * `announce` is what tells the daemon the shell finished: it records EXITED,
- * which means the output is complete. When the worker is killed out from under
+ * with separate output completeness metadata. When the worker is killed out from under
  * a running shell, the shell did not finish, so we stay silent and let the
  * daemon notice the dropped connection and mark the terminal LOST instead.
  */
-async function finalizeExit(code: number | null, options: { announce?: boolean } = {}): Promise<void> {
+async function finalizeExit(code: number | null, options: { announce?: boolean; signal?: number } = {}): Promise<void> {
   if (exited) return;
   cancelPendingInterrupt();
   const announce = options.announce ?? !externalTeardown;
@@ -347,11 +451,35 @@ async function finalizeExit(code: number | null, options: { announce?: boolean }
   }
   pump.close();
   if (pump.pendingBytes) process.stderr.write(`worker exited with ${pump.pendingBytes} unpersisted output bytes (storage unavailable)\n`);
-  await Promise.race([store.closeAsync(), new Promise((resolve) => setTimeout(resolve, 500))]);
+  await Promise.race([store.closeAsync().catch(() => {}), new Promise((resolve) => setTimeout(resolve, 500))]);
+  try { runs.close(code, externalTeardown || Boolean(requestedTermination)); } catch { /* exit must still be announced if storage is down */ }
+  const completion: TerminalExit = {
+    id, generation, exit_code: exited.code, exit_signal: options.signal || null,
+    termination_reason: requestedTermination ?? (options.signal ? "signal" : code === null ? "unknown" : "exit"),
+    output_complete: pump.pendingBytes + pump.droppedBytes === 0,
+    unpersisted_bytes: pump.pendingBytes + pump.droppedBytes
+  };
+  recordDiagnostic("worker_exit", {
+    id,
+    generation,
+    outcome: completion.termination_reason,
+    // A silent exit is what makes the daemon record LOST rather than EXITED.
+    announced: announce,
+    exit_code: completion.exit_code,
+    exit_signal: completion.exit_signal,
+    output_complete: completion.output_complete,
+    unpersisted_bytes: completion.unpersisted_bytes,
+    dropped_bytes: pump.droppedBytes,
+    degraded: processDegraded,
+    uptime_ms: workerStartedAt ? Date.now() - workerStartedAt : null
+  });
+  // This also preserves the final result if the daemon is disconnected. If the
+  // disk is unavailable, the live daemon can still save the exit notification.
+  if (announce) await Promise.race([writeTerminalExit(completion).catch(() => {}), new Promise((resolve) => setTimeout(resolve, 300))]);
   const note: JsonRpcNotification = {
     jsonrpc: "2.0",
     method: "terminal.exit",
-    params: { id, generation, exit_code: exited.code }
+    params: completion
   };
   const frame = encodeFrame(note);
   const pendingWrites: Promise<void>[] = [];
@@ -395,6 +523,7 @@ async function reply(req: JsonRpcRequest): Promise<unknown> {
         ptyPid: spawned?.pty.pid,
         durable_seq: store.durableSeq,
         keep_awake: keepAwakeActive(),
+        command_runs: true,
         degraded: processDegraded,
         exited
       };
@@ -411,6 +540,8 @@ async function reply(req: JsonRpcRequest): Promise<unknown> {
         durable_seq: store.durableSeq,
         persistence_state: pump.pendingBytes && pump.degraded ? "degraded" : store.persistenceState,
         pending_bytes: pump.pendingBytes,
+        output_dropped_bytes: pump.droppedBytes,
+        output_complete: pump.droppedBytes === 0 && pump.pendingBytes === 0,
         oldest_seq: store.oldestSeq,
         encoding: requireSpawned().launch.encoding,
         shell: requireSpawned().launch.kind,
@@ -420,11 +551,21 @@ async function reply(req: JsonRpcRequest): Promise<unknown> {
         screen_stale: snapshot.version < store.durableSeq || droppedBytes > 0,
         recent_output: store.recentText(8 * 1024),
         recent_output_plain: stripAnsi(store.recentText(8 * 1024)),
+        command_integration: runs.snapshot(),
         last_output_at: store.lastEventTs(),
         keep_awake: keepAwakeActive(),
         exited
       };
     }
+    case "run": {
+      const run = params.run as CommandRun | undefined;
+      if (!run || !/^[a-zA-Z0-9-]{1,80}$/.test(run.run_id) || run.terminal_id !== id || run.generation !== generation || typeof run.command !== "string" || Buffer.byteLength(run.command) > 65536) return { ok: false, code: ReasonCode.INVALID_ARGUMENT, message: "Invalid command run" };
+      return runs.submit(run);
+    }
+    case "run.get":
+      return { ok: true, run: readSavedRun(id, generation, String(params.run_id ?? "")) };
+    case "diagnostics":
+      return { ok: true, runtime: RUNTIME, worker_pid: process.pid, pending_bytes: pump.pendingBytes, output_dropped_bytes: pump.droppedBytes, persistence_state: pump.degraded ? "degraded" : store.persistenceState, command_integration: runs.snapshot(), latest_seq: store.durableSeq, memory_bytes: process.memoryUsage().rss };
     case "set_keep_awake":
       return { ok: true, keep_awake: setKeepAwake(params.keep_awake === true) };
     case "read": {
@@ -463,8 +604,20 @@ async function reply(req: JsonRpcRequest): Promise<unknown> {
     }
     case "stop": {
       cancelPendingInterrupt();
-      if (!params.force && spawned) pendingInterrupt = sendCtrlC(spawned.pty, ptyStartedAt, echoInterrupt);
+      if (!params.force && spawned) {
+        // A soft stop that does not bring the prompt back has been intermittent
+        // and never caught in the act. Sample the state that tells the causes
+        // apart, then sample again once the shell has had time to react.
+        const settle = beginSoftStopRecord(spawned.pty.pid);
+        let signalled = false;
+        pendingInterrupt = sendCtrlC(spawned.pty, ptyStartedAt, () => {
+          signalled = true;
+          echoInterrupt();
+        });
+        settle(pendingInterrupt !== null, () => signalled);
+      }
       if (params.force) {
+        requestedTermination = "force_stop";
         try {
           stopPty();
         } catch {
@@ -474,6 +627,7 @@ async function reply(req: JsonRpcRequest): Promise<unknown> {
       return { ok: true, message: "Stop requested" };
     }
     case "shutdown": {
+      requestedTermination ??= "shutdown";
       try {
         stopPty();
       } catch {
@@ -683,7 +837,8 @@ if (process.platform !== "win32") {
   listenOwned = true;
 }
 
-spawned = spawnManagedPty({ cwd, cols, rows, initialCommand });
+const extraEnv = process.env.TERMBRIDGE_EXTRA_ENV ? JSON.parse(process.env.TERMBRIDGE_EXTRA_ENV) as NodeJS.ProcessEnv : undefined;
+spawned = spawnManagedPty({ cwd, cols, rows, env: extraEnv, initialCommand: `${runs.bootstrap}\n${initialCommand}` });
 ptyStartedAt = processStartTime(spawned.pty.pid);
 attachPty(spawned);
 void spawned.initialCommandReady.then(flushQueuedSends);

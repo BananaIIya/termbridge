@@ -12,6 +12,7 @@
 | `GENERATION_MISMATCH` | 重新 inspect，使用新的 generation / cursor。 |
 | 项目中找不到已有会话 | 确认 `--project`、用户账号和 `TERMBRIDGE_HOME` 一致；worktree 按不同路径列出。 |
 | `WORKER_UNREACHABLE` | 看状态目录 `state/workers/ID.log`；确认 shell 和 node-pty 可启动。daemon 重启后会尝试接回仍存活的 Worker。 |
+| `Daemon instance is busy` | 另一个 daemon 仍持有实例锁，可能暂时无响应。等待其恢复后重试；不要删除 `run/daemon-lock.sqlite` 或 socket 强行启动第二个实例。 |
 | 登录服务不运行 | 用下方 launchctl 命令检查；Node/仓库移动后重新 build/install。SSH 无图形登录域时使用直接 daemon start。 |
 | 原生标签为空 | Mac 上属于明确的平台限制，doctor 的 `native_screen_capture` 为 false。 |
 | socket 路径过长 | 默认使用短路径 `/tmp/termbridge-UID`；如设置 `XDG_RUNTIME_DIR`，确保完整 socket 路径短于 104 字节。 |
@@ -31,12 +32,28 @@ termbridge daemon start
 ## 输入、日志和游标
 
 - `INPUT_UNCONFIRMED` 表示输入可能已经交给 PTY，只是未收到确认。先 inspect/read 检查结果，再决定是否重试；TermBridge 不会自动重发。
-- 写租约随 IPC 连接结束释放。MCP/attach 的长连接可持续持有租约；单独运行 CLI `lease` 的租约会在该命令退出时结束。
+- 可写 attach 先获取 15 秒写租约，每 5 秒续租；冲突时提示持有人与到期时间。可用 `attach --read-only` 观察，它不会调整尺寸或发送按键，`Ctrl+]` / `Ctrl+C` 均可分离。运行中失去控制权会明确报错并结束 attach，不会稍后重放被拒绝的输入。
+- 写租约随 detach 或 IPC 连接结束释放；单独运行 CLI `lease` 的租约会在该命令退出时结束。
 - CLI 操作失败返回非零退出码。inspect 的 `TERMINAL_EXITED` / `NO_OUTPUT_YET` 若包含终端信息，仍视为成功读取状态。
 - 托管日志读取可能返回带事件内字节偏移的新游标；将 `next_cursor` 原样传回，不要拆分或自行修改。旧四段游标仍可用。`READ_LIMIT_TOO_SMALL` 会给出容纳下一个完整 UTF-8 字符所需的 `required_bytes`。
 - 活跃 Worker 在串行写盘路径中清理封闭分段；每个 Worker 的日志预算为总预算除以 `terminal.max_total`，为其它活跃终端预留空间。当前分段大小限制为该配额的四分之一（最多 4 MiB）。磁盘统计可能短暂超过预算一个写入记录；非活跃日志每 10 秒参与总量清理，空闲 Worker 每分钟执行过期清理。
 - 日志预算覆盖托管输出分段；屏幕快照、SQLite 和 daemon/Worker 诊断文件不计入该预算。过期数据读取会报告 OUTPUT_GAP。
-- 存储变慢时 Worker 暂停 PTY 读取，恢复后继续；失败按 250–5000 ms 退避。inspect/read 不会无限等待刷盘。若进程退出时存储仍不可用，Worker 诊断日志会明确记录未持久化的字节数。
+- 存储变慢或写入失败时，待写数据达到 64 KiB 会暂停 PTY 读取；写入恢复并降到低水位后继续，失败按 250–5000 ms 退避。待写队列硬上限为 8 MiB；若生产者无法暂停，超出部分计入 `output_dropped_bytes`，`output_complete` 为 false。inspect/read 不会无限等待刷盘。
+- 索引写入失败会报告 `persistence_state: degraded`，即使没有新输出也会重试。日志读取会核对实际分段并修复陈旧索引；文件已缺失时报告 `OUTPUT_GAP`。
+- `exit_code: null` 表示未知退出码或信号终止，不能视为成功。inspect、wait 和终端摘要同时提供 `exit_signal`、`termination_reason`、`output_complete`、`unpersisted_bytes`。正常 shell 退出、强制停止和 Worker 意外消失可分别识别；日志完整性未知时为 null。即使 shell 退出码是 0，也可能有未保存的输出。
+- Worker 会在本代日志目录保存 `exit.json`，供 daemon 断线后恢复最终结果。若存储和 daemon 同时不可用，结果可能无法保存；恢复会标记 LOST，不能推断任务成功。
 - search 重建跨事件文本行；超长无换行输出使用 64 KiB 窗口并保留边界重叠。复杂正则超过执行预算会失败，不会继续占用 daemon/Worker 主线程。
+
+## 持续诊断记录
+
+间歇性故障靠一次复现抓不到，`~/Library/Application Support/TermBridge/diagnostics.jsonl` 因此长期累积事件，每行一条 JSON。文件上限 1 MiB，轮转一代（`diagnostics.jsonl.1`），两份合计不超过 2 MiB。记录只含状态：pid、进程组、计数、标志和固定词表的错误分类，不含命令文本、程序输出或错误原文——原文仍在 daemon/Worker 日志里。
+
+- `termbridge diagnostics log --summary` 看累计计数，`--kind KIND --limit N` 看具体记录。读取只读磁盘文件，不会启动 daemon。
+- `soft_stop`：一次软停的结果。`interrupted` 作业被中断、`job_survived` 作业仍占前台（要找的故障）、`shell_idle` 当时无作业、`shell_gone` 观察窗口内 shell 退出。`deferred` 表示是否走了前台交接的延迟中断，`signalled` 表示是否真的有 SIGINT 送达某个作业组，`run` 给出被跟踪命令在软停前后的状态。
+- `worker_exit`：Worker 结束时的退出码、信号、终止原因，以及是否向 daemon 通报（未通报即 daemon 记 LOST）。
+- `worker_lost`：daemon 收殓一个消失的 Worker。`exited_late` 表示找到了尚未读取的 `exit.json`，`lost` 表示没有。
+- `reconnect`：`readopted` 重连成功；`refused` 附带被哪一项前置检查拒绝；`failed` 附带握手错误分类。
+- `output_dropped`、`worker_spawn`、`worker_error`、`daemon_error`、`daemon_start`：分别是丢字节、Worker 启动失败、未捕获异常和 daemon 启动分界。
+- 高频故障按键节流，同一故障不会刷满文件。`TERMBRIDGE_DIAGNOSTICS=off` 关闭记录，`TERMBRIDGE_DIAGNOSTICS_FILE` 指定另一个文件。
 
 更新代码不会替换已经运行的 Worker。新代码构建后，重启 daemon 可更新管理逻辑；要应用 Worker 写盘和背压修复，需要在合适时机停止并重新创建对应的托管终端。

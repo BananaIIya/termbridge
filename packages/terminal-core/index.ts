@@ -134,6 +134,7 @@ export function spawnManagedPty(options: SpawnTerminalOptions): { pty: IPty; lau
     TERMBRIDGE_INITIAL_COMMAND: options.initialCommand ?? ""
   };
   delete env.TERMBRIDGE_COMMAND;
+  delete env.TERMBRIDGE_EXTRA_ENV;
   if (process.platform !== "win32") {
     env.SHELL = launch.executable;
     // A launch agent may have no locale. Keep valid user UTF-8 locales intact.
@@ -163,7 +164,7 @@ export function spawnManagedPty(options: SpawnTerminalOptions): { pty: IPty; lau
 
 const MANAGED_ENV_DENY = /^(TERM_PROGRAM|TERM_SESSION_ID|ITERM_|TMUX|STY|ZDOTDIR|VSCODE_|CURSOR_|GIT_ASKPASS|XPC_|VIRTUAL_ENV|CONDA_|__CFBundleIdentifier)(=|$)/;
 
-function sanitizeManagedEnv(source: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+export function sanitizeManagedEnv(source: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(source)) {
     if (value === undefined || MANAGED_ENV_DENY.test(key)) continue;
@@ -267,17 +268,19 @@ function normalizeProxyUrl(value: string, scheme: "http" | "socks5"): string {
 /**
  * Deliver an interrupt the way pressing Ctrl+C in a real terminal does.
  *
- * Writing \u0003 to the master is not enough on its own: the byte only becomes
- * SIGINT while the line discipline has ISIG enabled, and an interactive zsh
- * intermittently still has ZLE's editing modes installed when the byte lands.
- * The terminal then echoes "^C" and hands the character to the foreground job as
- * ordinary input, so the job keeps running and the shell prints no new prompt --
- * reproduced here in roughly one soft stop out of eight. Signalling the
- * terminal's foreground process group does what the driver would have done. The
- * write stays so the "^C" echo and ZLE's own line abort still happen when the
- * shell is sitting at its prompt with nothing running.
- */
-/**
+ * A job that already holds the terminal is signalled directly: that is what the
+ * tty driver does for VINTR. Signalling the group bypasses the driver, so
+ * nothing echoes "^C" -- `onSignalled` is how a caller restores that echo.
+ *
+ * The shell's own group is never signalled, because an idle interactive shell
+ * then cannot read the next command. That refusal is not proof of an idle
+ * shell: it also owns the terminal while it runs a builtin and forks the next
+ * job. `printf x; sleep 60` can lose a stop that arrives after the builtin has
+ * printed and before the child has taken the foreground -- the interrupt byte
+ * hits the shell, zsh keeps waiting for the child it goes on to start, and no
+ * prompt comes back. Writing the byte and watching for that handoff covers both
+ * the idle prompt and the in-flight job.
+ *
  * Returns a handle whenever a deferred interrupt is still pending. The caller
  * owns it and must cancel it once anything else reaches the terminal.
  */
@@ -291,8 +294,7 @@ export function sendCtrlC(
     return null;
   }
   // A job already holding the terminal is interrupted directly; that is what the
-  // tty driver would do, and it does not depend on the line discipline still
-  // having ISIG enabled. Signalling the group bypasses the driver, so nothing
+  // tty driver would do. Signalling the group bypasses the driver, so nothing
   // echoes "^C" -- onSignalled is how a caller restores that echo.
   if (interruptForegroundGroup(instance.pid, startedAt)) {
     onSignalled?.();

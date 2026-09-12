@@ -13,6 +13,7 @@ import { agentsSnippet, runInstall, runUninstall, validatePluginLayout } from ".
 import { resultExitCode } from "./result.js";
 import { stopForUninstall } from "./uninstall-cleanup.js";
 import { runUi } from "./ui.js";
+import { runExtensionCommand, EXTENSIONS_HELP } from "./extensions.js";
 
 function arg(flag: string, fallback?: string): string | undefined {
   const index = process.argv.indexOf(flag);
@@ -70,6 +71,15 @@ async function main(): Promise<void> {
     }
     const result = runUninstall({ purge: has("--purge") });
     process.stdout.write(`${JSON.stringify({ ok: true, ...result }, null, 2)}\n`);
+    return;
+  }
+  if (cmd === "diagnostics" && sub === "log") {
+    // Reading the record must never start a daemon; it is a file on disk.
+    const { readDiagnostics, summarizeDiagnostics, diagnosticsPath } = await import("../../packages/diagnostics/index.js");
+    const rows = readDiagnostics({ kind: arg("--kind"), limit: Number(arg("--limit", "0")) || undefined });
+    printResult(has("--summary")
+      ? { ok: true, file: diagnosticsPath(), ...summarizeDiagnostics(rows) }
+      : { ok: true, file: diagnosticsPath(), records: rows });
     return;
   }
   if (cmd === "plugin" && sub === "validate") {
@@ -150,6 +160,7 @@ async function main(): Promise<void> {
 async function runClientCommand(client: DaemonClient, cmd: string, sub?: string): Promise<void> {
   await client.ensureDaemon();
   const project = path.resolve(arg("--project", process.cwd())!);
+  if (await runExtensionCommand(client, cmd, sub, project)) return;
 
   if (cmd === "doctor") {
     const result = await client.request("terminal.doctor", { project_root: project });
@@ -337,7 +348,7 @@ async function runClientCommand(client: DaemonClient, cmd: string, sub?: string)
       process.exitCode = 2;
       return;
     }
-    await runUi(port);
+    await runUi(port, project);
     return;
   }
   if (cmd === "attach" || cmd === "attach-or-create") {
@@ -368,6 +379,7 @@ Usage:
   termbridge daemon start [--foreground]
   termbridge daemon stop
   termbridge doctor [--project PATH]
+  termbridge diagnostics log [--summary] [--kind KIND] [--limit N]
   termbridge list [--project PATH]
   termbridge create --name NAME [--project PATH] [--command CMD] [--keep-awake|--no-keep-awake]
   termbridge inspect [--id ID|--name NAME] [--project PATH]
@@ -388,6 +400,8 @@ Usage:
   termbridge codex read --thread ID [--project PATH] [--limit N]
   termbridge codex read --latest [--project PATH] [--limit N]
 
+Extended terminal workflows (use --project PATH to select a project):
+${EXTENSIONS_HELP}
 Read local Codex chats (not TermBridge terminals):
 ${CODEX_CLI_HELP.split("\n").slice(3).join("\n")}`);
 }

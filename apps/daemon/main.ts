@@ -8,7 +8,6 @@ import {
   daemonLogPath,
   ensureStateDirs,
   launchAgentLogPath,
-  pidPath,
   pipeNameForUser,
   processExists,
   readPidFile,
@@ -20,6 +19,8 @@ import { killProcessTreeIfStarted, processMatchesStart, processStartTime } from 
 import { IpcServer } from "./ipc.js";
 import { Registry } from "./registry.js";
 import { SessionManager } from "./sessions.js";
+import { acquireInstanceLock, removeStaleDaemonSocket } from "./instance-lock.js";
+import { classifyError, recordDiagnostic, recordThrottled } from "../../packages/diagnostics/index.js";
 
 const MAX_DAEMON_LOG_BYTES = 2 * 1024 * 1024;
 
@@ -58,6 +59,9 @@ let gracefulShutdown: ((reason: string, options?: { killWorkers?: boolean }) => 
 
 process.on("uncaughtException", (error) => {
   log(`uncaught ${error instanceof Error ? error.stack || error.message : String(error)}`);
+  // The class and the timestamp; the stack stays in the daemon log, which this
+  // record tells the reader which run to open.
+  recordDiagnostic("daemon_error", { pid: process.pid, phase: "uncaught", error: classifyError(error) });
   // Internal state may be half-updated after an uncaught exception; serving further
   // requests is unsafe. Exit so the scheduled task restarts a clean daemon. Workers
   // are detached, so terminals keep running.
@@ -65,10 +69,27 @@ process.on("uncaughtException", (error) => {
 });
 process.on("unhandledRejection", (error) => {
   log(`rejection ${error instanceof Error ? error.stack || error.message : String(error)}`);
+  recordThrottled("daemon_error:rejection", 5000, "daemon_error", { pid: process.pid, phase: "rejection", error: classifyError(error) });
 });
 
 async function main(): Promise<void> {
   ensureStateDirs();
+  let lock = acquireInstanceLock();
+  if (!lock && process.env.TERMBRIDGE_LAUNCHD === "1" && await daemonAlreadyResponding()) {
+    await requestPeerShutdown();
+    const deadline = Date.now() + 8000;
+    while (!lock && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      lock = acquireInstanceLock();
+    }
+  }
+  if (!lock) {
+    const responding = await daemonAlreadyResponding();
+    process.stdout.write(`${JSON.stringify({ ok: responding, already_running: true, message: responding ? "Daemon already running" : "Daemon instance is busy; its lock is still held" })}\n`);
+    process.exit(responding ? 0 : 1);
+  }
+  const ownedLock = lock;
+  process.on("exit", () => ownedLock.close());
   // launchd reopens this file by path on every start and never rotates it, so a
   // crash loop would grow it without bound. Cap it here, before anything of this
   // run is written.
@@ -87,11 +108,9 @@ async function main(): Promise<void> {
           process.exit(0);
         }
       }
-    } else if (!processExists(existing.pid)) {
-      try {
-        fs.rmSync(pidPath(), { force: true });
-      } catch {
-        // ignore; it will be overwritten after listen anyway
+      // Compatibility with an older daemon that does not hold the new lock.
+      if (processMatchesStart(existing.pid, existing.startedAt, { fresh: true })) {
+        throw new Error(`Daemon pid=${existing.pid} is still alive; refusing to replace its socket`);
       }
     }
   }
@@ -99,9 +118,8 @@ async function main(): Promise<void> {
   const registry = new Registry();
   const sessions = new SessionManager(registry);
   const ipc = new IpcServer(registry, sessions);
-  // Bind the singleton pipe BEFORE any recovery work. Named pipe binding is the
-  // system-wide lock: a second daemon cannot interleave reconcile/retention while
-  // the first one is restoring workers. The pid file stays a diagnostic only.
+  // Publish IPC before recovery; the separate instance lock already excludes
+  // competing daemons, even if this socket's event loop stops responding.
   let pipe: string;
   try {
     pipe = await ipc.listen(pipeNameForUser());
@@ -120,13 +138,7 @@ async function main(): Promise<void> {
         process.stdout.write(`${JSON.stringify({ ok: true, already_running: true })}\n`);
         process.exit(0);
       }
-    } else if (process.platform !== "win32") {
-      // A crashed daemon can leave a stale unix socket behind; retry once after cleanup.
-      try {
-        fs.rmSync(pipeNameForUser(), { force: true });
-      } catch {
-        // ignore
-      }
+    } else if (await removeStaleDaemonSocket(pipeNameForUser())) {
       try {
         pipe = await ipc.listen(pipeNameForUser());
       } catch {
@@ -161,6 +173,13 @@ async function main(): Promise<void> {
   }, RETENTION_SWEEP_MS);
   sweepTimer.unref();
   log(`termbridged ${PRODUCT_VERSION} listening on ${pipe} pid=${process.pid} ppid=${process.ppid}`);
+  // Records accumulated over days only mean something when the reader can see
+  // where one daemon run ends and the next begins.
+  recordDiagnostic("daemon_start", {
+    pid: process.pid,
+    version: PRODUCT_VERSION,
+    launchd: process.env.TERMBRIDGE_LAUNCHD === "1"
+  });
   process.stdout.write(`${JSON.stringify({ ok: true, pid: process.pid, pipe })}\n`);
 
   const shutdown = async (signal: string, options?: { killWorkers?: boolean }) => {
@@ -228,7 +247,8 @@ async function requestPeerShutdown(): Promise<void> {
   }
   const deadline = Date.now() + 8000;
   while (Date.now() < deadline) {
-    if (!(await daemonAlreadyResponding())) return;
+    const peer = readPidFile();
+    if (!peer || !processMatchesStart(peer.pid, peer.startedAt, { fresh: true })) return;
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
 }

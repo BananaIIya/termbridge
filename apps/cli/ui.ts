@@ -2,8 +2,9 @@ import http from "node:http";
 
 import { DaemonClient } from "../../packages/ipc-client/index.js";
 import { PRODUCT_VERSION } from "../../packages/protocol/index.js";
+import { statusPage } from "./ui-page.js";
 
-export async function runUi(port: number): Promise<void> {
+export async function runUi(port: number, project = process.cwd()): Promise<void> {
   const client = new DaemonClient();
   await client.ensureDaemon();
 
@@ -23,16 +24,19 @@ export async function runUi(port: number): Promise<void> {
     }
     res.setHeader("X-Frame-Options", "DENY");
     res.setHeader("X-Content-Type-Options", "nosniff");
-    res.setHeader("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'");
+    res.setHeader("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'self'; frame-ancestors 'none'");
     if (req.method !== "GET") {
       res.writeHead(405);
       res.end();
       return;
     }
-    const url = req.url || "/";
-    if (url === "/status.json") {
+    const parsedUrl = new URL(req.url || "/", `http://127.0.0.1:${port}`);
+    const url = parsedUrl.pathname;
+    const routes: Record<string, string> = { "/status.json": "ui.status", "/diagnostics.json": "terminal.diagnostics", "/events.json": "terminal.events", "/history.json": "terminal.history", "/history-read.json": "terminal.history_read", "/history-search.json": "terminal.history_search" };
+    if (routes[url]) {
       try {
-        const status = await client.request("ui.status", {}, 8000);
+        const params = Object.fromEntries(["id", "generation", "cursor", "query"].flatMap(key => parsedUrl.searchParams.has(key) ? [[key, parsedUrl.searchParams.get(key)!]] : []));
+        const status = await client.request(routes[url]!, { ...params, project_root: project, bundle: url === "/diagnostics.json", timeout_ms: 0 }, 15000);
         res.writeHead(200, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
         res.end(JSON.stringify(status));
       } catch (error) {
@@ -69,74 +73,4 @@ export function isLocalUiRequest(headers: http.IncomingHttpHeaders, port: number
   if (!headers.host || !hosts.includes(headers.host)) return false;
   if (headers.origin && headers.origin !== `http://${headers.host}`) return false;
   return headers["sec-fetch-site"] !== "cross-site";
-}
-
-function statusPage(): string {
-  return `<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8"/>
-  <title>TermBridge</title>
-  <style>
-    :root { color-scheme: dark; }
-    body { font: 14px/1.45 ui-sans-serif, system-ui, sans-serif; margin: 24px; background: #111; color: #eee; }
-    h1 { font-size: 18px; margin: 0 0 8px; }
-    .meta, td, th { color: #ccc; }
-    table { border-collapse: collapse; width: 100%; margin-top: 16px; }
-    th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid #333; vertical-align: top; }
-    .ok { color: #8fd19e; }
-    .bad { color: #f0a0a0; }
-    code { font-family: ui-monospace, Consolas, monospace; }
-  </style>
-</head>
-<body>
-  <h1>TermBridge</h1>
-  <div class="meta" id="meta">loading…</div>
-  <table>
-    <thead>
-      <tr><th>Name</th><th>Status</th><th>Gen</th><th>Reachable</th><th>Worker</th><th>Lease</th><th>Id</th></tr>
-    </thead>
-    <tbody id="rows"></tbody>
-  </table>
-  <script>
-    async function refresh() {
-      const res = await fetch("/status.json");
-      const data = await res.json();
-      const daemon = data.daemon || {};
-      const meta = document.getElementById("meta");
-      meta.innerHTML = [
-        "pid " + (daemon.pid ?? "?"),
-        "independent " + String(daemon.independent),
-        "live " + ((daemon.live_terminals || []).length)
-      ].join(" · ");
-      const rows = document.getElementById("rows");
-      rows.innerHTML = "";
-      for (const t of data.terminals || []) {
-        const tr = document.createElement("tr");
-        const lease = t.lease ? t.lease.holder : "";
-        tr.innerHTML = [
-          esc(t.name),
-          esc(t.status),
-          esc(t.generation),
-          t.reachable ? '<span class="ok">yes</span>' : '<span class="bad">no</span>',
-          esc(t.worker_pid ?? ""),
-          esc(lease),
-          "<code>" + esc(t.id) + "</code>"
-        ].map((cell) => "<td>" + cell + "</td>").join("");
-        rows.appendChild(tr);
-      }
-      if (!(data.terminals || []).length) {
-        rows.innerHTML = '<tr><td colspan="7">No terminals</td></tr>';
-      }
-    }
-    function esc(value) {
-      return String(value ?? "").replace(/[&<>"]/g, (ch) => ({
-        "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"
-      }[ch]));
-    }
-    refresh();
-    setInterval(refresh, 2000);
-  </script>
-</body>
-</html>`;
 }

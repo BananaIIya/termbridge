@@ -2,8 +2,9 @@ import { DatabaseSync } from "node:sqlite";
 import fs from "node:fs";
 import path from "node:path";
 
-import { TerminalStatus, type TerminalStatus as Status } from "../../packages/protocol/index.js";
+import { TerminalStatus, type ExitDetails, type TerminalStatus as Status } from "../../packages/protocol/index.js";
 import { dbPath, ensureStateDirs, processExists, readWorkerMeta } from "../../packages/security/index.js";
+import { ActivityStore } from "./activity-store.js";
 
 const AUDIT_FLUSH_MS = 250;
 
@@ -24,12 +25,17 @@ export type TerminalRow = {
   created_at: number;
   last_output_at: number | null;
   exit_code: number | null;
+  exit_signal?: number | null;
+  termination_reason?: string | null;
+  output_complete?: number | null;
+  unpersisted_bytes?: number | null;
   latest_seq: number;
   oldest_seq: number;
 };
 
 export class Registry {
   private readonly db: DatabaseSync;
+  readonly activity: ActivityStore;
   private auditQueue: Array<{
     timestamp: number;
     client_id: string | null;
@@ -50,7 +56,8 @@ export class Registry {
     this.db.exec("PRAGMA temp_store = MEMORY");
     this.db.exec("PRAGMA foreign_keys = ON");
     this.migrate();
-    this.db.exec("PRAGMA user_version = 1");
+    this.activity = new ActivityStore(this.db);
+    this.db.exec("PRAGMA user_version = 2");
   }
 
   private migrate(): void {
@@ -99,6 +106,12 @@ export class Registry {
         approval_context TEXT
       );
     `);
+    for (const table of ["terminals", "terminal_generations"]) {
+      const columns = new Set((this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).map((row) => row.name));
+      for (const [name, type] of Object.entries({ exit_signal: "INTEGER", termination_reason: "TEXT", output_complete: "INTEGER", unpersisted_bytes: "INTEGER" })) {
+        if (!columns.has(name)) this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${type}`);
+      }
+    }
   }
 
   insert(row: TerminalRow, command: string | null): void {
@@ -186,12 +199,21 @@ export class Registry {
     return command ?? null;
   }
 
+  generations(id: string): Record<string, unknown>[] {
+    return this.db.prepare("SELECT * FROM terminal_generations WHERE terminal_id = ? ORDER BY generation DESC").all(id);
+  }
+  historyTerminals(project: string): Record<string, unknown>[] {
+    return this.db.prepare("SELECT id,name,status,generation FROM terminals WHERE project_root_key = ? ORDER BY created_at DESC LIMIT 500").all(project);
+  }
+
   update(id: string, patch: Partial<TerminalRow>): void {
+    const previous = patch.status ? this.get(id)?.status : undefined;
     const keys = Object.keys(patch) as (keyof TerminalRow)[];
     if (keys.length === 0) return;
     const assignments = keys.map((key) => `${key} = ?`).join(", ");
     const values = keys.map((key) => patch[key] ?? null);
     this.db.prepare(`UPDATE terminals SET ${assignments} WHERE id = ?`).run(...values, id);
+    if (patch.status && previous !== patch.status) this.activity.terminalEvent(id, `terminal.${patch.status.toLowerCase()}`, { status: patch.status, exit_code: patch.exit_code ?? null, reason: patch.termination_reason ?? null });
   }
 
   /**
@@ -201,6 +223,7 @@ export class Registry {
    * other's lifecycle state.
    */
   transitionStatus(id: string, fromStatuses: Status[], patch: Partial<TerminalRow>): boolean {
+    const previous = patch.status ? this.get(id)?.status : undefined;
     const keys = Object.keys(patch) as (keyof TerminalRow)[];
     if (keys.length === 0 || fromStatuses.length === 0) return false;
     const assignments = keys.map((key) => `${key} = ?`).join(", ");
@@ -209,7 +232,9 @@ export class Registry {
     const result = this.db
       .prepare(`UPDATE terminals SET ${assignments} WHERE id = ? AND status IN (${placeholders})`)
       .run(...values, id, ...fromStatuses);
-    return Number(result.changes ?? 0) > 0;
+    const applied = Number(result.changes ?? 0) > 0;
+    if (applied && patch.status && previous !== patch.status) this.activity.terminalEvent(id, `terminal.${patch.status.toLowerCase()}`, { status: patch.status });
+    return applied;
   }
 
   insertGeneration(terminalId: string, generation: number, command: string | null): void {
@@ -221,18 +246,22 @@ export class Registry {
       .run(terminalId, generation, command, Date.now());
   }
 
-  markExited(id: string, generation: number, exitCode: number | null): void {
+  markExited(id: string, generation: number, exitCode: number | null, details?: ExitDetails): void {
     const now = Date.now();
-    this.update(id, { status: TerminalStatus.EXITED, exit_code: exitCode, pid: null });
+    const extra = { exit_signal: details?.exit_signal ?? null, termination_reason: details?.termination_reason ?? (exitCode === null ? "unknown" : "exit"), output_complete: details?.output_complete == null ? null : Number(details.output_complete), unpersisted_bytes: details?.unpersisted_bytes ?? null };
+    this.update(id, { status: TerminalStatus.EXITED, exit_code: exitCode, pid: null, worker_pid: null, ...extra });
     this.db
       .prepare(
-        "UPDATE terminal_generations SET ended_at = ?, exit_code = ? WHERE terminal_id = ? AND generation = ?"
+        "UPDATE terminal_generations SET ended_at = ?, exit_code = ?, exit_signal = ?, termination_reason = ?, output_complete = ?, unpersisted_bytes = ? WHERE terminal_id = ? AND generation = ?"
       )
-      .run(now, exitCode, id, generation);
+      .run(now, exitCode, extra.exit_signal, extra.termination_reason, extra.output_complete, extra.unpersisted_bytes, id, generation);
   }
 
   markLost(id: string): void {
-    this.update(id, { status: TerminalStatus.LOST, pid: null, worker_pid: null });
+    const row = this.get(id);
+    this.update(id, { status: TerminalStatus.LOST, pid: null, worker_pid: null, exit_code: null, exit_signal: null, termination_reason: "worker_lost", output_complete: 0, unpersisted_bytes: null });
+    if (row) this.db.prepare("UPDATE terminal_generations SET ended_at = ?, exit_code = NULL, exit_signal = NULL, termination_reason = 'worker_lost', output_complete = 0, unpersisted_bytes = NULL WHERE terminal_id = ? AND generation = ?")
+      .run(Date.now(), id, row.generation);
   }
 
   markDeleted(id: string): void {

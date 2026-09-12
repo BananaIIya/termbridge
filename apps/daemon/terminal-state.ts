@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 
-import { TerminalStatus } from "../../packages/protocol/index.js";
+import { TerminalStatus, type ExitDetails } from "../../packages/protocol/index.js";
 import type { Registry, TerminalRow } from "./registry.js";
 
 const heldLocks = new AsyncLocalStorage<Set<string>>();
@@ -120,11 +120,12 @@ export class TerminalStateMachine {
   }
 
   /** Confirmed exit (worker exit notification or stop with the worker gone). */
-  markExited(id: string, generation: number, exitCode: number | null, reason: LifecycleReason): boolean {
+  markExited(id: string, generation: number, exitCode: number | null, reason: LifecycleReason, details?: ExitDetails): boolean {
+    if (this.registry.get(id)?.generation !== generation) return false;
     const from = this.registry.get(id)?.status;
     const applied = this.registry.transitionStatus(id, ALIVE, { exit_code: exitCode, pid: null });
     if (!applied) return false;
-    this.registry.markExited(id, generation, exitCode);
+    this.registry.markExited(id, generation, exitCode, details);
     this.record(id, from, TerminalStatus.EXITED, reason);
     return true;
   }
@@ -135,9 +136,12 @@ export class TerminalStateMachine {
     const applied = this.registry.transitionStatus(
       id,
       [TerminalStatus.RUNNING, TerminalStatus.DETACHED, TerminalStatus.CREATING],
-      { status: TerminalStatus.LOST, pid: null, worker_pid: null }
+      { status: TerminalStatus.LOST, pid: null, worker_pid: null, exit_code: null, termination_reason: "worker_lost", output_complete: 0 }
     );
-    if (applied) this.record(id, from, TerminalStatus.LOST, "worker_gone");
+    if (applied) {
+      this.registry.markLost(id);
+      this.record(id, from, TerminalStatus.LOST, "worker_gone");
+    }
     return applied;
   }
 

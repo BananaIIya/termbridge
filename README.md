@@ -58,6 +58,19 @@ export PATH="$HOME/Library/Application Support/TermBridge/bin:$PATH"
 
 ## 日常使用
 
+新增命令运行记录（真实退出码 / cwd、操作 ID 去重）、`.termbridge.json` 任务组、可续读事件与可选通知、诊断页面及脱敏导出、历史 generation 搜索和文本 / HTML 导出。完整说明见 [扩展功能](docs/FEATURES.md)，任务配置见 [.termbridge.example.json](.termbridge.example.json)。
+
+```sh
+termbridge run --id ID --generation 1 --command 'npm run build' --operation-id build-001 --wait
+termbridge tasks plan --group demo --project .
+termbridge events --watch --cursor-file ./events.cursor.json --project .
+termbridge ui --project . --port 4318
+termbridge diagnostics --output ./diagnostics.json --project .
+termbridge history export --id ID --generation 1 --format html --output run.html --project .
+```
+
+任务组需先按示例创建项目自己的 `.termbridge.json`。新命令跟踪需要新版 Worker；旧会话不会自动重启。Linux / SSH 扩展暂未加入。
+
 以下命令默认作用于当前工作目录；切换目录后请显式传入 `--project /path/to/project`。
 
 ```sh

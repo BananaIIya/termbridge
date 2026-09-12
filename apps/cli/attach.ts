@@ -76,13 +76,16 @@ export async function runAttach(options: AttachOptions): Promise<number> {
 
   const cols = process.stdout.columns || 120;
   const rows = process.stdout.rows || 40;
-  if (!options.readOnly) await session.request("terminal.resize", {
-    id,
-    generation,
-    cols,
-    rows,
-    project_root: options.project
-  });
+  if (!options.readOnly) {
+    const leased = await session.request("terminal.lease", { id, generation, ttl_ms: 15000, project_root: options.project });
+    if (!leased.ok) {
+      process.stderr.write(`${leased.message}${leased.until ? `; expires ${new Date(Number(leased.until)).toISOString()}` : ""}. Use --read-only to observe.\n`);
+      session.close();
+      return 1;
+    }
+    const resized = await session.request("terminal.resize", { id, generation, cols, rows, project_root: options.project });
+    if (!resized.ok) { process.stderr.write(`${resized.message}\n`); session.close(); return 1; }
+  }
   const buffered: JsonRpcNotification[] = [];
   session.onNotification = (note) => buffered.push(note);
   const attached = await session.request<{ cursor?: string; screen?: { visible?: string[] } }>("terminal.attach", {
@@ -122,6 +125,10 @@ export async function runAttach(options: AttachOptions): Promise<number> {
   };
 
   session.onNotification = (note) => {
+    if (note.method === "terminal.input_rejected") {
+      enqueue(() => controlLost(String(note.params?.message ?? "Input rejected")));
+      return;
+    }
     if (note.method === "terminal.gap") {
       const fromSeq = Number(note.params?.from_seq);
       if (Number.isFinite(fromSeq) && fromSeq > 0) enqueue(() => fillGap(fromSeq, Number(note.params?.to_seq)));
@@ -137,8 +144,9 @@ export async function runAttach(options: AttachOptions): Promise<number> {
       });
     }
     if (note.method === "terminal.exit") {
-      process.stderr.write(`\n[process exited ${note.params?.exit_code ?? ""}]\n`);
-      enqueue(() => cleanup(0));
+      const code = note.params?.exit_code;
+      process.stderr.write(`\n[process exited: ${code ?? "unknown"}${note.params?.exit_signal ? `, signal ${note.params.exit_signal}` : ""}${note.params?.termination_reason ? `, ${note.params.termination_reason}` : ""}${note.params?.output_complete === false ? ", output incomplete" : ""}]\n`);
+      enqueue(() => cleanup(typeof code === "number" && code === 0 ? 0 : 1));
     }
   };
   for (const note of buffered) session.onNotification(note);
@@ -150,6 +158,8 @@ export async function runAttach(options: AttachOptions): Promise<number> {
   let closed = false;
   let pending = "";
   let flushTimer: NodeJS.Timeout | null = null;
+  let leaseTimer: NodeJS.Timeout | null = null;
+  let resizeTimer: NodeJS.Timeout | null = null;
 
   const flushInput = () => {
     if (flushTimer) {
@@ -174,6 +184,8 @@ export async function runAttach(options: AttachOptions): Promise<number> {
   const cleanup = (code: number) => {
     if (closed) return;
     closed = true;
+    if (leaseTimer) clearInterval(leaseTimer);
+    if (resizeTimer) clearTimeout(resizeTimer);
     flushInput();
     try {
       if (process.stdout.isTTY) process.stdout.write(TERMINAL_MODE_RESET);
@@ -200,7 +212,26 @@ export async function runAttach(options: AttachOptions): Promise<number> {
     }
   };
 
+  const controlLost = (message: string) => {
+    if (closed) return;
+    pending = ""; // Never replay rejected input at a later prompt.
+    process.stderr.write(`\n[control lost: ${message}]\n`);
+    cleanup(1);
+  };
+  if (!options.readOnly) {
+    let renewing = false;
+    leaseTimer = setInterval(() => {
+      if (renewing || closed) return;
+      renewing = true;
+      void session.request("terminal.lease", { id, generation, ttl_ms: 15000, project_root: options.project }, 4000)
+        .then((result) => { if (!result.ok) controlLost(result.message); })
+        .catch((error: unknown) => controlLost(String(error)))
+        .finally(() => { renewing = false; });
+    }, 5000);
+  }
+
   process.stdin.on("data", (chunk: string) => {
+    if (closed) return;
     const sep = chunk.indexOf("\u001d");
     if (sep >= 0) {
       if (!options.readOnly && sep > 0) queueInput(chunk.slice(0, sep));
@@ -208,13 +239,12 @@ export async function runAttach(options: AttachOptions): Promise<number> {
       cleanup(0);
       return;
     }
-    if (options.readOnly) return;
+    if (options.readOnly) { if (chunk.includes("\u0003")) cleanup(0); return; }
     queueInput(chunk);
   });
 
-  let resizeTimer: NodeJS.Timeout | null = null;
   process.stdout.on("resize", () => {
-    if (options.readOnly) return;
+    if (closed || options.readOnly) return;
     if (resizeTimer) clearTimeout(resizeTimer);
     resizeTimer = setTimeout(() => {
       resizeTimer = null;
@@ -224,12 +254,13 @@ export async function runAttach(options: AttachOptions): Promise<number> {
         cols: process.stdout.columns || cols,
         rows: process.stdout.rows || rows,
         project_root: options.project
-      });
+      }).then((result) => { if (!result.ok) controlLost(result.message); }).catch((error: unknown) => controlLost(String(error)));
     }, 50);
   });
 
   process.stdout.on("error", () => cleanup(0));
   process.on("SIGINT", () => {
+    if (closed) return;
     if (options.readOnly) cleanup(0);
     else {
       flushInput();

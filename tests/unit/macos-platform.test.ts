@@ -90,8 +90,17 @@ test("LaunchAgent plist parses with literal paths and restart/worker policies", 
     assert.equal(plist.StandardErrorPath, plist.StandardOutPath);
     assert.equal(plist.EnvironmentVariables.TERMBRIDGE_HOME, root);
     assert.equal(plist.EnvironmentVariables.TERMBRIDGE_LAUNCHD, "1");
+    assert.equal(plist.EnvironmentVariables.TERMBRIDGE_ZDOTDIR, undefined);
     assert.match(plist.EnvironmentVariables.PATH, /opt\/homebrew\/bin/);
     assert.equal(plist.Umask, undefined);
+
+    const zdot = "/tmp/tb-isolated-zdot";
+    fs.writeFileSync(file, launchAgentPlist({
+      executable: process.execPath, args: [`${special}/daemon.js`], cwd: special, state: root,
+      env: { TERMBRIDGE_ZDOTDIR: zdot }
+    }));
+    const withZdot = JSON.parse(execFileSync("/usr/bin/plutil", ["-convert", "json", "-o", "-", file], { encoding: "utf8" }));
+    assert.equal(withZdot.EnvironmentVariables.TERMBRIDGE_ZDOTDIR, zdot);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 

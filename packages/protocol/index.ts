@@ -49,6 +49,12 @@ export const ReasonCode = {
   SEARCH_FAILED: "SEARCH_FAILED",
   READ_LIMIT_TOO_SMALL: "READ_LIMIT_TOO_SMALL",
   INPUT_UNCONFIRMED: "INPUT_UNCONFIRMED",
+  RUN_BUSY: "RUN_BUSY",
+  RUN_NOT_READY: "RUN_NOT_READY",
+  OPERATION_CONFLICT: "OPERATION_CONFLICT",
+  FEATURE_UNAVAILABLE: "FEATURE_UNAVAILABLE",
+  EVENT_GAP: "EVENT_GAP",
+  TASK_FAILED: "TASK_FAILED",
   OUTPUT_GAP: "OUTPUT_GAP",
   GENERATION_MISMATCH: "GENERATION_MISMATCH",
   CONTROL_CONFLICT: "CONTROL_CONFLICT",
@@ -403,6 +409,13 @@ export function assertInstructionsBudget(text = MCP_INSTRUCTIONS): void {
   }
 }
 
+export type ExitDetails = {
+  exit_signal: number | null;
+  termination_reason: "exit" | "signal" | "force_stop" | "shutdown" | "worker_lost" | "unknown";
+  output_complete: boolean | null;
+  unpersisted_bytes: number | null;
+};
+
 export type TerminalSummary = {
   id: string;
   name: string;
@@ -417,6 +430,11 @@ export type TerminalSummary = {
   last_output_at: number | null;
   latest_seq: number;
   reachable: boolean;
+  exit_code?: number | null;
+  exit_signal?: number | null;
+  termination_reason?: string | null;
+  output_complete?: boolean | null;
+  unpersisted_bytes?: number | null;
   /**
    * Connectivity projection of a live terminal: CONNECTED (worker pipe active),
    * RECONNECTING (a reconnect attempt is in flight) or UNREACHABLE (worker not

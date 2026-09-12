@@ -11,8 +11,12 @@ export class OutputPump {
   private delay = 250;
   private paused = false;
   private closed = false;
+  private dropped = 0;
   static readonly CHUNK_BYTES = 16 * 1024;
   static readonly HIGH_WATER_BYTES = 64 * 1024;
+  // Normal PTYs stop at HIGH_WATER_BYTES. This cap also bounds already queued
+  // callbacks and forced-exit draining if the producer cannot be paused.
+  static readonly MAX_PENDING_BYTES = 8 * 1024 * 1024;
 
   constructor(private readonly io: {
     append: (data: Buffer) => Promise<unknown>;
@@ -24,10 +28,15 @@ export class OutputPump {
 
   get pendingBytes(): number { return this.bytes; }
   get degraded(): boolean { return this.retryAt > 0; }
+  get droppedBytes(): number { return this.dropped; }
 
   push(text: string): void {
     if (this.closed || !text) return;
-    const data = Buffer.from(text, "utf8");
+    let data = Buffer.from(text, "utf8");
+    let accepted = Math.min(data.length, OutputPump.MAX_PENDING_BYTES - this.bytes);
+    while (accepted > 0 && accepted < data.length && (data[accepted]! & 0xc0) === 0x80) accepted--;
+    this.dropped += data.length - accepted;
+    if (accepted < data.length) data = Buffer.from(data.subarray(0, accepted));
     // Split at UTF-8 character boundaries; every record decodes independently.
     for (let start = 0; start < data.length;) {
       let end = Math.min(data.length, start + OutputPump.CHUNK_BYTES);
@@ -36,7 +45,7 @@ export class OutputPump {
       start = end;
     }
     this.bytes += data.length;
-    if (this.bytes >= OutputPump.HIGH_WATER_BYTES && !this.paused && this.retryAt === 0) {
+    if (this.bytes >= OutputPump.HIGH_WATER_BYTES && !this.paused) {
       this.paused = true;
       this.io.pause();
     }
@@ -103,11 +112,7 @@ export class OutputPump {
         this.retryAt = Date.now() + this.delay;
         this.schedule(this.delay);
         this.delay = Math.min(5000, this.delay * 2);
-        this.io.error?.(error);
-        if (this.paused) {
-          this.paused = false;
-          this.io.resume();
-        }
+        try { this.io.error?.(error); } catch { /* diagnostics cannot break retries */ }
         return;
       }
       this.retryAt = 0;
