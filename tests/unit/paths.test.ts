@@ -3,7 +3,8 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 
-import { isPathAllowed, normalizePath, processExists } from "../../packages/security/index.js";
+import { isPathAllowed, normalizePath } from "../../packages/project-scope/index.js";
+import { processExists } from "../../packages/process-control/index.js";
 
 test("normalizePath unifies drive letter case", () => {
   if (process.platform !== "win32") return;

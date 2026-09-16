@@ -4,27 +4,16 @@ import path from "node:path";
 
 import { diskUsageBytes } from "../../packages/output-store/index.js";
 import { cacheHit, cacheMiss, ReasonCode, type ReasonCode as Code, type Recovery, type ToolResult } from "../../packages/protocol/index.js";
-import {
-  dbPath,
-  detectGitRoots,
-  execFileCaptured,
-  loadConfig,
-  configLoadError,
-  configClampWarnings,
-  launchAgentLabel,
-  listWorkerMetas,
-  logsRoot,
-  normalizePath,
-  pipeNameForUser,
-  processExists,
-  stateRoot,
-  tokenPath
-} from "../../packages/security/index.js";
+import { dbPath, launchAgentLabel, logsRoot, pipeNameForUser, stateRoot, tokenPath } from "../../packages/state-paths/index.js";
+import { detectGitRoots, normalizePath } from "../../packages/project-scope/index.js";
+import { execFileCaptured } from "../../packages/platform/index.js";
+import { loadConfig, configLoadError, configClampWarnings } from "../../packages/config/index.js";
+import { listWorkerMetas } from "../../packages/worker-meta/index.js";
+import { processExists, isProcessInJob } from "../../packages/process-control/index.js";
 import { resolveShell } from "../../packages/terminal-core/index.js";
-import { isProcessInJob } from "../../packages/process-control/index.js";
 
 import { listNativeTerminalsAsync } from "../../packages/native-console/index.js";
-import { independenceReport } from "./process-tree.js";
+import { independenceReport } from "../../packages/process-control/ancestry.js";
 import type { Registry } from "./registry.js";
 import { managedTerminalInScope, type SessionManager } from "./sessions.js";
 
@@ -45,7 +34,7 @@ export async function buildDoctor(
 ): Promise<ToolResult<Record<string, unknown>>> {
   const project = normalizePath(projectRoot);
   const git = detectGitRoots(project.display);
-  const independent = independenceReport(process.pid);
+  const independent = await independenceReport(process.pid);
   const inJob = isProcessInJob(process.pid);
   const listed = await sessions.list(project.display);
   const logs = diskUsageBytes();
@@ -209,7 +198,7 @@ export async function buildDoctor(
 
   const scopedRows = registry.listAll().filter((row) => managedTerminalInScope(row, { key: project.key, gitCommonDir: git.gitCommonDir }));
   const scopedIds = new Set(scopedRows.map((row) => row.id));
-  const workers = sessions.workerHealth().filter((worker) => scopedIds.has(worker.id));
+  const workers = (await sessions.workerHealth()).filter((worker) => scopedIds.has(worker.id));
   const deadWorkers = workers.filter((worker) => !worker.ok);
   if (deadWorkers.length) {
     findings.push({
@@ -297,6 +286,8 @@ export async function buildDoctor(
       source: "termbridge_registry"
     },
     recoveries: recoveries.length ? recoveries : undefined,
+    daemon_impl: "typescript",
+    worker_impl: process.env.TERMBRIDGE_WORKER_BIN?.trim() ? "rust" : "typescript",
     findings,
     daemon: {
       pid: process.pid,

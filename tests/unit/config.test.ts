@@ -13,7 +13,10 @@ after(() => {
   fs.rmSync(home, { recursive: true, force: true });
 });
 
-const { DEFAULT_CONFIG, configClampWarnings, configPath, currentAuthToken, ensurePrivateDir, generateToken, loadConfig, saveConfig, tokenPath } = await import("../../packages/security/index.js");
+const { DEFAULT_CONFIG, configClampWarnings, loadConfig, saveConfig } = await import("../../packages/config/index.js");
+const { configPath, tokenPath } = await import("../../packages/state-paths/index.js");
+const { currentAuthToken, generateToken } = await import("../../packages/auth/index.js");
+const { ensurePrivateDir } = await import("../../packages/fs-safe/index.js");
 
 test("loadConfig clamps non-positive max_age_days so retention cannot wipe logs", () => {
   saveConfig({

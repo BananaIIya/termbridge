@@ -1,0 +1,202 @@
+//! terminal.doctor (apps/daemon/doctor.ts).
+
+use std::cell::Cell;
+use std::collections::HashSet;
+use std::rc::Rc;
+
+use serde_json::{json, Value};
+
+use crate::daemon::Daemon;
+use crate::obj;
+use crate::results::{code, code_of, is_ok, message_of};
+use crate::scope::{detect_git_roots, managed_terminal_in_scope, normalize_path};
+use crate::util::now_ms;
+
+thread_local! {
+    static LAUNCHD: Cell<Option<(u64, bool)>> = const { Cell::new(None) };
+}
+
+struct Finding {
+    id: &'static str,
+    ok: bool,
+    code: &'static str,
+    message: String,
+}
+
+fn access_writable(path: &std::path::Path) -> bool {
+    let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()) else { return false };
+    unsafe { libc::access(c_path.as_ptr(), libc::W_OK) == 0 }
+}
+
+impl Daemon {
+    pub fn registry_file_state(&self) -> (bool, bool) {
+        let db = crate::layout::db_path();
+        let present = db.exists();
+        (present, present && access_writable(&db))
+    }
+
+    pub async fn doctor(self: &Rc<Self>, project_root: &str) -> Value {
+        let project = normalize_path(project_root);
+        let git = detect_git_roots(&project.display);
+        let independent = crate::procs::independence_report(std::process::id() as i64).await;
+        let is_independent = independent["independent"].as_bool().unwrap_or(false);
+        let listed = self.list(&project.display);
+        let (bytes, segments) = crate::disk::disk_usage();
+        let config = self.config();
+        let env: std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString> = std::env::vars_os().collect();
+        let shell = match termbridge_common::shell::resolve_shell(&env) {
+            Ok(launch) => json!({ "executable": launch.executable, "kind": launch.kind, "encoding": "utf-8" }),
+            Err(error) => json!({ "error": error }),
+        };
+
+        let mut findings: Vec<Finding> = Vec::new();
+        let config_issue = crate::config::load_error();
+        let clamps = crate::config::clamp_warnings();
+        findings.push(Finding {
+            id: "configuration",
+            ok: config_issue.is_none(),
+            code: if config_issue.is_some() { code::INVALID_ARGUMENT } else { code::OK },
+            message: config_issue.clone().unwrap_or_else(|| if clamps.is_empty() { "Configuration is valid".into() } else { clamps.join("; ") }),
+        });
+        if is_independent {
+            findings.push(Finding { id: "process_tree", ok: true, code: code::OK, message: "Daemon is not parented by Codex or termbridge-mcp".into() });
+        } else {
+            let reason = independent["reason"].as_str().filter(|r| !r.is_empty()).unwrap_or("Daemon is still parented by Codex or termbridge-mcp");
+            findings.push(Finding { id: "process_tree", ok: false, code: code::DAEMON_NOT_INDEPENDENT, message: reason.into() });
+        }
+        let label = crate::layout::launch_agent_label();
+        let now = now_ms();
+        let loaded = LAUNCHD.with(|cache| match cache.get() {
+            Some((at, loaded)) if now.saturating_sub(at) <= 10_000 => loaded,
+            _ => {
+                let service = format!("gui/{}/{label}", unsafe { libc::getuid() });
+                let loaded = std::process::Command::new("/bin/launchctl").args(["print", &service]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success());
+                cache.set(Some((now, loaded)));
+                loaded
+            }
+        });
+        findings.push(Finding { id: "launchd", ok: true, code: code::OK, message: if loaded { format!("LaunchAgent {label} is loaded") } else { format!("LaunchAgent {label} is not loaded") } });
+        let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default();
+        findings.push(Finding { id: "node_path", ok: true, code: code::OK, message: format!("Rust daemon {exe}") });
+        let umask = unsafe {
+            let previous = libc::umask(0o077);
+            libc::umask(previous);
+            previous
+        };
+        findings.push(Finding {
+            id: "umask",
+            ok: true,
+            code: code::OK,
+            message: if umask == 0o077 { "Process umask is 077 (inherited from a locked-down LaunchAgent)".into() } else { format!("Process umask {umask:03o}") },
+        });
+        let home = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_default();
+        let tcc_ok = std::fs::read_dir(home.join("Library").join("Application Support")).is_ok();
+        findings.push(Finding { id: "tcc", ok: tcc_ok, code: if tcc_ok { code::OK } else { code::PATH_NOT_ALLOWED }, message: if tcc_ok { "Application Support is readable".into() } else { "Cannot read Application Support; check Full Disk Access".into() } });
+        let listening = self.listening.get();
+        let pipe = crate::layout::pipe_name_for_user().map(|p| p.display().to_string()).unwrap_or_default();
+        findings.push(Finding { id: "ipc", ok: listening, code: if listening { code::OK } else { code::DAEMON_UNAVAILABLE }, message: if listening { format!("Listening on {pipe}") } else { "IPC server is not listening".into() } });
+        let (db_ok, registry_writable) = self.registry_file_state();
+        findings.push(Finding { id: "registry", ok: db_ok, code: if db_ok { code::OK } else { code::STALE_REGISTRY }, message: if db_ok { "SQLite registry is present".into() } else { "Registry database is missing".into() } });
+        findings.push(Finding { id: "registry_writable", ok: registry_writable, code: if registry_writable { code::OK } else { code::STALE_REGISTRY }, message: if registry_writable { "SQLite registry is writable".into() } else { "SQLite registry is not writable".into() } });
+        let shell_error = shell.get("error").and_then(Value::as_str).map(str::to_string);
+        findings.push(Finding {
+            id: "encoding",
+            ok: shell_error.is_none(),
+            code: if shell_error.is_some() { code::UNSUPPORTED_SHELL } else { code::OK },
+            message: shell_error.clone().unwrap_or_else(|| format!("{} startup protocol is utf-8", shell["kind"].as_str().unwrap_or(""))),
+        });
+        if !is_ok(&listed) && code_of(&listed) == code::NO_MANAGED_TERMINAL {
+            findings.push(Finding { id: "managed_terminals", ok: false, code: code::NO_MANAGED_TERMINAL, message: message_of(&listed).to_string() });
+        } else {
+            let count = listed["terminals"].as_array().map(Vec::len).unwrap_or(0);
+            findings.push(Finding { id: "managed_terminals", ok: true, code: code::OK, message: format!("Found {count} TermBridge terminal(s) in this worktree") });
+        }
+        findings.push(Finding {
+            id: "codex_native",
+            ok: true,
+            code: code::OK,
+            message: "Native Codex screen capture is unavailable on this platform. Use terminal_create or paste a claim command into a terminal; earlier scrollback is not imported.".into(),
+        });
+
+        let scoped_rows: Vec<_> = self.registry.list_all().into_iter().filter(|row| managed_terminal_in_scope(&row.project_root_key, row.git_common_dir.as_deref(), &project.key, git.git_common_dir.as_deref())).collect();
+        let scoped_ids: HashSet<String> = scoped_rows.iter().map(|row| row.id.clone()).collect();
+        let workers: Vec<Value> = self.worker_health().into_iter().filter(|worker| worker["id"].as_str().is_some_and(|id| scoped_ids.contains(id))).collect();
+        let dead = workers.iter().filter(|worker| worker["ok"] != Value::Bool(true)).count();
+        if dead > 0 {
+            findings.push(Finding { id: "workers", ok: false, code: code::WORKER_UNREACHABLE, message: format!("{dead} worker process(es) are gone (recovery will re-adopt or mark them LOST)") });
+        } else {
+            findings.push(Finding { id: "workers", ok: true, code: code::OK, message: if workers.is_empty() { "No live workers in this daemon".into() } else { format!("{} worker process(es) alive", workers.len()) } });
+        }
+        let known: HashSet<String> = self.registry.all_ids().into_iter().collect();
+        let leftover_metas = crate::disk::list_worker_metas().into_iter().filter(|meta| !known.contains(&meta.id)).count();
+        if leftover_metas > 0 {
+            findings.push(Finding { id: "orphan_workers", ok: false, code: code::STALE_REGISTRY, message: format!("{leftover_metas} worker meta file(s) have no terminals row (create aborted after spawn)") });
+        }
+        let leftover_logs = std::fs::read_dir(crate::layout::logs_root())
+            .map(|entries| entries.flatten().filter(|entry| entry.file_name().to_str().is_some_and(|name| !name.starts_with('.') && !known.contains(name))).count())
+            .unwrap_or(0);
+        if leftover_logs > 0 {
+            findings.push(Finding { id: "orphan_logs", ok: false, code: code::STALE_REGISTRY, message: format!("{leftover_logs} log director{} have no terminals row", if leftover_logs == 1 { "y" } else { "ies" }) });
+        }
+        let leftover_generations = self.registry.orphan_generations();
+        let leftover_runs = self.registry.activity().orphan_runs();
+        if leftover_generations > 0 || leftover_runs > 0 {
+            findings.push(Finding { id: "orphan_rows", ok: false, code: code::STALE_REGISTRY, message: format!("{leftover_generations} generation row(s) and {leftover_runs} run row(s) reference missing terminals (no sqlite foreign key)") });
+        }
+        let lost: Vec<_> = scoped_rows.iter().filter(|row| row.status == crate::state::LOST).collect();
+        if !lost.is_empty() {
+            findings.push(Finding { id: "lost_terminals", ok: false, code: code::STALE_REGISTRY, message: format!("{} terminal record(s) are LOST after a worker or PTY exit", lost.len()) });
+        }
+
+        let blocking = findings
+            .iter()
+            .find(|f| !f.ok && f.code == code::DAEMON_NOT_INDEPENDENT)
+            .or_else(|| findings.iter().find(|f| !f.ok && f.id == "ipc"))
+            .or_else(|| findings.iter().find(|f| !f.ok && f.code == code::NO_MANAGED_TERMINAL))
+            .or_else(|| findings.iter().find(|f| !f.ok && !f.id.starts_with("orphan_")));
+
+        let mut recoveries: Vec<Value> = listed["recoveries"].as_array().cloned().unwrap_or_default();
+        if !lost.is_empty() && !recoveries.iter().any(|r| r["action"].as_str() == Some("create")) {
+            let mut recovery = obj! { "action" => "create", "tool" => "terminal_create", "history_recoverable" => false };
+            if let Some(command) = self.registry.last_command(&lost[0].id, None) {
+                recovery.insert("suggested_command".into(), Value::from(command));
+            }
+            recoveries.push(Value::Object(recovery));
+        }
+        let healthy = is_independent && listening && db_ok && registry_writable && dead == 0 && lost.is_empty();
+        let transitions: Vec<Value> = self.states.recent_transitions(200).into_iter().filter(|t| t["id"].as_str().is_some_and(|id| scoped_ids.contains(id))).collect();
+        let transitions = transitions[transitions.len().saturating_sub(20)..].to_vec();
+        let findings_json: Vec<Value> = findings.iter().map(|f| json!({ "id": f.id, "ok": f.ok, "code": f.code, "message": f.message })).collect();
+        let mut result = obj! {
+            "ok" => healthy,
+            "code" => blocking.map(|f| f.code).unwrap_or(code::OK),
+            "message" => blocking.map(|f| f.message.clone()).unwrap_or_else(|| "Daemon, IPC, registry and encoding look healthy. Check scope is TermBridge only.".into()),
+            "scope" => json!({ "project_root": project.display, "project_root_key": project.key, "source": "termbridge_registry" })
+        };
+        if !recoveries.is_empty() {
+            result.insert("recoveries".into(), Value::Array(recoveries));
+        }
+        let pid = std::process::id();
+        let worker_impl = match crate::spawn::worker_program() {
+            Ok(crate::spawn::WorkerProgram::Native(_)) => "rust",
+            _ => "typescript",
+        };
+        let extra = obj! {
+            "findings" => findings_json,
+            "daemon_impl" => "rust",
+            "worker_impl" => worker_impl,
+            "daemon" => json!({ "pid": pid, "ppid": unsafe { libc::getppid() }, "alive": true, "independent": is_independent, "in_job": false, "ancestry": independent["ancestry"].clone(), "start_mode": config.daemon.start_mode }),
+            "ipc" => json!({ "listening": listening, "pipe": pipe, "token_present": crate::layout::token_path().exists() }),
+            "registry" => listed,
+            "encoding" => json!({ "startup_protocol": "utf-8", "shell": shell }),
+            "capabilities" => json!({ "platform": "darwin", "managed_terminals": true, "native_screen_capture": false, "claim": true, "autostart": "launch_agent" }),
+            "paths" => json!({ "state_root": crate::layout::state_root().display().to_string(), "project": { "display": project.display, "key": project.key, "exists": project.exists }, "worktree_root": git.worktree_root, "git_common_dir": git.git_common_dir }),
+            "logs" => json!({ "bytes": bytes, "segments": segments }),
+            "screens" => json!({ "state_root": crate::layout::state_root().display().to_string() }),
+            "workers" => workers,
+            "state_transitions" => transitions
+        };
+        crate::results::merge(&mut result, extra);
+        Value::Object(result)
+    }
+}

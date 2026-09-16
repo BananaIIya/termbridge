@@ -13,9 +13,12 @@ const { Registry } = await import("../../apps/daemon/registry.js");
 const { SessionManager } = await import("../../apps/daemon/sessions.js");
 const { IpcServer } = await import("../../apps/daemon/ipc.js");
 const { IpcSession } = await import("../../packages/ipc-client/index.js");
-const { readWorkerMeta, processExists, pipeNameForUser } = await import("../../packages/security/index.js");
+const { readWorkerMeta } = await import("../../packages/worker-meta/index.js");
+const { processExists } = await import("../../packages/process-control/index.js");
+const { pipeNameForUser } = await import("../../packages/state-paths/index.js");
 const { encodeCursor } = await import("../../packages/protocol/index.js");
 const { applySnapshotRaw, nativeSeq } = await import("../../packages/native-console/index.js");
+const { formatRead } = await import("../../apps/daemon/read-format.js");
 const cleanup: Array<() => Promise<void>> = [];
 afterEach(async () => { while (cleanup.length) await cleanup.pop()!(); });
 after(() => fs.rmSync(home, { recursive: true, force: true }));
@@ -36,7 +39,7 @@ test("F01 same-name create preserves a live worker whose ping times out", { skip
   const original = await sessions.create({ name: "paused-create", projectRoot: home });
   assert.equal(original.ok, true);
   const id = original.terminal!.id, meta = readWorkerMeta(id)!;
-  clearInterval((sessions as any).heartbeat); sessions.disconnectAll();
+  clearInterval(sessions.workers.heartbeat); sessions.disconnectAll();
   process.kill(meta.pid, "SIGSTOP");
   try {
     const repeated = await sessions.create({ name: "paused-create", projectRoot: home });
@@ -64,7 +67,7 @@ test("F22 missing or stale delete generations preserve the replacement terminal"
 test("F22 a delayed force-stop ACK cannot target a replacement generation", async () => {
   const { registry, sessions } = harness();
   const created = await sessions.create({ name: "stop-generation-race", projectRoot: home });
-  const id = created.terminal!.id, live = (sessions as any).live.get(id), request = live.worker.request.bind(live.worker);
+  const id = created.terminal!.id, live = sessions.workers.live.get(id) as any, request = live.worker.request.bind(live.worker);
   let release!: () => void, acknowledged = false;
   const gate = new Promise<void>(resolve => { release = resolve; });
   live.worker.request = async (method: string, ...args: unknown[]) => {
@@ -88,7 +91,7 @@ test("F22 a delayed force-stop ACK cannot target a replacement generation", asyn
 test("F17 disconnect during inspect and concurrent attach leave no listeners", async () => {
   const { registry, sessions } = harness();
   const created = await sessions.create({ name: "pending-attach", projectRoot: home });
-  const id = created.terminal!.id, live = (sessions as any).live.get(id);
+  const id = created.terminal!.id, live = sessions.workers.live.get(id) as any;
   const original = live.worker.request.bind(live.worker);
   let release!: () => void;
   const gate = new Promise<void>(resolve => { release = resolve; });
@@ -98,19 +101,20 @@ test("F17 disconnect during inspect and concurrent attach leave no listeners", a
   cleanup.push(async () => { release(); client.close(); await ipc.close(); });
   const one = client.request("terminal.attach", { id, generation: 1, project_root: home }).catch(() => null);
   const two = client.request("terminal.attach", { id, generation: 1, project_root: home }).catch(() => null);
-  await until(() => live.attachCount === 1);
+  // The attach count is the terminal's listener set.
+  const attached = () => (sessions as any).attachListeners.get(id)?.size ?? 0;
+  await until(() => attached() === 1);
   client.close();
-  await until(() => live.attachCount === 0);
-  assert.equal((sessions as any).attachListeners.get(id)?.size ?? 0, 0);
+  await until(() => attached() === 0);
   release(); await Promise.all([one, two]);
-  await sleep(30); assert.equal(live.attachCount, 0);
+  await sleep(30); assert.equal(attached(), 0);
 });
 
 test("F05 shutdown waits for the worker to drain and confirms exit before removing metadata", async () => {
   const { registry, sessions } = harness();
   const created = await sessions.create({ name: "shutdown-drain", projectRoot: home });
   const id = created.terminal!.id, meta = readWorkerMeta(id)!;
-  const live = (sessions as any).live.get(id), request = live.worker.request.bind(live.worker);
+  const live = sessions.workers.live.get(id) as any, request = live.worker.request.bind(live.worker);
   const { joinedOutput } = await import("../helpers/shell.js");
   const { OutputStore } = await import("../../packages/output-store/index.js");
   // The client sees acceptance immediately; finalization deliberately starts later.
@@ -139,7 +143,7 @@ test("F18 native snapshot reads respect bytes and lines and continue without los
   const seq = nativeSeq(native);
   let from = seq === 1 ? 2 : 1, offset = 0, result = "";
   for (let page = 0; page < 100; page++) {
-    const read = (sessions as any).readNative(native, "plain", from, offset, 31, 1);
+    const read = sessions.native.readTerminal(native, "plain", from, offset, 31, 1) as any;
     assert.equal(read.ok, true, read.message); assert.ok(Buffer.byteLength(read.content) <= 31);
     assert.doesNotMatch(read.content, /\uFFFD/); result += read.content;
     const cursor = read.next_cursor.split(":"); from = Number(cursor[3]); offset = Number(cursor[4] ?? 0);
@@ -148,7 +152,7 @@ test("F18 native snapshot reads respect bytes and lines and continue without los
   assert.equal(result, native.screen_text.trimEnd());
   const oldCursor = encodeCursor({ terminalId: native.id, generation: 1, nextSeq: seq + 1, byteOffset: 1 });
   assert.ok(oldCursor);
-  assert.equal((sessions as any).readNative(native, "plain", seq + 1, 1, 31, 1).code, "OUTPUT_GAP");
+  assert.equal(sessions.native.readTerminal(native, "plain", seq + 1, 1, 31, 1).code, "OUTPUT_GAP");
 });
 
 test("F18 serialized event pages honor the content budget and resume within a record", async () => {
@@ -162,7 +166,7 @@ test("F18 serialized event pages honor the content budget and resume within a re
   try {
     for (let page = 0; page < 1000; page++) {
       const limits = { maxBytes: 101, maxLines: 100, fromSeq, fromOffset };
-      const result = (sessions as any).formatRead({ id: "event-budget", generation: 1 }, "events", store.read(limits), limits);
+      const result = formatRead({ id: "event-budget", generation: 1 }, "events", store.read(limits), limits) as any;
       assert.equal(result.ok, true, result.message);
       assert.ok(Buffer.byteLength(result.content) <= limits.maxBytes);
       reconstructed += JSON.parse(result.content).map((event: any) => event.text).join("");
@@ -171,7 +175,7 @@ test("F18 serialized event pages honor the content budget and resume within a re
     }
     assert.equal(reconstructed, expected);
     const limits = { maxBytes: 1, maxLines: 100, fromSeq: 1, fromOffset: 0 };
-    const tiny = (sessions as any).formatRead({ id: "event-budget", generation: 1 }, "events", store.read(limits), limits);
+    const tiny = formatRead({ id: "event-budget", generation: 1 }, "events", store.read(limits), limits) as any;
     assert.equal(tiny.code, "READ_LIMIT_TOO_SMALL");
   } finally { await store.closeAsync(); }
 });
@@ -187,7 +191,7 @@ test("F12 a unique cwd transcript remains a candidate and never replaces native 
   try {
     const native = applySnapshotRaw(JSON.stringify([{ pid: 77778, cwd: home, childName: "kimi.exe", buffer: ["ACTUAL_CONSOLE"] }]))[0]!;
     native.name = "kimi";
-    const inspected = (sessions as any).inspectNative(native, home);
+    const inspected = sessions.native.inspectTerminal(native, home) as any;
     assert.equal(inspected.transcript, null);
     assert.equal(inspected.transcript_candidate?.association, "unverified_cwd_match");
     assert.match(inspected.recent_output, /ACTUAL_CONSOLE/);

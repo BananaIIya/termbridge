@@ -25,9 +25,7 @@ import {
   SequencedOutputWriter,
   stripAnsi
 } from "../../packages/protocol/index.js";
-import { claimPasteCommand } from "../../packages/ipc-client/index.js";
-import { daemonEntry } from "../../packages/ipc-client/index.js";
-import { workerEntry } from "../../apps/daemon/worker-spawn.js";
+import { claimPasteCommand, daemonEntry, daemonLaunch, workerEntry } from "../../packages/entrypoints/index.js";
 
 test("RESOURCE_EXHAUSTED is a public reason code for inflight and OS resource failures", () => {
   assert.equal(ReasonCode.RESOURCE_EXHAUSTED, "RESOURCE_EXHAUSTED");
@@ -106,6 +104,33 @@ test("sequenced writer records a gap for frames skipped under backpressure", () 
   assert.deepEqual(gaps, [{ fromSeq: 2, toSeq: 3 }]);
 });
 
+test("sequenced writer reports seq jumps from upstream as gaps", () => {
+  const written: string[] = [];
+  let full = false;
+  let drain: (() => void) | null = null;
+  const socket = {
+    destroyed: false,
+    writableLength: 0,
+    write(chunk: Buffer) { written.push(chunk.toString("utf8")); return !full; },
+    once(_event: "drain", listener: () => void) { drain = listener; },
+    destroy() { this.destroyed = true; }
+  };
+  const gaps: Array<{ fromSeq: number; toSeq: number }> = [];
+  const writer = new SequencedOutputWriter(socket);
+  writer.onGap = (gap) => gaps.push(gap);
+  writer.write(encodeFrame({ n: 1 }), 1);
+  writer.write(encodeFrame({ n: 4 }), 4);
+  assert.deepEqual(gaps, [{ fromSeq: 2, toSeq: 3 }], "a jump is reported before the later frame");
+  full = true;
+  writer.write(encodeFrame({ n: 5 }), 5);
+  writer.write(encodeFrame({ n: 8 }), 8);
+  writer.write(encodeFrame({ n: 9 }), 9);
+  assert.equal(gaps.length, 1, "while paused the jump joins the pending gap");
+  full = false;
+  drain!();
+  assert.deepEqual(gaps[1], { fromSeq: 6, toSeq: 9 });
+});
+
 test("frame parser handles many small chunks without dropping frames", () => {
   const parser = new FrameParser();
   const frames = [encodeFrame({ n: 1 }), encodeFrame({ n: 2 }), encodeFrame({ n: 3 })];
@@ -180,4 +205,23 @@ test("valid but catastrophic regex is stopped without blocking other work", asyn
   const heavy = compileUserRegex(".*NOPE.*NOPE");
   const lines = Array.from({ length: 4096 }, () => "a".repeat(250));
   assert.equal((await heavy.batch(lines)).length, 0);
+});
+
+test("TERMBRIDGE_DAEMON_IMPL=typescript pins the Node daemon", () => {
+  const saved = { bin: process.env.TERMBRIDGE_DAEMON_BIN, impl: process.env.TERMBRIDGE_DAEMON_IMPL };
+  delete process.env.TERMBRIDGE_DAEMON_BIN;
+  process.env.TERMBRIDGE_DAEMON_IMPL = "typescript";
+  try {
+    assert.equal(daemonLaunch().executable, process.execPath);
+  } finally {
+    if (saved.bin === undefined) delete process.env.TERMBRIDGE_DAEMON_BIN; else process.env.TERMBRIDGE_DAEMON_BIN = saved.bin;
+    if (saved.impl === undefined) delete process.env.TERMBRIDGE_DAEMON_IMPL; else process.env.TERMBRIDGE_DAEMON_IMPL = saved.impl;
+  }
+});
+
+test("PRODUCT_VERSION is package.json's version", async () => {
+  const { PRODUCT_VERSION } = await import("../../packages/protocol/constants.js");
+  const fs = await import("node:fs");
+  const manifest = JSON.parse(fs.readFileSync(new URL("../../package.json", import.meta.url), "utf8")) as { version: string };
+  assert.equal(PRODUCT_VERSION, manifest.version);
 });

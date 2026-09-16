@@ -6,8 +6,8 @@ import { after, test } from "node:test";
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), "tb-storage-recovery-"));
 process.env.TERMBRIDGE_HOME = home;
-const { OutputStore } = await import("../../packages/output-store/index.js");
-const { logsRoot } = await import("../../packages/security/index.js");
+const { OutputStore, diskUsageBytes, sweepRetention } = await import("../../packages/output-store/index.js");
+const { logsRoot } = await import("../../packages/state-paths/index.js");
 after(() => fs.rmSync(home, { recursive: true, force: true }));
 
 test("recovery discovers committed segments after index rename failure and repairs degraded state", async () => {
@@ -54,5 +54,38 @@ test("recovery reports missing middle and final segments without rewinding the d
     assert.equal(page.latestSeq, 3);
     assert.deepEqual(page.events.map(event => event.seq), missing === 2 ? [1, 3] : [1, 2]);
     reader.close();
+  }
+});
+
+test("a reader repairs a lagging index in memory and never writes over the owner's", async () => {
+  const store = new OutputStore({ terminalId: "owned", generation: 1, maxSegmentBytes: 256 });
+  for (let i = 0; i < 2; i++) await store.appendAsync(Buffer.from(String(i).repeat(300)));
+  await store.closeAsync();
+  const indexFile = path.join(store.logDir, "index.json");
+  // The owner rolled to segment 2 but its index still lists only segment 1.
+  const lagging = JSON.parse(fs.readFileSync(indexFile, "utf8"));
+  lagging.segments = lagging.segments.slice(0, 1);
+  lagging.latestSeq = 1;
+  fs.writeFileSync(indexFile, JSON.stringify(lagging));
+  const before = fs.readFileSync(indexFile);
+  const reader = OutputStore.open("owned", 1)!;
+  assert.equal(reader.latestSeq, 2, "the reader sees the unindexed segment");
+  reader.refreshIndex();
+  reader.close();
+  diskUsageBytes();
+  assert.deepEqual(fs.readFileSync(indexFile), before, "reading must not touch index.json");
+});
+
+test("an index the retention sweep rebuilds holds integer milliseconds", async () => {
+  const store = new OutputStore({ terminalId: "abandoned", generation: 1, maxSegmentBytes: 256 });
+  for (let i = 0; i < 2; i++) await store.appendAsync(Buffer.from(String(i).repeat(300)));
+  await store.closeAsync();
+  const indexFile = path.join(store.logDir, "index.json");
+  fs.rmSync(indexFile);
+  sweepRetention({ maxDiskBytes: 1024 * 1024 * 1024, maxAgeMs: 24 * 60 * 60 * 1000 });
+  const rebuilt = JSON.parse(fs.readFileSync(indexFile, "utf8")) as { segments: Array<{ createdAt: number; lastWriteAt: number }> };
+  assert.ok(rebuilt.segments.length >= 2);
+  for (const segment of rebuilt.segments) {
+    assert.ok(Number.isInteger(segment.createdAt) && Number.isInteger(segment.lastWriteAt), JSON.stringify(segment));
   }
 });

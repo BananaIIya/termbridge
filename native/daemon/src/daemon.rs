@@ -1,0 +1,277 @@
+//! The daemon's shared state. One thread and one local task set, like the
+//! TypeScript daemon's event loop: supervisor, sessions, features and the IPC
+//! server are `impl Daemon` blocks in their own modules over this one struct.
+
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::rc::Rc;
+
+use serde_json::Value;
+use termbridge_common::paths::TokenCache;
+use tokio::sync::Notify;
+
+use crate::leases::{ClaimStore, LeaseTable};
+use crate::obj;
+use crate::registry::Registry;
+use crate::state::TerminalStateMachine;
+use crate::worker_client::WorkerClient;
+
+pub const BUILD_ID: &str = env!("TERMBRIDGE_BUILD_ID");
+
+thread_local! {
+    static TOKEN: RefCell<Option<TokenCache>> = const { RefCell::new(None) };
+    static LOADED_AT: Cell<u64> = const { Cell::new(0) };
+}
+
+/// auth.token, re-read when the file changes so replacing it rotates the secret.
+pub fn auth_token() -> String {
+    TOKEN.with(|cell| {
+        let mut cell = cell.borrow_mut();
+        let cache = cell.get_or_insert_with(|| TokenCache::new(crate::layout::token_path()));
+        cache.current()
+    })
+}
+
+/// The repository this daemon belongs to: three levels above
+/// native/target/release/termbridged, or the working directory.
+pub fn repo_root() -> PathBuf {
+    if let Some(root) = std::env::var_os("TERMBRIDGE_REPO_ROOT").map(PathBuf::from) {
+        return root;
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let mut dir = exe.parent().map(PathBuf::from);
+        for _ in 0..6 {
+            let Some(candidate) = dir else { break };
+            if candidate.join("package.json").exists() && candidate.join("apps").join("daemon").exists() {
+                return candidate;
+            }
+            dir = candidate.parent().map(PathBuf::from);
+        }
+    }
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"))
+}
+
+pub fn runtime() -> Value {
+    LOADED_AT.with(|at| {
+        if at.get() == 0 {
+            at.set(termbridge_common::util::now_ms());
+        }
+    });
+    let arch = match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        "x86_64" => "x64",
+        other => other,
+    };
+    let platform = match std::env::consts::OS {
+        "macos" => "darwin",
+        other => other,
+    };
+    Value::Object(obj! {
+        "product_version" => termbridge_common::contract::PRODUCT_VERSION,
+        "protocol_version" => termbridge_common::contract::IPC_PROTOCOL_VERSION,
+        "build_id" => BUILD_ID,
+        "node" => format!("rust-daemon {}", termbridge_common::contract::PRODUCT_VERSION),
+        "platform" => platform,
+        "arch" => arch,
+        "loaded_at" => LOADED_AT.with(Cell::get),
+        "daemon_impl" => "rust"
+    })
+}
+
+/// A value several callers wait for while one of them computes it.
+pub struct Flight<T: Clone> {
+    value: RefCell<Option<T>>,
+    notify: Notify,
+}
+
+impl<T: Clone> Flight<T> {
+    pub fn new() -> Rc<Self> {
+        Rc::new(Flight { value: RefCell::new(None), notify: Notify::new() })
+    }
+
+    pub fn finish(&self, value: T) {
+        *self.value.borrow_mut() = Some(value);
+        self.notify.notify_waiters();
+    }
+
+    pub async fn wait(&self) -> T {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(value) = self.value.borrow().clone() {
+                return value;
+            }
+            notified.await;
+        }
+    }
+}
+
+/// A worker this daemon holds an authenticated connection to.
+pub struct LiveWorker {
+    pub id: String,
+    pub generation: u64,
+    pub client: Rc<WorkerClient>,
+    pub worker_pid: i64,
+    pub worker_started_at: Option<i64>,
+    pub encoding: String,
+    pub shell_kind: String,
+    pub heartbeat_misses: Cell<u32>,
+    pub body_subscribed: Cell<bool>,
+    #[allow(dead_code)]
+    pub protocol_version: u64,
+    pub capabilities: Vec<String>,
+    #[allow(dead_code)]
+    pub worker_build_id: Option<String>,
+    pub config_pushed: RefCell<Option<String>>,
+}
+
+#[derive(Clone, Default)]
+pub struct ConnectionStats {
+    pub attempts: u64,
+    pub last_error: Option<String>,
+    pub last_error_at: Option<u64>,
+    pub last_connected_at: Option<u64>,
+}
+
+impl ConnectionStats {
+}
+
+#[derive(Clone)]
+pub enum AttachEvent {
+    Output { data: String, seq: u64 },
+    Exit { exit_code: Option<i64>, details: Option<crate::state::ExitDetails> },
+}
+
+pub type AttachListener = Rc<dyn Fn(AttachEvent)>;
+
+pub struct Daemon {
+    pub registry: Rc<Registry>,
+    pub states: TerminalStateMachine,
+    pub started_at: u64,
+    // supervisor
+    pub live: RefCell<HashMap<String, Rc<LiveWorker>>>,
+    pub reconnect_in_flight: RefCell<HashMap<String, Rc<Flight<bool>>>>,
+    pub reconnect_stats: RefCell<HashMap<String, ConnectionStats>>,
+    pub spawning: RefCell<HashSet<String>>,
+    pub subscribe_in_flight: RefCell<HashSet<String>>,
+    pub beating: Cell<bool>,
+    pub disposing: Cell<bool>,
+    // sessions
+    pub attach_listeners: RefCell<HashMap<String, Vec<(u64, AttachListener)>>>,
+    pub listener_ids: Cell<u64>,
+    pub output_waiters: RefCell<HashMap<String, Rc<Notify>>>,
+    pub run_waiters: RefCell<HashMap<String, Rc<Notify>>>,
+    pub leases: RefCell<LeaseTable>,
+    pub claims: RefCell<ClaimStore>,
+    pub creates: RefCell<HashMap<String, Rc<Flight<Value>>>>,
+    pub pending_seq: RefCell<HashMap<String, i64>>,
+    pub event_output_at: RefCell<HashMap<String, u64>>,
+    pub create_slots: Cell<u64>,
+    // features
+    pub disposed: Cell<bool>,
+    pub ticking: Cell<bool>,
+    pub last_diag_at: Cell<u64>,
+    pub storage_states: RefCell<HashMap<String, String>>,
+    pub diagnostics_cache: RefCell<Option<(u64, String, Value)>>,
+    pub task_jobs: RefCell<HashMap<String, Rc<Cell<bool>>>>,
+    pub task_done: RefCell<HashMap<String, Rc<Flight<()>>>>,
+    // ipc
+    pub listening: Cell<bool>,
+    pub pipe: RefCell<Option<PathBuf>>,
+    pub shutdown_requested: RefCell<Option<Rc<dyn Fn(bool)>>>,
+    pub audit_timer: Cell<bool>,
+    pub accept_task: RefCell<Option<tokio::task::JoinHandle<()>>>,
+    pub connections: RefCell<Vec<Rc<crate::ipc::ConnWriter>>>,
+}
+
+impl Daemon {
+    pub fn new(registry: Rc<Registry>) -> Rc<Self> {
+        Rc::new(Daemon {
+            states: TerminalStateMachine::new(registry.clone()),
+            registry,
+            started_at: termbridge_common::util::now_ms(),
+            live: RefCell::new(HashMap::new()),
+            reconnect_in_flight: RefCell::new(HashMap::new()),
+            reconnect_stats: RefCell::new(HashMap::new()),
+            spawning: RefCell::new(HashSet::new()),
+            subscribe_in_flight: RefCell::new(HashSet::new()),
+            beating: Cell::new(false),
+            disposing: Cell::new(false),
+            attach_listeners: RefCell::new(HashMap::new()),
+            listener_ids: Cell::new(0),
+            output_waiters: RefCell::new(HashMap::new()),
+            run_waiters: RefCell::new(HashMap::new()),
+            leases: RefCell::new(LeaseTable::default()),
+            claims: RefCell::new(ClaimStore::default()),
+            creates: RefCell::new(HashMap::new()),
+            pending_seq: RefCell::new(HashMap::new()),
+            event_output_at: RefCell::new(HashMap::new()),
+            create_slots: Cell::new(0),
+            disposed: Cell::new(false),
+            ticking: Cell::new(false),
+            last_diag_at: Cell::new(0),
+            storage_states: RefCell::new(HashMap::new()),
+            diagnostics_cache: RefCell::new(None),
+            task_jobs: RefCell::new(HashMap::new()),
+            task_done: RefCell::new(HashMap::new()),
+            listening: Cell::new(false),
+            pipe: RefCell::new(None),
+            shutdown_requested: RefCell::new(None),
+            audit_timer: Cell::new(false),
+            accept_task: RefCell::new(None),
+            connections: RefCell::new(Vec::new()),
+        })
+    }
+
+    pub fn live(&self, id: &str) -> Option<Rc<LiveWorker>> {
+        self.live.borrow().get(id).cloned()
+    }
+
+    pub fn has_live(&self, id: &str) -> bool {
+        self.live.borrow().contains_key(id)
+    }
+
+    pub fn live_ids(&self) -> Vec<String> {
+        self.live.borrow().keys().cloned().collect()
+    }
+
+    pub fn config(&self) -> crate::config::Config {
+        crate::config::load_or_default()
+    }
+
+    /// registry.audit with the deferred flush timer the TypeScript registry keeps.
+    pub fn audit(self: &Rc<Self>, client_id: Option<&str>, terminal_id: Option<&str>, action: &str, digest: Option<String>, result_code: Option<&str>) {
+        let schedule = self.registry.audit(crate::registry::AuditEvent {
+            client_id: client_id.map(str::to_string),
+            terminal_id: terminal_id.map(str::to_string),
+            action: action.to_string(),
+            argument_digest: digest,
+            result_code: result_code.map(str::to_string),
+        });
+        if schedule {
+            self.schedule_audit_flush();
+        }
+    }
+
+    pub fn schedule_audit_flush(self: &Rc<Self>) {
+        if self.audit_timer.get() {
+            return;
+        }
+        self.audit_timer.set(true);
+        let daemon = self.clone();
+        let delay = self.registry.audit_retry_delay_ms();
+        tokio::task::spawn_local(async move {
+            crate::util::sleep_ms(delay).await;
+            daemon.audit_timer.set(false);
+            if daemon.registry.flush_audit().is_err() {
+                daemon.schedule_audit_flush();
+            }
+        });
+    }
+}
+
+pub fn digest(text: &str) -> String {
+    crate::util::sha256_16(text)
+}

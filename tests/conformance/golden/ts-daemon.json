@@ -1,0 +1,1836 @@
+[
+ {
+  "label": "ping",
+  "shape": {
+   "ok": "boolean:true",
+   "pong": "boolean:true",
+   "protocol": "number:1"
+  }
+ },
+ {
+  "label": "health",
+  "shape": {
+   "ok": "boolean:true",
+   "product": "string",
+   "version": "string",
+   "runtime": {
+    "product_version": "string",
+    "protocol_version": "number",
+    "build_id": "string",
+    "node": "string",
+    "platform": "string",
+    "arch": "string",
+    "loaded_at": "number"
+   },
+   "protocol": "number:1",
+   "pid": "number",
+   "ppid": "number",
+   "started_at": "number",
+   "uptime_ms": "number",
+   "independent": "boolean",
+   "independence_reason": "null",
+   "in_job": "boolean",
+   "live_terminals": [],
+   "workers": [],
+   "workers_unreachable": "number",
+   "lost_terminals": "number",
+   "registry_writable": "boolean",
+   "ipc_listening": "boolean",
+   "config": {
+    "autostart": "boolean",
+    "start_mode": "string",
+    "ipc": "string"
+   }
+  }
+ },
+ {
+  "label": "list.empty",
+  "shape": {
+   "ok": "boolean:false",
+   "code": "string:NO_MANAGED_TERMINAL",
+   "message": "string",
+   "recoveries": [
+    {
+     "action": "string",
+     "tool": "string",
+     "history_recoverable": "boolean:false"
+    }
+   ],
+   "scope": {
+    "project_root": "string",
+    "project_root_key": "string",
+    "source": "string"
+   },
+   "terminals": [],
+   "native_terminals": [],
+   "other_worktrees": []
+  }
+ },
+ {
+  "label": "inspect.none",
+  "shape": {
+   "ok": "boolean:false",
+   "code": "string:NO_MANAGED_TERMINAL",
+   "message": "string",
+   "recoveries": [
+    {
+     "action": "string",
+     "tool": "string",
+     "history_recoverable": "boolean:false"
+    }
+   ],
+   "scope": {
+    "project_root": "string",
+    "project_root_key": "string",
+    "source": "string"
+   },
+   "terminals": [],
+   "native_terminals": []
+  }
+ },
+ {
+  "label": "create",
+  "shape": {
+   "ok": "boolean:true",
+   "code": "string:OK",
+   "message": "string",
+   "terminal": {
+    "id": "string",
+    "name": "string",
+    "project_root": "string",
+    "worktree_root": "null",
+    "git_common_dir": "null",
+    "status": "string:RUNNING",
+    "generation": "number",
+    "pid": "number",
+    "worker_pid": "number",
+    "cwd": "string",
+    "created_at": "number",
+    "last_output_at": "null",
+    "latest_seq": "number",
+    "reachable": "boolean:true",
+    "exit_code": "null",
+    "exit_signal": "null",
+    "termination_reason": "null",
+    "output_complete": "null",
+    "unpersisted_bytes": "null",
+    "connectivity": "string:CONNECTED"
+   },
+   "reused": "boolean:false"
+  }
+ },
+ {
+  "label": "create.reused",
+  "shape": {
+   "ok": "boolean:true",
+   "code": "string:OK",
+   "message": "string",
+   "terminal": {
+    "id": "string",
+    "name": "string",
+    "project_root": "string",
+    "worktree_root": "null",
+    "git_common_dir": "null",
+    "status": "string:RUNNING",
+    "generation": "number",
+    "pid": "number",
+    "worker_pid": "number",
+    "cwd": "string",
+    "created_at": "number",
+    "last_output_at": "null",
+    "latest_seq": "number",
+    "reachable": "boolean:true",
+    "exit_code": "null",
+    "exit_signal": "null",
+    "termination_reason": "null",
+    "output_complete": "null",
+    "unpersisted_bytes": "null",
+    "connectivity": "string:CONNECTED"
+   },
+   "reused": "boolean:true"
+  }
+ },
+ {
+  "label": "create.invalid_name",
+  "shape": {
+   "ok": "boolean:false",
+   "code": "string:INVALID_NAME",
+   "message": "string"
+  }
+ },
+ {
+  "label": "send",
+  "shape": {
+   "ok": "boolean:true",
+   "code": "string:OK",
+   "message": "string"
+  }
+ },
+ {
+  "label": "wait.pattern",
+  "shape": {
+   "ok": "boolean:true",
+   "code": "string:OK",
+   "message": "string",
+   "matched": "boolean:true",
+   "reason": "string:pattern",
+   "content": "string",
+   "next_cursor": "string"
+  }
+ },
+ {
+  "label": "inspect",
+  "shape": {
+   "ok": "boolean:true",
+   "code": "string:OK",
+   "message": "string",
+   "terminal": {
+    "id": "string",
+    "name": "string",
+    "project_root": "string",
+    "worktree_root": "null",
+    "git_common_dir": "null",
+    "status": "string:RUNNING",
+    "generation": "number",
+    "pid": "number",
+    "worker_pid": "number",
+    "cwd": "string",
+    "created_at": "number",
+    "last_output_at": "number",
+    "latest_seq": "number",
+    "reachable": "boolean:true",
+    "exit_code": "null",
+    "exit_signal": "null",
+    "termination_reason": "null",
+    "output_complete": "null",
+    "unpersisted_bytes": "null",
+    "connectivity": "string:CONNECTED"
+   },
+   "screen": {
+    "cols": "number",
+    "rows": "number",
+    "cursor": {
+     "x": "number",
+     "y": "number"
+    },
+    "alt_screen": "boolean",
+    "visible": [
+     "string"
+    ],
+    "scrollback": [],
+    "version": "number",
+    "dropped_bytes": "number"
+   },
+   "screen_seq": "number",
+   "screen_stale": "boolean",
+   "recent_output_plain": "string",
+   "generation": "number",
+   "latest_seq": "number",
+   "durable_seq": "number",
+   "persistence_state": "string",
+   "pending_bytes": "number",
+   "output_dropped_bytes": "number",
+   "output_complete": "boolean",
+   "unpersisted_bytes": "null",
+   "exit_code": "null",
+   "exit_signal": "null",
+   "termination_reason": "null",
+   "oldest_seq": "number",
+   "next_cursor": "string",
+   "encoding": "string",
+   "shell": "string",
+   "keep_awake": "boolean",
+   "last_command": "null",
+   "lease": {
+    "holder": "string",
+    "until": "number"
+   }
+  }
+ },
+ {
+  "label": "inspect.by_name",
+  "shape": {
+   "ok": "boolean:true",
+   "code": "string:OK",
+   "message": "string",
+   "terminal": {
+    "id": "string",
+    "name": "string",
+    "project_root": "string",
+    "worktree_root": "null",
+    "git_common_dir": "null",
+    "status": "string:RUNNING",
+    "generation": "number",
+    "pid": "number",
+    "worker_pid": "number",
+    "cwd": "string",
+    "created_at": "number",
+    "last_output_at": "number",
+    "latest_seq": "number",
+    "reachable": "boolean:true",
+    "exit_code": "null",
+    "exit_signal": "null",
+    "termination_reason": "null",
+    "output_complete": "null",
+    "unpersisted_bytes": "null",
+    "connectivity": "string:CONNECTED"
+   },
+   "screen": {
+    "cols": "number",
+    "rows": "number",
+    "cursor": {
+     "x": "number",
+     "y": "number"
+    },
+    "alt_screen": "boolean",
+    "visible": [
+     "string"
+    ],
+    "scrollback": [],
+    "version": "number",
+    "dropped_bytes": "number"
+   },
+   "screen_seq": "number",
+   "screen_stale": "boolean",
+   "recent_output_plain": "string",
+   "generation": "number",
+   "latest_seq": "number",
+   "durable_seq": "number",
+   "persistence_state": "string",
+   "pending_bytes": "number",
+   "output_dropped_bytes": "number",
+   "output_complete": "boolean",
+   "unpersisted_bytes": "null",
+   "exit_code": "null",
+   "exit_signal": "null",
+   "termination_reason": "null",
+   "oldest_seq": "number",
+   "next_cursor": "string",
+   "encoding": "string",
+   "shell": "string",
+   "keep_awake": "boolean",
+   "last_command": "null",
+   "lease": {
+    "holder": "string",
+    "until": "number"
+   }
+  }
+ },
+ {
+  "label": "read.plain",
+  "shape": {
+   "ok": "boolean:true",
+   "code": "string:OK",
+   "message": "string",
+   "content": "string",
+   "format": "string:plain",
+   "truncated": "boolean:false",
+   "next_cursor": "string",
+   "generation": "number",
+   "latest_seq": "number",
+   "oldest_seq": "number"
+  }
+ },
+ {
+  "label": "read.ansi",
+  "shape": {
+   "ok": "boolean:true",
+   "code": "string:OK",
+   "message": "string",
+   "content": "string",
+   "format": "string:ansi",
+   "truncated": "boolean:false",
+   "next_cursor": "string",
+   "generation": "number",
+   "latest_seq": "number",
+   "oldest_seq": "number"
+  }
+ },
+ {
+  "label": "read.events",
+  "shape": {
+   "ok": "boolean:true",
+   "code": "string:OK",
+   "message": "string",
+   "content": "string",
+   "format": "string:events",
+   "truncated": "boolean:false",
+   "next_cursor": "string",
+   "generation": "number",
+   "latest_seq": "number",
+   "oldest_seq": "number"
+  }
+ },
+ {
+  "label": "read.events.tiny",
+  "shape": {
+   "ok": "boolean:false",
+   "code": "string:READ_LIMIT_TOO_SMALL",
+   "message": "string",
+   "required_bytes": "number",
+   "next_cursor": "string"
+  }
+ },
+ {
+  "label": "read.screen",
+  "shape": {
+   "ok": "boolean:true",
+   "code": "string:OK",
+   "message": "string",
+   "content": "string",
+   "format": "string:screen",
+   "truncated": "boolean:false",
+   "next_cursor": "string",
+   "generation": "number",
+   "latest_seq": "number",
+   "oldest_seq": "number"
+  }
+ },
+ {
+  "label": "read.invalid_cursor",
+  "shape": {
+   "ok": "boolean:false",
+   "code": "string:INVALID_CURSOR",
+   "message": "string"
+  }
+ },
+ {
+  "label": "read.generation_mismatch",
+  "shape": {
+   "ok": "boolean:false",
+   "code": "string:GENERATION_MISMATCH",
+   "message": "string",
+   "generation": "number",
+   "next_cursor": "string"
+  }
+ },
+ {
+  "label": "read.next",
+  "shape": {
+   "ok": "boolean:true",
+   "code": "string:OK",
+   "message": "string",
+   "content": "string",
+   "format": "string:plain",
+   "truncated": "boolean:false",
+   "next_cursor": "string",
+   "generation": "number",
+   "latest_seq": "number",
+   "oldest_seq": "number"
+  }
+ },
+ {
+  "label": "search",
+  "shape": {
+   "ok": "boolean:true",
+   "code": "string:OK",
+   "message": "string",
+   "hits": [
+    {
+     "seq": "number",
+     "ts": "number",
+     "text": "string"
+    }
+   ],
+   "count": "number"
+  }
+ },
+ {
+  "label": "search.none",
+  "shape": {
+   "ok": "boolean:true",
+   "code": "string:OK",
+   "message": "string",
+   "hits": [],
+   "count": "number"
+  }
+ },
+ {
+  "label": "search.bad_regex",
+  "shape": {
+   "ok": "boolean:false",
+   "code": "string:INVALID_ARGUMENT",
+   "message": "string"
+  }
+ },
+ {
+  "label": "resize",
+  "shape": {
+   "ok": "boolean:true",
+   "code": "string:OK",
+   "message": "string",
+   "cols": "number",
+   "rows": "number"
+  }
+ },
+ {
+  "label": "lease.acquire",
+  "shape": {
+   "ok": "boolean:true",
+   "code": "string:OK",
+   "message": "string",
+   "holder": "string",
+   "until": "number",
+   "ttl_ms": "number"
+  }
+ },
+ {
+  "label": "lease.conflict_send",
+  "shape": {
+   "ok": "boolean:false",
+   "code": "string:CONTROL_CONFLICT",
+   "message": "string",
+   "holder": "string",
+   "until": "number"
+  }
+ },
+ {
+  "label": "lease.release",
+  "shape": {
+   "ok": "boolean:true",
+   "code": "string:OK",
+   "message": "string"
+  }
+ },
+ {
+  "label": "send.bad_generation",
+  "shape": {
+   "ok": "boolean:false",
+   "code": "string:INVALID_ARGUMENT",
+   "message": "string"
+  }
+ },
+ {
+  "label": "send.old_generation",
+  "shape": {
+   "ok": "boolean:false",
+   "code": "string:GENERATION_MISMATCH",
+   "message": "string"
+  }
+ },
+ {
+  "label": "send.nul",
+  "shape": {
+   "ok": "boolean:false",
+   "code": "string:INVALID_ARGUMENT",
+   "message": "string"
+  }
+ },
+ {
+  "label": "write.no_project",
+  "shape": {
+   "ok": "boolean:false",
+   "code": "string:INVALID_ARGUMENT",
+   "message": "string"
+  }
+ },
+ {
+  "label": "method.unknown",
+  "shape": {
+   "jsonrpc": "string",
+   "id": "number",
+   "error": {
+    "code": "number:-32601",
+    "message": "string",
+    "data": {
+     "code": "string:INVALID_ARGUMENT"
+    }
+   }
+  }
+ },
+ {
+  "label": "auth.failed",
+  "shape": {
+   "jsonrpc": "string",
+   "id": "number",
+   "error": {
+    "code": "number:-32001",
+    "message": "string",
+    "data": {
+     "code": "string:AUTH_FAILED"
+    }
+   }
+  }
+ },
+ {
+  "label": "request.invalid",
+  "shape": {
+   "jsonrpc": "string",
+   "id": "null",
+   "error": {
+    "code": "number:-32600",
+    "message": "string"
+   }
+  }
+ },
+ {
+  "label": "scope.denied",
+  "shape": {
+   "ok": "boolean:false",
+   "code": "string:AUTH_SCOPE_DENIED",
+   "message": "string",
+   "scope": {
+    "project_root": "string",
+    "project_root_key": "string",
+    "source": "string"
+   },
+   "terminal_id": "string"
+  }
+ },
+ {
+  "label": "run",
+  "shape": {
+   "ok": "boolean:true",
+   "code": "string:OK",
+   "message": "string",
+   "run": {
+    "run_id": "string",
+    "operation_id": "string",
+    "terminal_id": "string",
+    "generation": "number",
+    "command": "string",
+    "status": "string:QUEUED",
+    "created_at": "number",
+    "started_at": "null",
+    "ended_at": "null",
+    "cwd_start": "null",
+    "cwd_end": "null",
+    "exit_code": "null",
+    "reason": "null",
+    "start_seq": "number",
+    "end_seq": "null"
+   }
+  }
+ },
+ {
+  "label": "wait_run",
+  "shape": {
+   "ok": "boolean:true",
+   "code": "string:OK",
+   "message": "string",
+   "run": {
+    "run_id": "string",
+    "operation_id": "string",
+    "terminal_id": "string",
+    "generation": "number",
+    "command": "string",
+    "status": "string:COMPLETED",
+    "created_at": "number",
+    "started_at": "number",
+    "ended_at": "number",
+    "cwd_start": "string",
+    "cwd_end": "string",
+    "exit_code": "number",
+    "reason": "string:command_exit",
+    "start_seq": "number",
+    "end_seq": "number"
+   },
+   "finished": "boolean:true"
+  }
+ },
+ {
+  "label": "run.replay",
+  "shape": {
+   "ok": "boolean:true",
+   "code": "string:OK",
+   "message": "string",
+   "run": {
+    "run_id": "string",
+    "operation_id": "string",
+    "terminal_id": "string",
+    "generation": "number",
+    "command": "string",
+    "status": "string:COMPLETED",
+    "created_at": "number",
+    "started_at": "number",
+    "ended_at": "number",
+    "cwd_start": "string",
+    "cwd_end": "string",
+    "exit_code": "number",
+    "reason": "string:command_exit",
+    "start_seq": "number",
+    "end_seq": "number"
+   }
+  }
+ },
+ {
+  "label": "run.conflict",
+  "shape": {
+   "ok": "boolean:false",
+   "code": "string:OPERATION_CONFLICT",
+   "message": "string"
+  }
+ },
+ {
+  "label": "run.invalid",
+  "shape": {
+   "ok": "boolean:false",
+   "code": "string:INVALID_ARGUMENT",
+   "message": "string"
+  }
+ },
+ {
+  "label": "wait_run.unknown",
+  "shape": {
+   "ok": "boolean:false",
+   "code": "string:NOT_FOUND",
+   "message": "string"
+  }
+ },
+ {
+  "label": "runs",
+  "shape": {
+   "ok": "boolean:true",
+   "code": "string:OK",
+   "message": "string",
+   "runs": [
+    {
+     "run_id": "string",
+     "operation_id": "string",
+     "terminal_id": "string",
+     "generation": "number",
+     "command": "string",
+     "status": "string:COMPLETED",
+     "created_at": "number",
+     "started_at": "number",
+     "ended_at": "number",
+     "cwd_start": "string",
+     "cwd_end": "string",
+     "exit_code": "number",
+     "reason": "string:command_exit",
+     "start_seq": "number",
+     "end_seq": "number",
+     "command_truncated": "boolean"
+    }
+   ]
+  }
+ },
+ {
+  "label": "events",
+  "shape": {
+   "ok": "boolean:true",
+   "code": "string:OK",
+   "message": "string",
+   "events": [
+    {
+     "event_id": "number",
+     "kind": "string",
+     "terminal_id": "string",
+     "generation": "number",
+     "timestamp": "number",
+     "data": {
+      "latest_seq": "number"
+     }
+    }
+   ],
+   "next_cursor": "string",
+   "gap": "boolean:false",
+   "has_more": "boolean"
+  }
+ },
+ {
+  "label": "events.from_now",
+  "shape": {
+   "ok": "boolean:true",
+   "code": "string:OK",
+   "message": "string",
+   "events": [],
+   "next_cursor": "string",
+   "gap": "boolean:false",
+   "has_more": "boolean"
+  }
+ },
+ {
+  "label": "events.bad_cursor",
+  "shape": {
+   "ok": "boolean:false",
+   "code": "string:INVALID_CURSOR",
+   "message": "string"
+  }
+ },
+ {
+  "label": "history",
+  "shape": {
+   "ok": "boolean:true",
+   "code": "string:OK",
+   "message": "string",
+   "terminal_id": "string",
+   "deleted": "boolean:false",
+   "generations": [
+    {
+     "terminal_id": "string",
+     "generation": "number",
+     "command": "null",
+     "started_at": "number",
+     "ended_at": "null",
+     "exit_code": "null",
+     "exit_signal": "null",
+     "termination_reason": "null",
+     "output_complete": "null",
+     "unpersisted_bytes": "null",
+     "logs_available": "boolean",
+     "cursor": "string"
+    }
+   ]
+  }
+ },
+ {
+  "label": "history_read",
+  "shape": {
+   "ok": "boolean:true",
+   "code": "string:OK",
+   "message": "string",
+   "id": "string",
+   "generation": "number",
+   "content": "string",
+   "next_cursor": "string",
+   "gap": "boolean:false",
+   "truncated": "boolean:false",
+   "oldest_seq": "number",
+   "latest_seq": "number",
+   "done": "boolean:true"
+  }
+ },
+ {
+  "label": "history_read.events",
+  "shape": {
+   "ok": "boolean:true",
+   "code": "string:OK",
+   "message": "string",
+   "id": "string",
+   "generation": "number",
+   "content": "string",
+   "events": [
+    {
+     "seq": "number",
+     "ts": "number",
+     "data": "string"
+    }
+   ],
+   "next_cursor": "string",
+   "gap": "boolean:false",
+   "truncated": "boolean:false",
+   "oldest_seq": "number",
+   "latest_seq": "number",
+   "done": "boolean:true"
+  }
+ },
+ {
+  "label": "history_read.bad_cursor",
+  "shape": {
+   "ok": "boolean:false",
+   "code": "string:INVALID_CURSOR",
+   "message": "string"
+  }
+ },
+ {
+  "label": "history_search",
+  "shape": {
+   "ok": "boolean:true",
+   "code": "string:OK",
+   "message": "string",
+   "id": "string",
+   "generation": "number",
+   "hits": [
+    {
+     "seq": "number",
+     "ts": "number",
+     "text": "string"
+    }
+   ]
+  }
+ },
+ {
+  "label": "diagnostics",
+  "shape": {
+   "ok": "boolean:true",
+   "code": "string:OK",
+   "message": "string",
+   "project_root": "string",
+   "runtime": {
+    "product_version": "string",
+    "protocol_version": "number",
+    "build_id": "string",
+    "node": "string",
+    "platform": "string",
+    "arch": "string",
+    "loaded_at": "number"
+   },
+   "generated_at": "number",
+   "configuration_valid": "boolean",
+   "audit": {
+    "pending": "number",
+    "failures": "number",
+    "dropped": "number"
+   },
+   "native_snapshot": {
+    "sampled_at": "null",
+    "stale": "boolean",
+    "consecutive_failures": "number",
+    "last_failure_at": "null"
+   },
+   "terminals": [
+    {
+     "id": "string",
+     "name": "string",
+     "generation": "number",
+     "status": "string:RUNNING",
+     "reachable": "boolean:true",
+     "exit_code": "null",
+     "exit_signal": "null",
+     "termination_reason": "null",
+     "output_complete": "null",
+     "unpersisted_bytes": "null",
+     "reconnect_attempts": "number",
+     "last_error": "null",
+     "last_error_at": "null",
+     "last_connected_at": "null",
+     "worker": {
+      "ok": "boolean:true",
+      "runtime": {
+       "product_version": "string",
+       "protocol_version": "number",
+       "build_id": "string",
+       "node": "string",
+       "platform": "string",
+       "arch": "string",
+       "loaded_at": "number",
+       "worker_impl": "string",
+       "worker_build_id": "string",
+       "worker_protocol_version": "number"
+      },
+      "worker_pid": "number",
+      "pending_bytes": "number",
+      "output_dropped_bytes": "number",
+      "persistence_state": "string",
+      "command_integration": {
+       "ready": "boolean",
+       "cwd": "string",
+       "active_run_id": "null",
+       "last_error": "null"
+      },
+      "latest_seq": "number",
+      "memory_bytes": "number"
+     }
+    }
+   ],
+   "history_terminals": [
+    {
+     "id": "string",
+     "name": "string",
+     "status": "string:RUNNING",
+     "generation": "number"
+    }
+   ],
+   "mixed_builds": "boolean",
+   "unknown_builds": "boolean",
+   "runs": [
+    {
+     "run_id": "string",
+     "operation_id": "string",
+     "terminal_id": "string",
+     "generation": "number",
+     "command": "string",
+     "status": "string:COMPLETED",
+     "created_at": "number",
+     "started_at": "number",
+     "ended_at": "number",
+     "cwd_start": "string",
+     "cwd_end": "string",
+     "exit_code": "number",
+     "reason": "string:command_exit",
+     "start_seq": "number",
+     "end_seq": "number",
+     "command_truncated": "boolean"
+    }
+   ],
+   "groups": [],
+   "event_cursor": "string"
+  }
+ },
+ {
+  "label": "diagnostics.bundle",
+  "shape": {
+   "ok": "boolean:true",
+   "code": "string:OK",
+   "message": "string",
+   "format": "string:termbridge-diagnostics-v1",
+   "runtime": {
+    "product_version": "string",
+    "protocol_version": "number",
+    "build_id": "string",
+    "node": "string",
+    "platform": "string",
+    "arch": "string",
+    "loaded_at": "number"
+   },
+   "generated_at": "number",
+   "mixed_builds": "boolean",
+   "unknown_builds": "boolean",
+   "omitted": [
+    "string"
+   ],
+   "terminals": [
+    {
+     "id": "string",
+     "generation": "number",
+     "status": "string:RUNNING",
+     "reachable": "boolean:true",
+     "exit_code": "null",
+     "exit_signal": "null",
+     "output_complete": "null",
+     "unpersisted_bytes": "null",
+     "reconnect_attempts": "number",
+     "last_error_at": "null",
+     "worker": {
+      "runtime": {
+       "product_version": "string",
+       "protocol_version": "number",
+       "build_id": "string",
+       "node": "string",
+       "platform": "string",
+       "arch": "string",
+       "loaded_at": "number",
+       "worker_impl": "string",
+       "worker_build_id": "string",
+       "worker_protocol_version": "number"
+      },
+      "pending_bytes": "number",
+      "output_dropped_bytes": "number",
+      "persistence_state": "string",
+      "latest_seq": "number",
+      "memory_bytes": "number"
+     }
+    }
+   ]
+  }
+ },
+ {
+  "label": "doctor",
+  "shape": {
+   "ok": "boolean:true",
+   "code": "string:OK",
+   "message": "string",
+   "scope": {
+    "project_root": "string",
+    "project_root_key": "string",
+    "source": "string"
+   },
+   "findings": [
+    {
+     "id": "string",
+     "ok": "boolean:true",
+     "code": "string:OK",
+     "message": "string"
+    }
+   ],
+   "daemon": {
+    "pid": "number",
+    "ppid": "number",
+    "alive": "boolean",
+    "independent": "boolean",
+    "in_job": "boolean",
+    "ancestry": [
+     {
+      "pid": "number",
+      "ppid": "number",
+      "name": "string",
+      "cmd": "string"
+     }
+    ],
+    "start_mode": "string"
+   },
+   "ipc": {
+    "listening": "boolean",
+    "pipe": "string",
+    "token_present": "boolean"
+   },
+   "registry": {
+    "ok": "boolean:true",
+    "code": "string:OK",
+    "message": "string",
+    "terminals": [
+     {
+      "id": "string",
+      "name": "string",
+      "project_root": "string",
+      "worktree_root": "null",
+      "git_common_dir": "null",
+      "status": "string:RUNNING",
+      "generation": "number",
+      "pid": "number",
+      "worker_pid": "number",
+      "cwd": "string",
+      "created_at": "number",
+      "last_output_at": "number",
+      "latest_seq": "number",
+      "reachable": "boolean:true",
+      "exit_code": "null",
+      "exit_signal": "null",
+      "termination_reason": "null",
+      "output_complete": "null",
+      "unpersisted_bytes": "null",
+      "connectivity": "string:CONNECTED"
+     }
+    ],
+    "native_terminals": [],
+    "other_worktrees": []
+   },
+   "encoding": {
+    "startup_protocol": "string",
+    "shell": {
+     "executable": "string",
+     "kind": "string",
+     "encoding": "string"
+    }
+   },
+   "capabilities": {
+    "platform": "string",
+    "managed_terminals": "boolean",
+    "native_screen_capture": "boolean",
+    "claim": "boolean",
+    "autostart": "string"
+   },
+   "paths": {
+    "state_root": "string",
+    "project": {
+     "display": "string",
+     "key": "string",
+     "exists": "boolean"
+    },
+    "worktree_root": "null",
+    "git_common_dir": "null"
+   },
+   "logs": {
+    "bytes": "number",
+    "segments": "number"
+   },
+   "screens": {
+    "state_root": "string"
+   },
+   "workers": [
+    {
+     "id": "string",
+     "worker_pid": "number",
+     "ok": "boolean:true"
+    }
+   ],
+   "state_transitions": [
+    {
+     "ts": "number",
+     "id": "string",
+     "from": "string",
+     "to": "string",
+     "reason": "string:created",
+     "revision": "number"
+    }
+   ]
+  }
+ },
+ {
+  "label": "ui.status",
+  "shape": {
+   "ok": "boolean:true",
+   "code": "string:OK",
+   "message": "string",
+   "project_root": "string",
+   "runtime": {
+    "product_version": "string",
+    "protocol_version": "number",
+    "build_id": "string",
+    "node": "string",
+    "platform": "string",
+    "arch": "string",
+    "loaded_at": "number"
+   },
+   "generated_at": "number",
+   "configuration_valid": "boolean",
+   "audit": {
+    "pending": "number",
+    "failures": "number",
+    "dropped": "number"
+   },
+   "native_snapshot": {
+    "sampled_at": "null",
+    "stale": "boolean",
+    "consecutive_failures": "number",
+    "last_failure_at": "null"
+   },
+   "terminals": [
+    {
+     "id": "string",
+     "name": "string",
+     "generation": "number",
+     "status": "string:RUNNING",
+     "reachable": "boolean:true",
+     "exit_code": "null",
+     "exit_signal": "null",
+     "termination_reason": "null",
+     "output_complete": "null",
+     "unpersisted_bytes": "null",
+     "reconnect_attempts": "number",
+     "last_error": "null",
+     "last_error_at": "null",
+     "last_connected_at": "null",
+     "worker": {
+      "ok": "boolean:true",
+      "runtime": {
+       "product_version": "string",
+       "protocol_version": "number",
+       "build_id": "string",
+       "node": "string",
+       "platform": "string",
+       "arch": "string",
+       "loaded_at": "number",
+       "worker_impl": "string",
+       "worker_build_id": "string",
+       "worker_protocol_version": "number"
+      },
+      "worker_pid": "number",
+      "pending_bytes": "number",
+      "output_dropped_bytes": "number",
+      "persistence_state": "string",
+      "command_integration": {
+       "ready": "boolean",
+       "cwd": "string",
+       "active_run_id": "null",
+       "last_error": "null"
+      },
+      "latest_seq": "number",
+      "memory_bytes": "number"
+     }
+    }
+   ],
+   "history_terminals": [
+    {
+     "id": "string",
+     "name": "string",
+     "status": "string:RUNNING",
+     "generation": "number"
+    }
+   ],
+   "mixed_builds": "boolean",
+   "unknown_builds": "boolean",
+   "runs": [
+    {
+     "run_id": "string",
+     "operation_id": "string",
+     "terminal_id": "string",
+     "generation": "number",
+     "command": "string",
+     "status": "string:COMPLETED",
+     "created_at": "number",
+     "started_at": "number",
+     "ended_at": "number",
+     "cwd_start": "string",
+     "cwd_end": "string",
+     "exit_code": "number",
+     "reason": "string:command_exit",
+     "start_seq": "number",
+     "end_seq": "number",
+     "command_truncated": "boolean"
+    }
+   ],
+   "groups": [],
+   "event_cursor": "string",
+   "workers": [
+    {
+     "id": "string",
+     "worker_pid": "number",
+     "ok": "boolean:true"
+    }
+   ],
+   "daemon": {
+    "live_terminals": [
+     "string"
+    ]
+   },
+   "events": [],
+   "next_cursor": "string",
+   "gap": "boolean:false"
+  }
+ },
+ {
+  "label": "audit.list",
+  "shape": {
+   "ok": "boolean:true",
+   "code": "string:OK",
+   "message": "string",
+   "events": [
+    {
+     "id": "number",
+     "timestamp": "number",
+     "client_id": "string",
+     "terminal_id": "string",
+     "action": "string",
+     "argument_digest": "null",
+     "result_code": "string"
+    }
+   ]
+  }
+ },
+ {
+  "label": "claim.prepare",
+  "shape": {
+   "ok": "boolean:true",
+   "code": "string:OK",
+   "message": "string",
+   "name": "string",
+   "token": "string",
+   "expires_at": "number",
+   "expires_in_ms": "number",
+   "command": "string",
+   "history_recoverable": "boolean:false",
+   "recoveries": [
+    {
+     "action": "string",
+     "tool": "string",
+     "history_recoverable": "boolean:false",
+     "suggested_command": "string",
+     "suggested_name": "string"
+    }
+   ]
+  }
+ },
+ {
+  "label": "claim.complete.invalid",
+  "shape": {
+   "ok": "boolean:false",
+   "code": "string:CLAIM_INVALID",
+   "message": "string"
+  }
+ },
+ {
+  "label": "tasks.plan.missing",
+  "shape": {
+   "ok": "boolean:false",
+   "code": "string:INVALID_ARGUMENT",
+   "message": "string"
+  }
+ },
+ {
+  "label": "tasks.plan",
+  "shape": {
+   "ok": "boolean:true",
+   "code": "string:OK",
+   "message": "string",
+   "plan": {
+    "project_root": "string",
+    "file": "string",
+    "digest": "string",
+    "group": "null",
+    "order": [
+     "string"
+    ],
+    "tasks": {
+     "build": {
+      "command": "string",
+      "cwd": "string",
+      "type": "string",
+      "depends_on": [],
+      "env": {
+       "A": "string"
+      },
+      "timeout_ms": "number"
+     }
+    }
+   }
+  }
+ },
+ {
+  "label": "tasks.start",
+  "shape": {
+   "ok": "boolean:true",
+   "code": "string:OK",
+   "message": "string",
+   "group": {
+    "group_id": "string",
+    "operation_id": "string",
+    "project_root": "string",
+    "project_key": "string",
+    "created_at": "number",
+    "updated_at": "number",
+    "status": "string:STARTING",
+    "plan_digest": "string",
+    "selection": [
+     "string"
+    ],
+    "tasks": [
+     {
+      "name": "string",
+      "type": "string",
+      "terminal_id": "null",
+      "generation": "null",
+      "run_id": "null",
+      "status": "string:STARTING",
+      "error": "null"
+     }
+    ],
+    "error": "null"
+   }
+  }
+ },
+ {
+  "label": "tasks.status",
+  "shape": {
+   "ok": "boolean:true",
+   "code": "string:OK",
+   "message": "string",
+   "group": {
+    "group_id": "string",
+    "operation_id": "string",
+    "project_root": "string",
+    "project_key": "string",
+    "created_at": "number",
+    "updated_at": "number",
+    "status": "string:COMPLETED",
+    "plan_digest": "string",
+    "selection": [
+     "string"
+    ],
+    "tasks": [
+     {
+      "name": "string",
+      "type": "string",
+      "terminal_id": "string",
+      "generation": "number",
+      "run_id": "string",
+      "status": "string:COMPLETED",
+      "error": "null"
+     }
+    ],
+    "error": "null"
+   }
+  }
+ },
+ {
+  "label": "tasks.status.all",
+  "shape": {
+   "ok": "boolean:true",
+   "code": "string:OK",
+   "message": "string",
+   "groups": [
+    {
+     "group_id": "string",
+     "operation_id": "string",
+     "project_root": "string",
+     "project_key": "string",
+     "created_at": "number",
+     "updated_at": "number",
+     "status": "string:COMPLETED",
+     "plan_digest": "string",
+     "selection": [
+      "string"
+     ],
+     "tasks": [
+      {
+       "name": "string",
+       "type": "string",
+       "terminal_id": "string",
+       "generation": "number",
+       "run_id": "string",
+       "status": "string:COMPLETED",
+       "error": "null"
+      }
+     ],
+     "error": "null"
+    }
+   ]
+  }
+ },
+ {
+  "label": "tasks.stop",
+  "shape": {
+   "ok": "boolean:true",
+   "code": "string:OK",
+   "message": "string",
+   "group": {
+    "group_id": "string",
+    "operation_id": "string",
+    "project_root": "string",
+    "project_key": "string",
+    "created_at": "number",
+    "updated_at": "number",
+    "status": "string:STOPPED",
+    "plan_digest": "string",
+    "selection": [
+     "string"
+    ],
+    "tasks": [
+     {
+      "name": "string",
+      "type": "string",
+      "terminal_id": "string",
+      "generation": "number",
+      "run_id": "string",
+      "status": "string:STOPPED",
+      "error": "null"
+     }
+    ],
+    "error": "null"
+   }
+  }
+ },
+ {
+  "label": "wait.timeout",
+  "shape": {
+   "ok": "boolean:false",
+   "code": "string:WAIT_TIMEOUT",
+   "message": "string",
+   "next_cursor": "string"
+  }
+ },
+ {
+  "label": "create.attach",
+  "shape": {
+   "ok": "boolean:true",
+   "code": "string:OK",
+   "message": "string",
+   "terminal": {
+    "id": "string",
+    "name": "string",
+    "project_root": "string",
+    "worktree_root": "null",
+    "git_common_dir": "null",
+    "status": "string:RUNNING",
+    "generation": "number",
+    "pid": "number",
+    "worker_pid": "number",
+    "cwd": "string",
+    "created_at": "number",
+    "last_output_at": "null",
+    "latest_seq": "number",
+    "reachable": "boolean:true",
+    "exit_code": "null",
+    "exit_signal": "null",
+    "termination_reason": "null",
+    "output_complete": "null",
+    "unpersisted_bytes": "null",
+    "connectivity": "string:CONNECTED"
+   },
+   "reused": "boolean:false"
+  }
+ },
+ {
+  "label": "attach",
+  "shape": {
+   "ok": "boolean:true",
+   "code": "string:OK",
+   "message": "string",
+   "cursor": "string",
+   "screen": {
+    "cols": "number",
+    "rows": "number",
+    "cursor": {
+     "x": "number",
+     "y": "number"
+    },
+    "alt_screen": "boolean",
+    "visible": [
+     "string"
+    ],
+    "scrollback": [],
+    "version": "number",
+    "dropped_bytes": "number"
+   },
+   "attach_count": "number"
+  }
+ },
+ {
+  "label": "send.attached",
+  "shape": {
+   "ok": "boolean:true",
+   "code": "string:OK",
+   "message": "string"
+  }
+ },
+ {
+  "label": "wait.attached",
+  "shape": {
+   "ok": "boolean:true",
+   "code": "string:OK",
+   "message": "string",
+   "matched": "boolean:true",
+   "reason": "string:pattern",
+   "content": "string",
+   "next_cursor": "string"
+  }
+ },
+ {
+  "label": "notification.output",
+  "shape": {
+   "jsonrpc": "string",
+   "method": "string:terminal.output",
+   "params": {
+    "id": "string",
+    "data": "string",
+    "seq": "number"
+   }
+  }
+ },
+ {
+  "label": "detach",
+  "shape": {
+   "ok": "boolean:true",
+   "code": "string:OK",
+   "message": "string",
+   "attach_count": "number"
+  }
+ },
+ {
+  "label": "detach.again",
+  "shape": {
+   "ok": "boolean:true",
+   "code": "string:OK",
+   "message": "string"
+  }
+ },
+ {
+  "label": "stop.interrupt",
+  "shape": {
+   "ok": "boolean:true",
+   "code": "string:OK",
+   "message": "string",
+   "exit_code": "null",
+   "force": "boolean:false",
+   "status": "string:RUNNING"
+  }
+ },
+ {
+  "label": "stop.force",
+  "shape": {
+   "ok": "boolean:true",
+   "code": "string:OK",
+   "message": "string",
+   "exit_code": "number",
+   "force": "boolean:true",
+   "status": "string:EXITED"
+  }
+ },
+ {
+  "label": "wait.exit",
+  "shape": {
+   "ok": "boolean:true",
+   "code": "string:OK",
+   "message": "string",
+   "matched": "boolean:true",
+   "reason": "string:exit",
+   "exit_code": "number",
+   "exit_signal": "null",
+   "termination_reason": "string",
+   "output_complete": "boolean",
+   "unpersisted_bytes": "number",
+   "next_cursor": "string"
+  }
+ },
+ {
+  "label": "inspect.exited",
+  "shape": {
+   "ok": "boolean:false",
+   "code": "string:TERMINAL_EXITED",
+   "message": "string",
+   "recoveries": [
+    {
+     "action": "string",
+     "tool": "string",
+     "history_recoverable": "boolean:false",
+     "suggested_name": "string"
+    }
+   ],
+   "terminal": {
+    "id": "string",
+    "name": "string",
+    "project_root": "string",
+    "worktree_root": "null",
+    "git_common_dir": "null",
+    "status": "string:EXITED",
+    "generation": "number",
+    "pid": "null",
+    "worker_pid": "null",
+    "cwd": "string",
+    "created_at": "number",
+    "last_output_at": "number",
+    "latest_seq": "number",
+    "reachable": "boolean:false",
+    "exit_code": "number",
+    "exit_signal": "null",
+    "termination_reason": "string",
+    "output_complete": "boolean",
+    "unpersisted_bytes": "number",
+    "connectivity": "string:UNREACHABLE"
+   },
+   "screen": {
+    "cols": "number",
+    "rows": "number",
+    "cursor": {
+     "x": "number",
+     "y": "number"
+    },
+    "alt_screen": "boolean",
+    "visible": [
+     "string"
+    ],
+    "scrollback": [],
+    "version": "number",
+    "dropped_bytes": "number"
+   },
+   "screen_seq": "number",
+   "screen_stale": "boolean",
+   "recent_output_plain": "string",
+   "generation": "number",
+   "latest_seq": "number",
+   "durable_seq": "number",
+   "persistence_state": "string",
+   "pending_bytes": "number",
+   "output_dropped_bytes": "number",
+   "output_complete": "boolean",
+   "unpersisted_bytes": "number",
+   "exit_code": "number",
+   "exit_signal": "null",
+   "termination_reason": "string",
+   "oldest_seq": "number",
+   "next_cursor": "string",
+   "encoding": "string",
+   "shell": "string",
+   "keep_awake": "boolean",
+   "last_command": "null",
+   "lease": "null"
+  }
+ },
+ {
+  "label": "send.exited",
+  "shape": {
+   "ok": "boolean:false",
+   "code": "string:TERMINAL_EXITED",
+   "message": "string",
+   "recoveries": [
+    {
+     "action": "string",
+     "tool": "string",
+     "history_recoverable": "boolean:false",
+     "suggested_name": "string"
+    }
+   ]
+  }
+ },
+ {
+  "label": "create.respawn",
+  "shape": {
+   "ok": "boolean:true",
+   "code": "string:OK",
+   "message": "string",
+   "terminal": {
+    "id": "string",
+    "name": "string",
+    "project_root": "string",
+    "worktree_root": "null",
+    "git_common_dir": "null",
+    "status": "string:RUNNING",
+    "generation": "number",
+    "pid": "number",
+    "worker_pid": "number",
+    "cwd": "string",
+    "created_at": "number",
+    "last_output_at": "number",
+    "latest_seq": "number",
+    "reachable": "boolean:true",
+    "exit_code": "null",
+    "exit_signal": "null",
+    "termination_reason": "null",
+    "output_complete": "null",
+    "unpersisted_bytes": "null",
+    "connectivity": "string:CONNECTED"
+   },
+   "reused": "boolean:false"
+  }
+ },
+ {
+  "label": "read.old_generation",
+  "shape": {
+   "ok": "boolean:false",
+   "code": "string:GENERATION_MISMATCH",
+   "message": "string",
+   "generation": "number",
+   "next_cursor": "string"
+  }
+ },
+ {
+  "label": "delete.keep_logs",
+  "shape": {
+   "ok": "boolean:true",
+   "code": "string:OK",
+   "message": "string",
+   "logs_retained": "boolean:true",
+   "shutdown_forced": "boolean",
+   "output_complete": "boolean"
+  }
+ },
+ {
+  "label": "history.deleted",
+  "shape": {
+   "ok": "boolean:true",
+   "code": "string:OK",
+   "message": "string",
+   "terminal_id": "string",
+   "deleted": "boolean:true",
+   "generations": [
+    {
+     "terminal_id": "string",
+     "generation": "number",
+     "command": "null",
+     "started_at": "number",
+     "ended_at": "number",
+     "exit_code": "number",
+     "exit_signal": "null",
+     "termination_reason": "string",
+     "output_complete": "number",
+     "unpersisted_bytes": "number",
+     "logs_available": "boolean",
+     "cursor": "string"
+    }
+   ]
+  }
+ },
+ {
+  "label": "delete.missing",
+  "shape": {
+   "ok": "boolean:false",
+   "code": "string:NOT_FOUND",
+   "message": "string"
+  }
+ },
+ {
+  "label": "list.after",
+  "shape": {
+   "ok": "boolean:true",
+   "code": "string:OK",
+   "message": "string",
+   "terminals": [
+    {
+     "id": "string",
+     "name": "string",
+     "project_root": "string",
+     "worktree_root": "null",
+     "git_common_dir": "null",
+     "status": "string:DETACHED",
+     "generation": "number",
+     "pid": "number",
+     "worker_pid": "number",
+     "cwd": "string",
+     "created_at": "number",
+     "last_output_at": "number",
+     "latest_seq": "number",
+     "reachable": "boolean:true",
+     "exit_code": "null",
+     "exit_signal": "null",
+     "termination_reason": "null",
+     "output_complete": "null",
+     "unpersisted_bytes": "null",
+     "connectivity": "string:CONNECTED"
+    }
+   ],
+   "native_terminals": [],
+   "other_worktrees": []
+  }
+ }
+]

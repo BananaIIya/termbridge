@@ -3,7 +3,9 @@ import fs from "node:fs";
 import path from "node:path";
 
 import { cacheHit, cacheMiss, MAX_SEARCH_HITS, compileUserRegex, rpcTrace } from "../protocol/index.js";
-import { atomicWriteFileAsync, atomicWriteFileSync, ensurePrivateDir, logsRoot, restrictToCurrentUser } from "../security/index.js";
+import { atomicWriteFileAsync, atomicWriteFileSync, ensurePrivateDir, restrictToCurrentUser } from "../fs-safe/index.js";
+import { logsRoot } from "../state-paths/index.js";
+import { WorkerSchemas } from "../worker-protocol/index.js";
 
 export type OutputEvent = {
   seq: number;
@@ -55,6 +57,8 @@ export type StoreIndex = {
 export type OutputStoreOptions = {
   terminalId: string;
   generation: number;
+  /** The worker's boot-assigned paths.log_dir; defaults to the daemon's layout. */
+  logDir?: string;
   maxMemoryBytes?: number;
   maxSegmentBytes?: number;
   writable?: boolean;
@@ -111,13 +115,15 @@ export class OutputStore {
   private persistChain: Promise<void> = Promise.resolve();
 
   constructor(options: OutputStoreOptions) {
-    this.logDir = path.join(logsRoot(), options.terminalId, String(options.generation));
+    this.logDir = options.logDir ?? logDirFor(options.terminalId, options.generation);
     this.retention = options.retention;
     this.maxMemBytes = Math.max(64, options.maxMemoryBytes ?? 32 * 1024 * 1024);
     this.maxSegmentBytes = Math.max(256, options.maxSegmentBytes ?? 4 * 1024 * 1024);
     this.writable = options.writable !== false;
-    ensurePrivateDir(this.logDir);
-    this.index = loadOrRebuildIndex(this.logDir);
+    // A read-only store belongs to the daemon looking at a directory some worker
+    // owns (or owned): it neither creates, re-permissions nor rewrites anything.
+    if (this.writable) ensurePrivateDir(this.logDir);
+    this.index = loadOrRebuildIndex(this.logDir, { persist: this.writable });
     this.oldestSeq = this.index.oldestSeq || 1;
     this.latestSeq = this.index.latestSeq || 0;
     this.durableSeq = this.latestSeq;
@@ -402,7 +408,7 @@ export class OutputStore {
    */
   refreshIndex(): void {
     if (this.writable || this.closed) return;
-    this.index = loadOrRebuildIndex(this.logDir);
+    this.index = loadOrRebuildIndex(this.logDir, { persist: false });
     this.oldestSeq = this.index.oldestSeq || 1;
     this.latestSeq = this.index.latestSeq || 0;
     this.durableSeq = this.latestSeq;
@@ -688,7 +694,9 @@ export function sweepRetention(options: { maxDiskBytes: number; maxAgeMs: number
   const indexFor = (dir: string): StoreIndex => {
     const cached = indexes.get(dir);
     if (cached) return cached;
-    const index = loadOrRebuildIndex(dir);
+    // Only directories no live worker owns get here (see protectDirs below), so
+    // the sweep may put a repaired index back on disk.
+    const index = loadOrRebuildIndex(dir, { persist: true });
     indexes.set(dir, index);
     return index;
   };
@@ -782,7 +790,7 @@ export function diskUsageBytes(): { bytes: number; segments: number } {
   let bytes = 0;
   let segments = 0;
   for (const dir of listLogDirs()) {
-    const index = loadOrRebuildIndex(dir);
+    const index = loadOrRebuildIndex(dir, { persist: false });
     segments += index.segments.length;
     bytes += index.segments.reduce((sum, segment) => sum + segment.bytes, 0);
   }
@@ -805,44 +813,62 @@ function snippetAround(text: string, query: string, regex?: boolean): string {
       if (idx < 0) idx = 0;
     }
   }
-  const start = Math.max(0, idx - 80);
-  return text.slice(start, start + 500);
+  // Whole characters only: a cut through a surrogate pair would hand clients a
+  // lone surrogate, which no UTF-8 consumer can represent.
+  const start = utf16SafeStart(text, Math.max(0, idx - 80));
+  return text.slice(start, utf16SafeEnd(text, start + 500));
 }
 
 function indexPath(dir: string): string {
   return path.join(dir, "index.json");
 }
 
-function loadOrRebuildIndex(dir: string): StoreIndex {
+/**
+ * The directory's index, repaired from its segment files when it is missing,
+ * off-contract (packages/worker-protocol disk.index) or disagrees with them.
+ *
+ * `persist` writes a repaired index back. Only the directory's owner may do
+ * that: the worker writing it, or the daemon's retention sweep once no live
+ * worker owns it. A reader racing a live worker would otherwise overwrite the
+ * worker's newer index with its own view.
+ */
+function loadOrRebuildIndex(dir: string, options: { persist: boolean }): StoreIndex {
   const file = indexPath(dir);
   if (fs.existsSync(file)) {
     try {
-      const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as StoreIndex;
-      if (Array.isArray(parsed.segments)) {
+      const checked = WorkerSchemas.disk.index.safeParse(JSON.parse(fs.readFileSync(file, "utf8")));
+      if (checked.success) {
+        const parsed: StoreIndex = checked.data;
         const actual = new Set(fs.readdirSync(dir).filter((name) => name.endsWith(".tblog")));
         const indexed = new Set(parsed.segments.map((segment) => segment.file));
-        if (actual.size !== indexed.size || [...actual].some((name) => !indexed.has(name))) return rebuildIndex(dir, parsed);
+        if (actual.size !== indexed.size || [...actual].some((name) => !indexed.has(name))) return rebuildIndex(dir, options, parsed);
         const changed = parsed.segments.filter((segment) => fs.statSync(path.join(dir, segment.file)).size !== segment.bytes);
         if (!changed.length) return parsed;
         const last = parsed.segments.at(-1);
         if (changed.length === 1 && changed[0] === last && fs.statSync(path.join(dir, last.file)).size > last.bytes) return refreshStaleIndex(dir, parsed);
-        return rebuildIndex(dir, parsed);
+        return rebuildIndex(dir, options, parsed);
       }
     } catch {
       // rebuild
     }
   }
-  return rebuildIndex(dir);
+  return rebuildIndex(dir, options);
+}
+
+/** Index files hold integer milliseconds (disk.index); stat mtimes are fractional. */
+function mtimeMillis(stat: fs.Stats): number {
+  return Math.floor(stat.mtimeMs);
 }
 
 function refreshStaleIndex(dir: string, parsed: StoreIndex): StoreIndex {
   const last = parsed.segments[parsed.segments.length - 1];
-  if (!last) return rebuildIndex(dir);
+  if (!last) return rebuildIndex(dir, { persist: false });
   const full = path.join(dir, last.file);
-  if (!fs.existsSync(full)) return rebuildIndex(dir);
+  if (!fs.existsSync(full)) return rebuildIndex(dir, { persist: false });
   const events = readSegmentFile(full);
-  last.bytes = fs.statSync(full).size;
-  last.lastWriteAt = fs.statSync(full).mtimeMs;
+  const stat = fs.statSync(full);
+  last.bytes = stat.size;
+  last.lastWriteAt = mtimeMillis(stat);
   if (events.length) {
     last.firstSeq = events[0]!.seq;
     last.lastSeq = events[events.length - 1]!.seq;
@@ -852,7 +878,7 @@ function refreshStaleIndex(dir: string, parsed: StoreIndex): StoreIndex {
   return parsed;
 }
 
-function rebuildIndex(dir: string, previous?: StoreIndex): StoreIndex {
+function rebuildIndex(dir: string, options: { persist: boolean }, previous?: StoreIndex): StoreIndex {
   const files = fs
     .readdirSync(dir)
     .filter((name) => name.endsWith(".tblog"))
@@ -872,17 +898,19 @@ function rebuildIndex(dir: string, previous?: StoreIndex): StoreIndex {
       firstSeq: first?.seq ?? 0,
       lastSeq: last?.seq ?? 0,
       bytes: stat.size,
-      createdAt: stat.mtimeMs,
-      lastWriteAt: stat.mtimeMs
+      createdAt: mtimeMillis(stat),
+      lastWriteAt: mtimeMillis(stat)
     });
     if (first && (!oldestSeq || first.seq < oldestSeq)) oldestSeq = first.seq;
     if (last && last.seq > latestSeq) latestSeq = last.seq;
   }
   const index: StoreIndex = { oldestSeq: oldestSeq || latestSeq + 1, latestSeq, segments };
-  try {
-    atomicWriteFileSync(indexPath(dir), `${JSON.stringify(index)}\n`);
-  } catch {
-    // read-only fs
+  if (options.persist) {
+    try {
+      atomicWriteFileSync(indexPath(dir), `${JSON.stringify(index)}\n`);
+    } catch {
+      // read-only fs
+    }
   }
   return index;
 }

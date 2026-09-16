@@ -34,3 +34,15 @@ test("preferRunSnapshot keeps a finished memory row over a stale unfinished side
   assert.equal(runFinished(memory), true);
   assert.equal(runFinished(disk), false);
 });
+
+test("shell integration scripts match the golden files both workers are held to", async () => {
+  const fs = await import("node:fs");
+  const { executionScript, integrationScript } = await import("../../packages/command-runs/shell.js");
+  const fixture = (name: string) => fs.readFileSync(new URL(`../fixtures/shell-integration/${name}`, import.meta.url), "utf8");
+  const dir = "/tmp/tb state/it's/1";
+  const nonce = "5f0c6c1e-9d7a-4b8e-8f55-2c1d0e9b7a31";
+  assert.equal(integrationScript(dir, nonce, "zsh"), fixture("zsh-integration.sh"));
+  assert.equal(integrationScript(dir, nonce, "bash"), fixture("bash-integration.sh"));
+  assert.equal(executionScript(dir, "run-1", "zsh"), fixture("posix-execution.sh"));
+  assert.equal(executionScript(dir, "run-1", "bash"), fixture("posix-execution.sh"));
+});

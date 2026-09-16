@@ -4,35 +4,25 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { after, before, test } from "node:test";
+import { startDaemon, stopDaemon, type DaemonProcess } from "../helpers/daemon-process.js";
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), "tb-claim-"));
 process.env.TERMBRIDGE_HOME = home;
 
-const { IpcServer } = await import("../../apps/daemon/ipc.js");
-const { Registry } = await import("../../apps/daemon/registry.js");
-const { SessionManager } = await import("../../apps/daemon/sessions.js");
+
 const { DaemonClient } = await import("../../packages/ipc-client/index.js");
 const { ReasonCode } = await import("../../packages/protocol/index.js");
-const { pipeNameForUser, writePidFile } = await import("../../packages/security/index.js");
 const { killHomeWorkers } = await import("../helpers/cleanup.js");
 
-let registry: Registry;
-let sessions: SessionManager;
-let ipc: IpcServer;
+let daemon: DaemonProcess;
 
 before(async () => {
-  registry = new Registry();
-  sessions = new SessionManager(registry);
-  ipc = new IpcServer(registry, sessions);
-  const pipe = await ipc.listen(pipeNameForUser());
-  writePidFile({ pid: process.pid, startedAt: Date.now(), pipe });
+  daemon = await startDaemon(home);
 });
 
 after(async () => {
-  await sessions.disposeAll();
+  await stopDaemon(daemon);
   killHomeWorkers();
-  await ipc.close();
-  registry.close();
 });
 
 test("prepare then complete starts a managed shell without importing history", async () => {

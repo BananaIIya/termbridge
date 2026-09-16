@@ -8,7 +8,8 @@ const home = fs.mkdtempSync(path.join(os.tmpdir(), "tb-restart-"));
 process.env.TERMBRIDGE_HOME = home;
 
 const { DaemonClient, startDaemonDetached } = await import("../packages/ipc-client/index.js");
-const { processExists, readPidFile } = await import("../packages/security/index.js");
+const { processExists } = await import("../packages/process-control/index.js");
+const { readPidFile } = await import("../packages/fs-safe/index.js");
 
 async function waitFor(client: DaemonClient, id: string, project: string, pattern: RegExp) {
   const deadline = Date.now() + 12000;

@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 
 import { TerminalStatus, type ExitDetails } from "../../packages/protocol/index.js";
-import type { Registry, TerminalRow } from "./registry.js";
+import { exitColumns, type Registry, type TerminalPatch, type TerminalRow } from "./registry.js";
 
 const heldLocks = new AsyncLocalStorage<Set<string>>();
 let nextMachineId = 0;
@@ -20,12 +20,13 @@ let nextMachineId = 0;
  *  4. every transition is recorded in an in-memory ring buffer that doctor and
  *     ui.status expose (the "why did this terminal change state" trail).
  *
- * The persisted enum stays RUNNING/DETACHED/EXITED/LOST/DELETED for compatibility;
+ * The persisted enum is RUNNING/DETACHED/EXITED/LOST/DELETED;
  * connectivity (CONNECTED/RECONNECTING/UNREACHABLE) is a live in-memory projection
  * layered on top instead of a new persisted dimension.
  */
 
 export type LifecycleReason =
+  | "created"
   | "attached"
   | "detached"
   | "connection_lost"
@@ -75,19 +76,38 @@ export class TerminalStateMachine {
     return run;
   }
 
+  /** Resolves once no transition is queued or running, including ones queued
+   *  while waiting. Disposal waits here before the registry closes: a reap
+   *  still ending a process tree writes the terminal's final status after it. */
+  async settled(): Promise<void> {
+    const done = new Set<Promise<unknown>>();
+    for (;;) {
+      const pending = [...this.locks.values()].filter((lock) => !done.has(lock));
+      if (pending.length === 0) return;
+      await Promise.all(pending);
+      for (const lock of pending) done.add(lock);
+    }
+  }
+
   private runHeld<T>(key: string, fn: () => Promise<T>): Promise<T> {
     const next = new Set(heldLocks.getStore());
     next.add(key);
     return heldLocks.run(next, fn);
   }
 
-  /** Live adopt: RUNNING/DETACHED/CREATING → RUNNING. */
-  markReadopted(id: string, patch: Partial<TerminalRow> = {}): boolean {
+  /** A new terminal's row, already RUNNING: its worker answered before the row exists. */
+  markCreated(row: TerminalRow & { status: typeof TerminalStatus.RUNNING }, command: string | null): void {
+    this.registry.insert(row, command);
+    this.record(row.id, undefined, TerminalStatus.RUNNING, "created");
+  }
+
+  /** Live adopt: RUNNING/DETACHED → RUNNING. */
+  markReadopted(id: string, patch: TerminalPatch = {}): boolean {
     const from = this.registry.get(id)?.status;
     const applied = this.registry.transitionStatus(
       id,
-      [TerminalStatus.RUNNING, TerminalStatus.DETACHED, TerminalStatus.CREATING],
-      { status: TerminalStatus.RUNNING, ...patch }
+      ALIVE,
+      { ...patch, status: TerminalStatus.RUNNING }
     );
     if (applied) this.record(id, from, TerminalStatus.RUNNING, "readopted");
     return applied;
@@ -112,7 +132,7 @@ export class TerminalStateMachine {
   /** Worker pipe lost but the worker process is verified alive. */
   markConnectionLost(id: string): boolean {
     const from = this.registry.get(id)?.status;
-    const applied = this.registry.transitionStatus(id, [TerminalStatus.RUNNING, TerminalStatus.CREATING], {
+    const applied = this.registry.transitionStatus(id, [TerminalStatus.RUNNING], {
       status: TerminalStatus.DETACHED
     });
     if (applied) this.record(id, from, TerminalStatus.DETACHED, "connection_lost");
@@ -122,43 +142,70 @@ export class TerminalStateMachine {
   /** Confirmed exit (worker exit notification or stop with the worker gone). */
   markExited(id: string, generation: number, exitCode: number | null, reason: LifecycleReason, details?: ExitDetails): boolean {
     return this.registry.transaction(() => {
-    if (this.registry.get(id)?.generation !== generation) return false;
-    const from = this.registry.get(id)?.status;
-    const applied = this.registry.transitionStatus(id, ALIVE, { exit_code: exitCode, pid: null });
-    if (!applied) return false;
-    this.registry.markExited(id, generation, exitCode, details);
-    this.record(id, from, TerminalStatus.EXITED, reason);
-    return true;
+      const row = this.registry.get(id);
+      if (row?.generation !== generation) return false;
+      const columns = exitColumns(exitCode, details);
+      const applied = this.registry.transitionStatus(id, ALIVE, {
+        status: TerminalStatus.EXITED,
+        exit_code: exitCode,
+        pid: null,
+        worker_pid: null,
+        worker_started_at: null,
+        ...columns
+      });
+      if (!applied) return false;
+      this.registry.recordGenerationEnd(id, generation, exitCode, columns);
+      this.record(id, row.status, TerminalStatus.EXITED, reason);
+      return true;
     });
   }
 
   /** Worker gone and cleanup finished: terminal is unrecoverable this generation. */
   markLost(id: string): boolean {
     return this.registry.transaction(() => {
-    const from = this.registry.get(id)?.status;
-    const applied = this.registry.transitionStatus(
-      id,
-      [TerminalStatus.RUNNING, TerminalStatus.DETACHED, TerminalStatus.CREATING],
-      { status: TerminalStatus.LOST, pid: null, worker_pid: null, exit_code: null, termination_reason: "worker_lost", output_complete: 0 }
-    );
-    if (applied) {
-      this.registry.markLost(id);
-      this.record(id, from, TerminalStatus.LOST, "worker_gone");
-    }
-    return applied;
+      const row = this.registry.get(id);
+      const lost = { exit_signal: null, termination_reason: "worker_lost", output_complete: 0, unpersisted_bytes: null } as const;
+      const applied = this.registry.transitionStatus(id, ALIVE, {
+        status: TerminalStatus.LOST,
+        pid: null,
+        worker_pid: null,
+        worker_started_at: null,
+        exit_code: null,
+        ...lost
+      });
+      if (applied && row) {
+        this.registry.recordGenerationEnd(id, row.generation, null, lost);
+        this.record(id, row.status, TerminalStatus.LOST, "worker_gone");
+      }
+      return applied;
     });
   }
 
-  /** Respawn replaces the generation; the row re-enters RUNNING by design. */
-  markRespawned(id: string): void {
-    this.record(id, this.registry.get(id)?.status, TerminalStatus.RUNNING, "respawned");
+  /**
+   * Respawn replaces the generation: the sanctioned way back to RUNNING from
+   * EXITED or LOST (or from a live status whose worker is already gone). Fails
+   * when the row changed underneath, e.g. it was deleted meanwhile.
+   */
+  markRespawned(id: string, generation: number, patch: TerminalPatch, command: string | null): boolean {
+    return this.registry.transaction(() => {
+      const from = this.registry.get(id)?.status;
+      const applied = this.registry.transitionStatus(
+        id,
+        [TerminalStatus.RUNNING, TerminalStatus.DETACHED, TerminalStatus.EXITED, TerminalStatus.LOST],
+        { ...patch, generation, status: TerminalStatus.RUNNING }
+      );
+      if (!applied) return false;
+      this.registry.insertGeneration(id, generation, command);
+      this.record(id, from, TerminalStatus.RUNNING, "respawned");
+      return true;
+    });
   }
 
   markDeleted(id: string): boolean {
     const from = this.registry.get(id)?.status;
     const applied = this.registry.transitionStatus(
       id,
-      [TerminalStatus.RUNNING, TerminalStatus.DETACHED, TerminalStatus.EXITED, TerminalStatus.LOST, TerminalStatus.CREATING],
+      [TerminalStatus.RUNNING, TerminalStatus.DETACHED, TerminalStatus.EXITED, TerminalStatus.LOST],
       { status: TerminalStatus.DELETED, pid: null }
     );
     if (applied) this.record(id, from, TerminalStatus.DELETED, "deleted");

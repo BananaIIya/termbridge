@@ -1,0 +1,1417 @@
+//! Terminals as clients see them (apps/daemon/sessions.ts).
+
+use std::collections::{BTreeMap, HashSet};
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use regex::Regex;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use termbridge_common::protocol::{compile_user_regex, invalid_input_text};
+use termbridge_common::store::Store;
+
+use crate::daemon::{digest, AttachEvent, AttachListener, Daemon, Flight};
+use crate::disk;
+use crate::leases::{PendingClaim, CLAIM_TTL_MS};
+use crate::obj;
+use crate::read_format::{cap_screen, decode_cursor, encode_cursor, format_read, Limits, Slice, SliceEvent};
+use crate::registry::{Col, TerminalRow};
+use crate::results::{self, code, fail, fail_full, fail_with, fields, is_ok, merge, ok, ok_with, recreate_recovery, unmanaged_recoveries, Obj};
+use crate::scope::{detect_git_roots, is_path_allowed, managed_terminal_in_scope, normalize_path};
+use crate::spawn::SpawnInput;
+use crate::state::{self, DETACHED, EXITED, LOST, RUNNING};
+use crate::supervisor::StartOutcome;
+use crate::util::{clamp_number, now_ms, strip_ansi, utf16_len, utf16_prefix};
+
+pub const INSPECT_SCROLLBACK_LINES: usize = 50;
+const MAX_WAIT_MS: u64 = 30_000;
+const DEFAULT_READ_BYTES: u64 = 32 * 1024;
+const DEFAULT_READ_LINES: u64 = 200;
+
+fn name_pattern() -> Regex {
+    Regex::new(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$").expect("static regex")
+}
+
+pub fn is_native_id(id: &str) -> bool {
+    id.strip_prefix("native-").is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+}
+
+pub fn clamp_read_bytes(value: Option<f64>) -> u64 {
+    clamp_number(value, DEFAULT_READ_BYTES, termbridge_common::contract::MAX_READ_BYTES, 1)
+}
+
+pub fn clamp_read_lines(value: Option<f64>) -> u64 {
+    clamp_number(value, DEFAULT_READ_LINES, termbridge_common::contract::MAX_READ_LINES, 1)
+}
+
+pub fn clamp_search_hits(value: Option<f64>) -> u64 {
+    clamp_number(value, 20, termbridge_common::contract::MAX_SEARCH_HITS, 1)
+}
+
+fn native_read_only() -> Value {
+    fail_full(
+        code::NATIVE_TERMINAL_READ_ONLY,
+        "Codex native tabs are read-only because their ConPTY input pipe is owned by Codex. Use terminal_create to start a writable TermBridge-managed terminal.",
+        obj! { "source" => "codex_native", "native_read_only" => true },
+        Some(Value::Array(vec![recreate_recovery(None, None)])),
+        None,
+    )
+}
+
+#[derive(Deserialize)]
+struct InspectReply {
+    pid: Option<i64>,
+    screen: Value,
+    recent_output: Option<String>,
+    recent_output_plain: Option<String>,
+    latest_seq: i64,
+    durable_seq: Option<i64>,
+    persistence_state: Option<String>,
+    pending_bytes: Option<i64>,
+    output_dropped_bytes: Option<i64>,
+    output_complete: Option<bool>,
+    oldest_seq: i64,
+    encoding: String,
+    shell: String,
+    keep_awake: Option<bool>,
+    last_output_at: Option<i64>,
+    screen_seq: Option<i64>,
+    cache: Option<Value>,
+}
+
+#[derive(Deserialize)]
+struct ReadEvent {
+    seq: u64,
+    ts: u64,
+    b64: String,
+}
+
+#[derive(Deserialize)]
+#[allow(non_snake_case)]
+struct ReadReply {
+    events: Vec<ReadEvent>,
+    nextSeq: u64,
+    nextOffset: Option<u64>,
+    requiredBytes: Option<u64>,
+    truncated: bool,
+    gap: bool,
+    oldestSeq: u64,
+    latestSeq: u64,
+}
+
+#[derive(Deserialize)]
+struct SendReply {
+    ok: bool,
+    message: Option<String>,
+}
+
+pub struct CreateInput {
+    pub name: String,
+    pub project_root: String,
+    pub cwd: Option<String>,
+    pub command: Option<String>,
+    pub cols: Option<f64>,
+    pub rows: Option<f64>,
+    pub keep_awake: Option<bool>,
+    pub client_id: Option<String>,
+    pub env: Option<BTreeMap<String, String>>,
+}
+
+pub struct WaitInput {
+    pub id: Option<String>,
+    pub name: Option<String>,
+    pub cursor: Option<String>,
+    pub project_root: String,
+    pub pattern: Option<String>,
+    pub regex: bool,
+    pub timeout_ms: Option<f64>,
+    pub exit: bool,
+}
+
+fn clamp_dim(value: Option<f64>, fallback: f64, max: u64, min: u64) -> u64 {
+    clamp_number(value.or(Some(fallback)), fallback as u64, max, min)
+}
+
+impl Daemon {
+    // ---- output tracking ------------------------------------------------------
+
+    pub fn note_output(self: &Rc<Self>, id: &str, seq: i64) {
+        let now = now_ms();
+        let due = self.event_output_at.borrow().get(id).is_none_or(|at| now.saturating_sub(*at) >= 1000);
+        if seq > 0 && due {
+            self.event_output_at.borrow_mut().insert(id.to_string(), now);
+            self.registry.activity().terminal_event(id, "output.ready", json!({ "latest_seq": seq }), None);
+        }
+        self.wake_output_waiters(id);
+        let mut pending = self.pending_seq.borrow_mut();
+        if let Some(current) = pending.get_mut(id) {
+            *current = (*current).max(seq);
+            return;
+        }
+        pending.insert(id.to_string(), seq);
+        drop(pending);
+        let daemon = self.clone();
+        let flush_id = id.to_string();
+        tokio::task::spawn_local(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            daemon.flush_seq(&flush_id);
+        });
+    }
+
+    pub fn flush_seq(&self, id: &str) {
+        let Some(seq) = self.pending_seq.borrow_mut().remove(id) else { return };
+        self.registry.update(id, &[Col::Int("last_output_at", Some(now_ms() as i64)), Col::Int("latest_seq", Some(seq))]);
+    }
+
+    pub fn flush_seq_updates(&self) {
+        let ids: Vec<String> = self.pending_seq.borrow().keys().cloned().collect();
+        for id in ids {
+            self.flush_seq(&id);
+        }
+    }
+
+    pub fn wake_output_waiters(&self, id: &str) {
+        if let Some(notify) = self.output_waiters.borrow().get(id) {
+            notify.notify_waiters();
+        }
+    }
+
+    pub fn wake_run_waiters(&self, run_id: &str) {
+        if let Some(notify) = self.run_waiters.borrow().get(run_id) {
+            notify.notify_waiters();
+        }
+    }
+
+    /// Subscribes before reading the watermark, so output in between is not missed.
+    async fn wait_for_output(&self, id: &str, from_seq: u64, ms: u64) {
+        let notify = self.output_waiters.borrow_mut().entry(id.to_string()).or_insert_with(|| Rc::new(tokio::sync::Notify::new())).clone();
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let row = self.registry.get(id);
+        let pending = self.pending_seq.borrow().get(id).copied().unwrap_or(0);
+        let seq = row.as_ref().map(|r| r.latest_seq).unwrap_or(0).max(pending);
+        if row.is_some() && (seq as u64) < from_seq {
+            let _ = tokio::time::timeout(Duration::from_millis(ms), notified).await;
+        }
+        if Rc::strong_count(&notify) <= 2 {
+            self.output_waiters.borrow_mut().remove(id);
+        }
+    }
+
+    // ---- attach listeners -------------------------------------------------------
+
+    pub fn listener_count(&self, id: &str) -> usize {
+        self.attach_listeners.borrow().get(id).map(Vec::len).unwrap_or(0)
+    }
+
+    pub fn emit_attach(&self, id: &str, event: AttachEvent) {
+        let listeners: Vec<AttachListener> = self.attach_listeners.borrow().get(id).map(|v| v.iter().map(|(_, l)| l.clone()).collect()).unwrap_or_default();
+        for listener in listeners {
+            listener(event.clone());
+        }
+    }
+
+    fn add_listener(self: &Rc<Self>, id: &str, listener: AttachListener) -> u64 {
+        let key = self.listener_ids.get() + 1;
+        self.listener_ids.set(key);
+        let first = {
+            let mut listeners = self.attach_listeners.borrow_mut();
+            let entry = listeners.entry(id.to_string()).or_default();
+            entry.push((key, listener));
+            entry.len() == 1
+        };
+        if first {
+            let daemon = self.clone();
+            let sub_id = id.to_string();
+            tokio::task::spawn_local(async move { daemon.ensure_body_subscribed(&sub_id).await });
+        }
+        key
+    }
+
+    fn remove_listener(&self, id: &str, key: u64) -> bool {
+        let (had, empty) = {
+            let mut listeners = self.attach_listeners.borrow_mut();
+            let Some(entry) = listeners.get_mut(id) else { return false };
+            let before = entry.len();
+            entry.retain(|(k, _)| *k != key);
+            let had = entry.len() != before;
+            let empty = entry.is_empty();
+            if empty {
+                listeners.remove(id);
+            }
+            (had, empty)
+        };
+        if empty {
+            self.maybe_unsubscribe_body(id);
+        }
+        had
+    }
+
+    fn attach_count(&self, id: &str) -> usize {
+        if self.has_live(id) { self.listener_count(id) } else { 0 }
+    }
+
+    // ---- scope ----------------------------------------------------------------------
+
+    fn scope_denied(&self, id: &str, project_root: &str, source: &str) -> Value {
+        let project = normalize_path(project_root);
+        fail_full(code::AUTH_SCOPE_DENIED, "Terminal is outside this project scope", obj! { "terminal_id" => id }, None, Some(json!({ "project_root": project.display, "project_root_key": project.key, "source": source })))
+    }
+
+    fn deny_if_managed_out_of_scope(&self, row: &TerminalRow, project_root: &str) -> Option<Value> {
+        let project = normalize_path(project_root);
+        let git = detect_git_roots(&project.display);
+        if managed_terminal_in_scope(&row.project_root_key, row.git_common_dir.as_deref(), &project.key, git.git_common_dir.as_deref()) {
+            return None;
+        }
+        Some(self.scope_denied(&row.id, project_root, "termbridge_registry"))
+    }
+
+    fn deny_if_known_id_out_of_scope(&self, id: &str, project_root: Option<&str>) -> Option<Value> {
+        let project_root = project_root?;
+        if is_native_id(id) {
+            return None;
+        }
+        match self.registry.get(id) {
+            Some(row) if row.status != state::DELETED => self.deny_if_managed_out_of_scope(&row, project_root),
+            _ => Some(fail(code::NOT_FOUND, "Unknown terminal")),
+        }
+    }
+
+    fn reject_if_out_of_scope(&self, id: &str, project_root: Option<&str>) -> Option<Value> {
+        let project_root = project_root?;
+        if is_native_id(id) {
+            // No native console capture on this platform: no such tab exists.
+            return Some(fail(code::NOT_FOUND, "Unknown native terminal id"));
+        }
+        match self.registry.get(id) {
+            Some(row) if row.status != state::DELETED => self.deny_if_managed_out_of_scope(&row, project_root),
+            _ => Some(fail(code::NOT_FOUND, "Unknown terminal id")),
+        }
+    }
+
+    fn resolve_id(&self, id: Option<&str>, name: Option<&str>, project_root: &str) -> Result<String, Value> {
+        if let Some(id) = id.filter(|i| !i.is_empty()) {
+            if let Some(denied) = self.reject_if_out_of_scope(id, Some(project_root)) {
+                return Err(denied);
+            }
+            return Ok(id.to_string());
+        }
+        let project = normalize_path(project_root);
+        let scope = json!({ "project_root": project.display, "project_root_key": project.key, "source": "termbridge_registry" });
+        if let Some(name) = name.filter(|n| !n.is_empty()) {
+            if let Some(row) = self.registry.find_by_name(&project.key, name) {
+                return Ok(row.id);
+            }
+            return Err(fail_full(
+                code::NO_MANAGED_TERMINAL,
+                "当前项目没有这个名称的 TermBridge 或 Codex 原生终端。短任务请继续用 Codex 内置 exec/shell。",
+                obj! { "native_terminals" => Vec::<Value>::new() },
+                Some(unmanaged_recoveries(None, Some(name))),
+                Some(scope),
+            ));
+        }
+        let rows = self.registry.list_by_project(&project.key);
+        if rows.len() == 1 {
+            return Ok(rows[0].id.clone());
+        }
+        if rows.len() > 1 {
+            let terminals: Vec<Value> = rows.iter().map(|row| self.to_summary(row, self.has_live(&row.id))).collect();
+            return Err(fail_with(code::MULTIPLE_TERMINALS, "Multiple terminals exist; pass id or name", obj! { "terminals" => terminals, "native_terminals" => Vec::<Value>::new() }));
+        }
+        Err(fail_full(
+            code::NO_MANAGED_TERMINAL,
+            "当前项目没有 TermBridge 受管终端，也没有可读取的 Codex 原生标签。短任务请继续用 Codex 内置 exec/shell。",
+            obj! { "terminals" => Vec::<Value>::new(), "native_terminals" => Vec::<Value>::new() },
+            Some(unmanaged_recoveries(None, None)),
+            Some(scope),
+        ))
+    }
+
+    pub fn to_summary(&self, row: &TerminalRow, reachable: bool) -> Value {
+        let connectivity = if reachable {
+            "CONNECTED"
+        } else if self.reconnect_in_flight.borrow().contains_key(&row.id) {
+            "RECONNECTING"
+        } else {
+            "UNREACHABLE"
+        };
+        Value::Object(obj! {
+            "id" => row.id,
+            "name" => row.name,
+            "project_root" => row.project_root,
+            "worktree_root" => row.worktree_root,
+            "git_common_dir" => row.git_common_dir,
+            "status" => row.status,
+            "generation" => row.generation,
+            "pid" => row.pid,
+            "worker_pid" => row.worker_pid,
+            "cwd" => row.cwd,
+            "created_at" => row.created_at,
+            "last_output_at" => row.last_output_at,
+            "latest_seq" => row.latest_seq,
+            "reachable" => reachable,
+            "exit_code" => row.exit_code,
+            "exit_signal" => row.exit_signal,
+            "termination_reason" => row.termination_reason,
+            "output_complete" => row.output_complete.map(|v| v != 0),
+            "unpersisted_bytes" => row.unpersisted_bytes,
+            "connectivity" => connectivity
+        })
+    }
+
+    // ---- list / inspect / read ------------------------------------------------
+
+    pub fn list(&self, project_root: &str) -> Value {
+        let project = normalize_path(project_root);
+        let git = detect_git_roots(&project.display);
+        let rows = self.registry.list_by_project(&project.key);
+        let others: Vec<Value> = match &git.git_common_dir {
+            Some(common) => self.registry.list_by_git_common_dir(common, &project.key).iter().map(|row| self.to_summary(row, self.has_live(&row.id))).collect(),
+            None => Vec::new(),
+        };
+        if rows.is_empty() {
+            return fail_full(
+                code::NO_MANAGED_TERMINAL,
+                "当前项目没有 TermBridge 受管终端，也没有可读取的 Codex 原生标签。短任务请继续用 Codex 内置 exec/shell。",
+                obj! { "terminals" => Vec::<Value>::new(), "native_terminals" => Vec::<Value>::new(), "other_worktrees" => others },
+                Some(unmanaged_recoveries(None, None)),
+                Some(json!({ "project_root": project.display, "project_root_key": project.key, "source": "termbridge_registry" })),
+            );
+        }
+        let terminals: Vec<Value> = rows.iter().map(|row| self.to_summary(row, self.has_live(&row.id))).collect();
+        ok(obj! { "terminals" => terminals, "native_terminals" => Vec::<Value>::new(), "other_worktrees" => others })
+    }
+
+    pub async fn inspect(self: &Rc<Self>, id: Option<&str>, name: Option<&str>, project_root: &str) -> Value {
+        let resolved = match self.resolve_id(id, name, project_root) {
+            Ok(id) => id,
+            Err(result) => return result,
+        };
+        if is_native_id(&resolved) {
+            return fail(code::NOT_FOUND, "Codex native terminal is no longer running");
+        }
+        let Some(row) = self.registry.get(&resolved) else { return fail(code::NOT_FOUND, "Unknown terminal") };
+        if (row.status == RUNNING || row.status == DETACHED) && !self.has_live(&row.id) && !self.reconnect(&row).await {
+            self.handle_connection_lost(&row.id).await;
+        }
+        let live = self.live(&row.id);
+        let mut screen: Option<Value> = None;
+        let mut recent = String::new();
+        let mut recent_plain: Option<String> = None;
+        let mut latest_seq = row.latest_seq;
+        let mut durable_seq = row.latest_seq;
+        let mut persistence = "healthy".to_string();
+        let mut pending_bytes = 0i64;
+        let mut output_dropped = 0i64;
+        let mut output_complete: Option<bool> = None;
+        let mut oldest_seq = row.oldest_seq;
+        let mut encoding = live.as_ref().map(|l| l.encoding.clone()).unwrap_or_else(|| "utf-8".into());
+        let mut shell = live.as_ref().map(|l| l.shell_kind.clone()).unwrap_or_else(|| row.shell.clone());
+        let mut keep_awake = false;
+        let mut used_worker = false;
+        let mut worker_cache: Option<Value> = None;
+        if let Some(live) = &live {
+            match live.client.call::<InspectReply>("inspect", json!({ "scrollback_lines": INSPECT_SCROLLBACK_LINES, "include_recent_ansi": false }), 4000).await {
+                Ok(remote) => {
+                    screen = Some(remote.screen);
+                    recent = remote.recent_output.unwrap_or_default();
+                    recent_plain = remote.recent_output_plain;
+                    latest_seq = remote.latest_seq;
+                    durable_seq = remote.durable_seq.unwrap_or(remote.latest_seq);
+                    persistence = remote.persistence_state.unwrap_or_else(|| "healthy".into());
+                    pending_bytes = remote.pending_bytes.unwrap_or(0);
+                    output_dropped = remote.output_dropped_bytes.unwrap_or(0);
+                    output_complete = remote.output_complete;
+                    oldest_seq = remote.oldest_seq;
+                    encoding = remote.encoding;
+                    shell = remote.shell;
+                    keep_awake = remote.keep_awake == Some(true);
+                    let grew = latest_seq > row.latest_seq;
+                    let output_at = remote.last_output_at.or(if grew { Some(now_ms() as i64) } else { None });
+                    let mut patch = vec![Col::Int("latest_seq", Some(latest_seq)), Col::Int("oldest_seq", Some(oldest_seq)), Col::Int("pid", remote.pid.or(row.pid))];
+                    if let Some(at) = output_at {
+                        patch.push(Col::Int("last_output_at", Some(at.max(row.created_at))));
+                    }
+                    self.registry.update(&row.id, &patch);
+                    used_worker = true;
+                    worker_cache = remote.cache;
+                }
+                Err(_) => {
+                    let daemon = self.clone();
+                    let lost_id = row.id.clone();
+                    tokio::task::spawn_local(async move { daemon.handle_connection_lost(&lost_id).await });
+                }
+            }
+        }
+        if !used_worker {
+            screen = disk::read_screen_checkpoint(&row.id, row.generation);
+            let store = Store::open_read_only(&crate::layout::log_dir_for(&row.id, row.generation));
+            recent = store.as_ref().map(|s| s.recent_text(8 * 1024)).unwrap_or_default();
+            latest_seq = store.as_ref().map(|s| s.latest_seq as i64).unwrap_or(row.latest_seq);
+            durable_seq = latest_seq;
+            oldest_seq = store.as_ref().map(|s| s.oldest_seq as i64).unwrap_or(row.oldest_seq);
+        }
+        let generation = row.generation;
+        let screen_dropped = screen.as_ref().and_then(|s| s["dropped_bytes"].as_i64()).unwrap_or(0);
+        let cursor = encode_cursor(&row.id, generation, (latest_seq.max(0) as u64) + 1, 0);
+        let fresh = self.registry.get(&row.id).unwrap_or_else(|| row.clone());
+        let reachable = used_worker && self.has_live(&row.id);
+        let screen = screen.map(|s| cap_screen(s, INSPECT_SCROLLBACK_LINES));
+        let screen_version = screen.as_ref().and_then(|s| s["version"].as_i64()).unwrap_or(0);
+        let recent_plain = recent_plain.unwrap_or_else(|| strip_ansi(&recent));
+        let mut payload = obj! {
+            "terminal" => self.to_summary(&fresh, reachable),
+            "screen" => screen.clone().unwrap_or(Value::Null),
+            "screen_seq" => screen_version,
+            "screen_stale" => screen_version < durable_seq || screen_dropped > 0,
+            "recent_output_plain" => recent_plain,
+            "generation" => generation,
+            "latest_seq" => latest_seq,
+            "durable_seq" => durable_seq,
+            "persistence_state" => persistence,
+            "pending_bytes" => pending_bytes,
+            "output_dropped_bytes" => output_dropped,
+            "output_complete" => match fresh.output_complete { Some(v) => Value::Bool(v != 0), None => output_complete.map(Value::Bool).unwrap_or(Value::Null) },
+            "unpersisted_bytes" => fresh.unpersisted_bytes,
+            "exit_code" => fresh.exit_code,
+            "exit_signal" => fresh.exit_signal,
+            "termination_reason" => fresh.termination_reason,
+            "oldest_seq" => oldest_seq,
+            "next_cursor" => cursor,
+            "encoding" => encoding,
+            "shell" => shell,
+            "keep_awake" => keep_awake,
+            "last_command" => self.registry.last_command(&row.id, Some(generation)),
+            "lease" => self.leases.borrow().info(&row.id)
+        };
+        if let Some(cache) = worker_cache {
+            payload.insert("worker_cache".into(), cache);
+        }
+        if latest_seq == 0 && fresh.status == RUNNING && reachable {
+            let mut payload = payload;
+            payload.insert("recent_output_plain".into(), Value::from(""));
+            return fail_with(code::NO_OUTPUT_YET, "Terminal is running but has not produced output yet", payload);
+        }
+        let last = self.registry.last_command(&row.id, Some(generation));
+        if fresh.status == EXITED {
+            return fail_full(code::TERMINAL_EXITED, "Process has exited. Tail output is still readable.", payload, Some(Value::Array(vec![recreate_recovery(last.as_deref(), Some(&row.name))])), None);
+        }
+        if fresh.status == LOST {
+            return fail_full(code::STALE_REGISTRY, "PTY is gone. Retained logs are still readable; recreate in a managed terminal to continue.", payload, Some(Value::Array(vec![recreate_recovery(last.as_deref(), Some(&row.name))])), None);
+        }
+        if !reachable {
+            return fail_with(code::WORKER_UNREACHABLE, "Worker is temporarily unreachable; retained logs are still readable and the terminal is kept for re-attach.", payload);
+        }
+        ok(payload)
+    }
+
+    pub async fn read(self: &Rc<Self>, cursor: &str, project_root: Option<&str>, max_bytes: Option<f64>, max_lines: Option<f64>, timeout_ms: Option<u64>, format: &str) -> Value {
+        let Some(parsed) = decode_cursor(cursor) else { return fail(code::INVALID_CURSOR, "Cursor must look like tb1:<id>:<generation>:<seq>") };
+        if let Some(denied) = self.reject_if_out_of_scope(&parsed.terminal_id, project_root) {
+            return denied;
+        }
+        if is_native_id(&parsed.terminal_id) {
+            return fail(code::NOT_FOUND, "Codex native terminal is no longer running");
+        }
+        let row = match self.registry.get(&parsed.terminal_id) {
+            Some(row) if row.status != state::DELETED => row,
+            _ => return fail(code::NOT_FOUND, "Unknown terminal id in cursor"),
+        };
+        if parsed.generation != row.generation {
+            return fail_with(code::GENERATION_MISMATCH, "Cursor belongs to an older process generation", obj! { "generation" => row.generation, "next_cursor" => encode_cursor(&row.id, row.generation, (row.latest_seq + 1).max(1) as u64, 0) });
+        }
+        let max_bytes = clamp_read_bytes(max_bytes.or(Some(DEFAULT_READ_BYTES as f64)));
+        let max_lines = clamp_read_lines(max_lines.or(Some(DEFAULT_READ_LINES as f64)));
+        let limits = Limits { max_bytes, max_lines, from_seq: parsed.next_seq, from_offset: parsed.byte_offset };
+        let checkpoint = || disk::read_screen_checkpoint(&row.id, row.generation);
+        if let Some(live) = self.live(&row.id) {
+            let mut params = obj! { "from_seq" => parsed.next_seq, "max_bytes" => max_bytes, "max_lines" => max_lines };
+            if parsed.byte_offset > 0 {
+                params.insert("from_offset".into(), Value::from(parsed.byte_offset));
+            }
+            if let Ok(remote) = live.client.call::<ReadReply>("read", Value::Object(params), timeout_ms.unwrap_or(20_000)).await {
+                let slice = Slice {
+                    events: remote.events.into_iter().map(|e| SliceEvent { seq: e.seq, ts: e.ts, bytes: base64_decode(&e.b64) }).collect(),
+                    next_seq: remote.nextSeq,
+                    next_offset: remote.nextOffset,
+                    required_bytes: remote.requiredBytes,
+                    truncated: remote.truncated,
+                    gap: remote.gap,
+                    oldest_seq: remote.oldestSeq,
+                    latest_seq: remote.latestSeq,
+                };
+                return format_read(&row.id, row.generation, format, slice, &limits, checkpoint);
+            }
+        }
+        let Some(store) = Store::open_read_only(&crate::layout::log_dir_for(&row.id, row.generation)) else {
+            if row.status == LOST {
+                return fail(code::STALE_REGISTRY, "Terminal record exists but no retained output is available");
+            }
+            return fail(code::WORKER_UNREACHABLE, "Cannot read: PTY is not attached and no log exists");
+        };
+        let slice = store.read(parsed.next_seq, parsed.byte_offset, max_bytes, max_lines);
+        let slice = Slice {
+            events: slice.events.into_iter().map(|e| SliceEvent { seq: e.seq, ts: e.ts, bytes: e.bytes.to_vec() }).collect(),
+            next_seq: slice.next_seq,
+            next_offset: Some(slice.next_offset),
+            required_bytes: slice.required_bytes,
+            truncated: slice.truncated,
+            gap: slice.gap,
+            oldest_seq: slice.oldest_seq,
+            latest_seq: slice.latest_seq,
+        };
+        format_read(&row.id, row.generation, format, slice, &limits, checkpoint)
+    }
+
+    // ---- writes ------------------------------------------------------------------
+
+    fn assert_write(self: &Rc<Self>, id: &str, generation: u64, client_id: Option<&str>, skip_lease: bool) -> Value {
+        let row = match self.registry.get(id) {
+            Some(row) if row.status != state::DELETED => row,
+            _ => return fail(code::NOT_FOUND, "Unknown terminal"),
+        };
+        if generation != row.generation {
+            return fail(code::GENERATION_MISMATCH, "Write targeted an old generation");
+        }
+        if row.status == EXITED {
+            let last = self.registry.last_command(id, Some(row.generation));
+            return fail_full(code::TERMINAL_EXITED, "Process has exited. Recreate the terminal before sending input.", Obj::new(), Some(Value::Array(vec![recreate_recovery(last.as_deref(), Some(&row.name))])), None);
+        }
+        if row.status == LOST {
+            let last = self.registry.last_command(id, Some(row.generation));
+            return fail_full(code::STALE_REGISTRY, "PTY is gone. Recreate in a managed terminal to continue.", Obj::new(), Some(Value::Array(vec![recreate_recovery(last.as_deref(), Some(&row.name))])), None);
+        }
+        if !self.has_live(id) {
+            return fail(code::WORKER_UNREACHABLE, "Cannot write: worker is not attached");
+        }
+        if skip_lease {
+            return ok(Obj::new());
+        }
+        self.leases.borrow_mut().claim_for_write(id, client_id)
+    }
+
+    pub async fn send(self: &Rc<Self>, id: &str, generation: u64, text: &str, submit: bool, client_id: Option<&str>, project_root: Option<&str>) -> Value {
+        if let Some(denied) = self.reject_if_out_of_scope(id, project_root) {
+            return denied;
+        }
+        let gate = self.assert_write(id, generation, client_id, false);
+        if !is_ok(&gate) {
+            return gate;
+        }
+        if let Some(invalid) = invalid_input_text(text, submit) {
+            return fail(code::INVALID_ARGUMENT, &invalid);
+        }
+        let Some(live) = self.live(id) else { return fail(code::WORKER_UNREACHABLE, "worker is not attached") };
+        match live.client.call::<SendReply>("send", json!({ "text": text, "submit": submit }), 20_000).await {
+            Err(_) => {
+                let daemon = self.clone();
+                let lost_id = id.to_string();
+                tokio::task::spawn_local(async move { daemon.handle_connection_lost(&lost_id).await });
+                return fail(code::INPUT_UNCONFIRMED, "Input may have executed; acknowledgement was lost. Inspect output before retrying.");
+            }
+            Ok(reply) if !reply.ok => {
+                return fail(code::WORKER_UNREACHABLE, reply.message.as_deref().filter(|m| !m.is_empty()).unwrap_or("Worker rejected input"));
+            }
+            Ok(_) => {}
+        }
+        self.audit(client_id, Some(id), "send", Some(digest(text)), Some(code::OK));
+        ok_with(Obj::new(), "Input written")
+    }
+
+    pub fn send_quiet(self: &Rc<Self>, id: &str, generation: u64, text: &str, submit: bool, client_id: Option<&str>, project_root: Option<&str>) -> Value {
+        if let Some(denied) = self.deny_if_known_id_out_of_scope(id, project_root) {
+            return denied;
+        }
+        let gate = self.assert_write(id, generation, client_id, false);
+        if !is_ok(&gate) {
+            return gate;
+        }
+        if let Some(invalid) = invalid_input_text(text, submit) {
+            return fail(code::INVALID_ARGUMENT, &invalid);
+        }
+        if let Some(live) = self.live(id) {
+            live.client.notify("send", json!({ "text": text, "submit": submit }));
+        }
+        self.audit(client_id, Some(id), "send", Some(digest(text)), Some(code::OK));
+        ok_with(Obj::new(), "Input forwarded")
+    }
+
+    pub async fn resize(self: &Rc<Self>, id: &str, generation: u64, cols: f64, rows: f64, client_id: Option<&str>, project_root: Option<&str>) -> Value {
+        if let Some(denied) = self.reject_if_out_of_scope(id, project_root) {
+            return denied;
+        }
+        let gate = self.assert_write(id, generation, client_id, false);
+        if !is_ok(&gate) {
+            return gate;
+        }
+        let Some(live) = self.live(id) else { return fail(code::WORKER_UNREACHABLE, "worker is not attached") };
+        let cols = if cols.is_nan() { f64::NAN } else { cols.floor().clamp(20.0, 400.0) };
+        let rows = if rows.is_nan() { f64::NAN } else { rows.floor().clamp(5.0, 120.0) };
+        if let Err(error) = live.client.request("resize", json!({ "cols": crate::util::json_number(cols), "rows": crate::util::json_number(rows) }), 20_000).await {
+            return fail(code::WORKER_UNREACHABLE, &error);
+        }
+        let (cols, rows) = (cols as i64, rows as i64);
+        self.audit(client_id, Some(id), "resize", Some(format!("{cols}x{rows}")), Some(code::OK));
+        ok_with(obj! { "cols" => cols, "rows" => rows }, "Resized")
+    }
+
+    /// Attach a listener. Returns the result and, when attached, the listener key.
+    pub async fn attach(self: &Rc<Self>, id: &str, generation: Option<u64>, listener: AttachListener, client_id: Option<&str>, project_root: Option<&str>, aborted: &dyn Fn() -> bool) -> (Value, Option<u64>) {
+        if let Some(denied) = self.reject_if_out_of_scope(id, project_root) {
+            return (denied, None);
+        }
+        let row = match self.registry.get(id) {
+            Some(row) if row.status != state::DELETED => row,
+            _ => return (fail(code::NOT_FOUND, "Unknown terminal"), None),
+        };
+        if generation.is_some_and(|g| g != row.generation) {
+            return (fail(code::GENERATION_MISMATCH, "Attach targeted an old generation"), None);
+        }
+        if !self.has_live(&row.id) {
+            self.reconnect(&row).await;
+        }
+        if aborted() {
+            return (fail(code::WORKER_UNREACHABLE, "Attach cancelled"), None);
+        }
+        let Some(live) = self.live(id) else {
+            let code = if row.status == LOST { code::STALE_REGISTRY } else { code::WORKER_UNREACHABLE };
+            return (fail_full(code, "Cannot attach: worker is not live. Recreate the command in a managed terminal.", Obj::new(), Some(json!([{ "action": "create", "tool": "terminal_create", "history_recoverable": false, "suggested_name": row.name }])), None), None);
+        };
+        let key = self.add_listener(id, listener);
+        self.states.mark_attached(id);
+        self.audit(client_id, Some(id), "attach", None, Some(code::OK));
+        self.ensure_body_subscribed(id).await;
+        let remote = live.client.call::<InspectReply>("inspect", json!({ "wait_for_screen": true, "scrollback_lines": 0, "include_recent_ansi": false }), 20_000).await;
+        match remote {
+            Ok(remote) => {
+                if aborted() {
+                    self.detach(id, key, client_id);
+                    return (fail(code::WORKER_UNREACHABLE, "Attach cancelled"), None);
+                }
+                let next = remote.screen_seq.unwrap_or(remote.latest_seq).max(0) as u64 + 1;
+                let result = ok_with(obj! { "cursor" => encode_cursor(&row.id, row.generation, next, 0), "screen" => cap_screen(remote.screen, 0), "attach_count" => self.attach_count(id) }, "Attached");
+                (result, Some(key))
+            }
+            Err(error) => {
+                self.detach(id, key, client_id);
+                if !aborted() {
+                    self.handle_connection_lost(id).await;
+                }
+                (fail(code::WORKER_UNREACHABLE, &error), None)
+            }
+        }
+    }
+
+    pub fn detach(self: &Rc<Self>, id: &str, key: u64, client_id: Option<&str>) -> Value {
+        if let Some(client) = client_id {
+            self.leases.borrow_mut().release_for(id, client);
+        }
+        let had = self.remove_listener(id, key);
+        if had && self.has_live(id) && self.attach_count(id) == 0 {
+            self.states.mark_detached(id);
+        }
+        self.audit(client_id, Some(id), "detach", None, Some(code::OK));
+        ok_with(obj! { "attach_count" => self.attach_count(id) }, "Detached")
+    }
+
+    pub async fn stop(self: &Rc<Self>, id: &str, generation: u64, force: bool, client_id: Option<&str>, project_root: Option<&str>) -> Result<Value, String> {
+        self.states.synchronized(id, self.stop_unlocked(id, generation, force, client_id, project_root)).await
+    }
+
+    async fn stop_unlocked(self: &Rc<Self>, id: &str, generation: u64, force: bool, client_id: Option<&str>, project_root: Option<&str>) -> Result<Value, String> {
+        if let Some(denied) = self.reject_if_out_of_scope(id, project_root) {
+            return Ok(denied);
+        }
+        let gate = self.assert_write(id, generation, client_id, force);
+        if !is_ok(&gate) && ![code::WORKER_UNREACHABLE, code::TERMINAL_EXITED, code::STALE_REGISTRY].contains(&results::code_of(&gate)) {
+            return Ok(gate);
+        }
+        let mut live = self.live(id);
+        if live.is_none() {
+            if let Some(row) = self.registry.get(id).filter(|r| r.status == RUNNING || r.status == DETACHED) {
+                self.reconnect(&row).await;
+                live = self.live(id);
+            }
+        }
+        let Some(live) = live else {
+            let row = self.registry.get(id);
+            if let Some(row) = row.as_ref().filter(|_| self.worker_alive(id, None)) {
+                return Ok(fail_full(
+                    code::WORKER_UNREACHABLE,
+                    "Worker is temporarily unreachable; stop could not be confirmed and the terminal was kept. Retry stop in a moment.",
+                    obj! { "stop_confirmed" => false, "terminal" => self.to_summary(row, false) },
+                    Some(json!([{ "action": "retry_stop", "tool": "terminal_stop", "history_recoverable": true }])),
+                    None,
+                ));
+            }
+            if row.is_some() {
+                self.handle_worker_gone(id, false).await;
+            }
+            let exit_code = row.as_ref().and_then(|r| r.exit_code);
+            self.states.mark_exited(id, generation, exit_code, "stop_confirmed_dead", None);
+            return Ok(ok_with(obj! { "exit_code" => exit_code }, "Terminal was not live; marked exited"));
+        };
+        let stopping_pid = live.worker_pid;
+        live.client.request("stop", json!({ "force": force }), 20_000).await?;
+        if force {
+            let exit_by = Instant::now() + Duration::from_millis(1000);
+            while crate::procs::exists(stopping_pid) && Instant::now() < exit_by {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            self.shutdown_worker(id, Some(generation)).await?;
+            self.leases.borrow_mut().delete(id);
+            self.audit(client_id, Some(id), "stop", None, Some(code::OK));
+            let stopped = self.registry.get(id);
+            return Ok(ok_with(obj! { "exit_code" => stopped.as_ref().and_then(|r| r.exit_code), "force" => true, "status" => stopped.map(|r| r.status).unwrap_or_else(|| EXITED.into()) }, "Killed the worker and PTY."));
+        }
+        self.audit(client_id, Some(id), "stop", None, Some(code::OK));
+        let row = self.registry.get(id);
+        Ok(ok_with(
+            obj! { "exit_code" => row.as_ref().and_then(|r| r.exit_code), "force" => false, "status" => row.map(|r| r.status).unwrap_or_else(|| RUNNING.into()) },
+            "Sent Ctrl+C to the foreground job. The shell is still running. Pass force=true to kill the worker.",
+        ))
+    }
+
+    pub async fn delete(self: &Rc<Self>, id: &str, generation: Option<u64>, keep_logs: bool, client_id: Option<&str>, project_root: Option<&str>) -> Result<Value, String> {
+        self.states.synchronized(id, self.delete_unlocked(id, generation, keep_logs, client_id, project_root)).await
+    }
+
+    async fn delete_unlocked(self: &Rc<Self>, id: &str, generation: Option<u64>, keep_logs: bool, client_id: Option<&str>, project_root: Option<&str>) -> Result<Value, String> {
+        if let Some(denied) = self.reject_if_out_of_scope(id, project_root) {
+            return Ok(denied);
+        }
+        let row = match self.registry.get(id) {
+            Some(row) if row.status != state::DELETED => row,
+            _ => return Ok(fail(code::NOT_FOUND, "Unknown terminal")),
+        };
+        let Some(generation) = generation.filter(|g| *g >= 1) else { return Ok(fail(code::INVALID_ARGUMENT, "delete generation must be a positive integer")) };
+        if row.generation != generation {
+            return Ok(fail(code::GENERATION_MISMATCH, "Delete targeted an old generation"));
+        }
+        let shutdown = self.shutdown_worker(id, Some(generation)).await?;
+        self.forget_terminal_state(id);
+        self.states.mark_deleted(id);
+        let mut logs_retained = keep_logs;
+        if !keep_logs {
+            logs_retained = !disk::remove_terminal_files(id, row.generation);
+            if !logs_retained {
+                disk::forget_screen_checkpoint(id);
+                self.registry.activity().delete_runs(id);
+            }
+        }
+        self.audit(client_id, Some(id), "delete", if logs_retained { Some("keep_logs".into()) } else { None }, Some(code::OK));
+        let mut extra = obj! { "logs_retained" => logs_retained };
+        merge(&mut extra, fields(shutdown));
+        Ok(ok_with(extra, if logs_retained { "Terminal deleted; logs retained on disk" } else { "Terminal deleted" }))
+    }
+
+    fn forget_terminal_state(&self, id: &str) {
+        self.reconnect_stats.borrow_mut().remove(id);
+        self.event_output_at.borrow_mut().remove(id);
+        self.wake_output_waiters(id);
+        self.leases.borrow_mut().delete(id);
+        self.flush_seq(id);
+        let listeners: Vec<AttachListener> = self.attach_listeners.borrow_mut().remove(id).map(|v| v.into_iter().map(|(_, l)| l).collect()).unwrap_or_default();
+        for listener in listeners {
+            listener(AttachEvent::Exit { exit_code: None, details: None });
+        }
+    }
+
+    pub fn acquire_lease(self: &Rc<Self>, id: &str, generation: u64, client_id: Option<&str>, ttl_ms: Option<f64>, project_root: Option<&str>) -> Value {
+        if let Some(denied) = self.deny_if_known_id_out_of_scope(id, project_root) {
+            return denied;
+        }
+        if is_native_id(id) {
+            return native_read_only();
+        }
+        let row = match self.registry.get(id) {
+            Some(row) if row.status != state::DELETED => row,
+            _ => return fail(code::NOT_FOUND, "Unknown terminal"),
+        };
+        if generation != row.generation {
+            return fail(code::GENERATION_MISMATCH, "Lease targeted an old generation");
+        }
+        if row.status == EXITED {
+            return fail(code::TERMINAL_EXITED, "Process has exited. Recreate the terminal before taking a write lease.");
+        }
+        if row.status == LOST {
+            return fail(code::STALE_REGISTRY, "PTY is gone. Recreate in a managed terminal to continue.");
+        }
+        let client = client_id.filter(|c| !c.is_empty()).unwrap_or("anon");
+        let result = self.leases.borrow_mut().acquire(id, client, ttl_ms);
+        if is_ok(&result) {
+            self.audit(Some(client), Some(id), "lease", None, Some(code::OK));
+        }
+        result
+    }
+
+    pub fn release_lease(&self, id: &str, client_id: Option<&str>, project_root: Option<&str>) -> Value {
+        if let Some(denied) = self.deny_if_known_id_out_of_scope(id, project_root) {
+            return denied;
+        }
+        if is_native_id(id) {
+            return native_read_only();
+        }
+        self.leases.borrow_mut().release(id, client_id)
+    }
+
+    pub fn release_client(&self, client_id: &str) {
+        self.leases.borrow_mut().release_client(client_id);
+    }
+
+    // ---- wait / search -----------------------------------------------------------
+
+    pub async fn wait(self: &Rc<Self>, input: WaitInput) -> Value {
+        let mut input = input;
+        let resolved = match (&input.cursor, &input.id) {
+            (Some(cursor), _) => decode_cursor(cursor),
+            (None, Some(id)) => {
+                let row = self.registry.get(id);
+                Some(crate::read_format::Cursor {
+                    terminal_id: id.clone(),
+                    generation: row.as_ref().map(|r| r.generation).unwrap_or(1),
+                    next_seq: row.as_ref().map(|r| r.latest_seq + 1).unwrap_or(1).max(1) as u64,
+                    byte_offset: 0,
+                })
+            }
+            (None, None) => None,
+        };
+        if let Some(resolved) = &resolved {
+            if let Some(denied) = self.reject_if_out_of_scope(&resolved.terminal_id, Some(&input.project_root)) {
+                return denied;
+            }
+        }
+        let resolved = match resolved {
+            Some(r) => r,
+            None => {
+                if input.cursor.is_some() {
+                    // A cursor that does not decode resolves like an absent one.
+                }
+                let found = match self.resolve_id(input.id.as_deref(), input.name.as_deref(), &input.project_root) {
+                    Ok(id) => id,
+                    Err(result) => return result,
+                };
+                if is_native_id(&found) {
+                    return fail(code::NOT_FOUND, "Codex native terminal is no longer running");
+                }
+                let Some(row) = self.registry.get(&found) else { return fail(code::NOT_FOUND, "Unknown terminal") };
+                input.id = Some(row.id.clone());
+                input.cursor = Some(encode_cursor(&row.id, row.generation, (row.latest_seq + 1).max(1) as u64, 0));
+                return Box::pin(self.wait(input)).await;
+            }
+        };
+        if is_native_id(&resolved.terminal_id) {
+            return fail(code::NOT_FOUND, "Codex native terminal is no longer running");
+        }
+        let Some(row) = self.registry.get(&resolved.terminal_id) else { return fail(code::NOT_FOUND, "Unknown terminal") };
+        if resolved.generation != row.generation {
+            return fail_with(code::GENERATION_MISMATCH, "Cursor belongs to an older process generation", obj! { "generation" => row.generation, "next_cursor" => encode_cursor(&row.id, row.generation, (row.latest_seq + 1).max(1) as u64, 0) });
+        }
+        let timeout = input.timeout_ms.filter(|t| !t.is_nan()).unwrap_or(5000.0).min(MAX_WAIT_MS as f64).max(200.0) as u64;
+        let matcher: Option<Box<dyn Fn(&str) -> bool>> = match input.pattern.clone() {
+            Some(pattern) if input.regex => match compile_user_regex(&pattern) {
+                Ok(re) => Some(Box::new(move |text: &str| re.is_match(text))),
+                Err(error) => return fail(code::INVALID_NAME, &error),
+            },
+            Some(pattern) => Some(Box::new(move |text: &str| text.contains(pattern.as_str()))),
+            None => None,
+        };
+        let overlap = match &input.pattern {
+            Some(pattern) => (utf16_len(pattern) * 4).clamp(256, 4096),
+            None => 256,
+        };
+        let mut tail = String::new();
+        let mut from_seq = resolved.next_seq;
+        let mut from_offset = resolved.byte_offset;
+        let deadline = Instant::now() + Duration::from_millis(timeout);
+        while Instant::now() < deadline {
+            let cursor = encode_cursor(&row.id, row.generation, from_seq, from_offset);
+            let remaining = deadline.saturating_duration_since(Instant::now()).as_millis().max(1) as u64;
+            let read = Box::pin(self.read(&cursor, Some(&input.project_root), Some(64.0 * 1024.0), Some(2000.0), Some(remaining), "ansi")).await;
+            let next = read["next_cursor"].as_str().and_then(decode_cursor);
+            let advanced = next.as_ref().is_some_and(|n| n.next_seq > from_seq || (n.next_seq == from_seq && n.byte_offset > from_offset));
+            if let Some(next) = &next {
+                from_seq = next.next_seq;
+                from_offset = next.byte_offset;
+            }
+            let read_ok = is_ok(&read);
+            if !read_ok && results::code_of(&read) != code::OUTPUT_GAP {
+                return read;
+            }
+            if read_ok {
+                if let Some(content) = read["content"].as_str().filter(|c| !c.is_empty()) {
+                    let combined = format!("{tail}{content}");
+                    let matched = matcher.as_ref().is_none_or(|m| m(&combined));
+                    if matched {
+                        let plain = strip_ansi(content);
+                        return ok(obj! { "matched" => true, "reason" => if matcher.is_some() { "pattern" } else { "output" }, "content" => utf16_prefix(&plain, 4000), "next_cursor" => read["next_cursor"].clone() });
+                    }
+                    tail = crate::util::utf16_suffix(&combined, overlap).to_string();
+                }
+            }
+            if advanced && (read["truncated"].as_bool() == Some(true) || results::code_of(&read) == code::OUTPUT_GAP) {
+                continue;
+            }
+            let latest = self.registry.get(&row.id);
+            if input.exit {
+                if let Some(latest) = latest.filter(|l| l.status == EXITED) {
+                    return ok(obj! {
+                        "matched" => true,
+                        "reason" => "exit",
+                        "exit_code" => latest.exit_code,
+                        "exit_signal" => latest.exit_signal,
+                        "termination_reason" => latest.termination_reason,
+                        "output_complete" => latest.output_complete.map(|v| v != 0),
+                        "unpersisted_bytes" => latest.unpersisted_bytes,
+                        "next_cursor" => encode_cursor(&row.id, row.generation, from_seq, from_offset)
+                    });
+                }
+            }
+            let wait = deadline.saturating_duration_since(Instant::now()).as_millis().min(400) as u64;
+            self.wait_for_output(&row.id, from_seq, wait).await;
+        }
+        fail_with(code::WAIT_TIMEOUT, "Timed out waiting for terminal event", obj! { "next_cursor" => encode_cursor(&row.id, row.generation, from_seq, from_offset) })
+    }
+
+    pub async fn search(self: &Rc<Self>, id: Option<&str>, name: Option<&str>, project_root: &str, query: &str, regex: bool, max_hits: Option<f64>) -> Value {
+        if query.is_empty() || utf16_len(query) > 4096 {
+            return fail(code::INVALID_ARGUMENT, "Search requires a query up to 4096 characters");
+        }
+        let resolved = match self.resolve_id(id, name, project_root) {
+            Ok(id) => id,
+            Err(result) => return result,
+        };
+        if is_native_id(&resolved) {
+            return fail(code::NOT_FOUND, "Codex native terminal is no longer running");
+        }
+        let Some(row) = self.registry.get(&resolved) else { return fail(code::NOT_FOUND, "Unknown terminal") };
+        let compiled = if regex {
+            match compile_user_regex(query) {
+                Ok(re) => Some(re),
+                Err(error) => return fail(code::INVALID_ARGUMENT, &error),
+            }
+        } else {
+            None
+        };
+        let max_hits = clamp_search_hits(max_hits);
+        if let Some(live) = self.live(&row.id) {
+            if let Ok(remote) = live.client.request("search", json!({ "query": query, "regex": regex, "max_hits": max_hits }), 20_000).await {
+                if remote["ok"] == Value::Bool(false) {
+                    return fail(code::SEARCH_FAILED, remote["message"].as_str().filter(|m| !m.is_empty()).unwrap_or("Search failed"));
+                }
+                let hits = remote["hits"].as_array().cloned().unwrap_or_default();
+                let message = if hits.is_empty() { "No matches" } else { "Matches found" };
+                return ok_with(obj! { "hits" => hits.clone(), "count" => hits.len() }, message);
+            }
+        }
+        let Some(store) = Store::open_read_only(&crate::layout::log_dir_for(&row.id, row.generation)) else { return fail(code::NOT_FOUND, "No retained output to search") };
+        match store_search(&store, query, compiled.as_ref(), None, max_hits as usize) {
+            Ok(hits) => {
+                let message = if hits.is_empty() { "No matches" } else { "Matches found" };
+                ok_with(obj! { "hits" => hits.clone(), "count" => hits.len() }, message)
+            }
+            Err(error) => fail(code::SEARCH_FAILED, &error),
+        }
+    }
+
+    // ---- claims ---------------------------------------------------------------------
+
+    pub fn prepare_claim(self: &Rc<Self>, name: &str, project_root: &str, cwd: Option<&str>, command: Option<&str>, cols: Option<f64>, rows: Option<f64>, client_id: Option<&str>) -> Value {
+        if !name_pattern().is_match(name) {
+            return fail(code::INVALID_NAME, "Terminal name must be alphanumeric with . _ -");
+        }
+        let config = self.config();
+        let project = normalize_path(project_root);
+        if !is_path_allowed(&project.display, &config.security.allowed_roots) {
+            return fail(code::PATH_NOT_ALLOWED, "project_root is outside allowed_roots");
+        }
+        if let Some(denied) = self.reject_if_shell_disallowed(&config) {
+            return denied;
+        }
+        if let Some(existing) = self.registry.find_by_name(&project.key, name) {
+            if (existing.status == RUNNING || existing.status == DETACHED) && self.has_live(&existing.id) {
+                return fail_with(code::NAME_IN_USE, "A managed terminal with this name is already running. Use inspect instead.", obj! { "terminal" => self.to_summary(&existing, true), "history_recoverable" => false });
+            }
+        }
+        let token = termbridge_common::paths::random_hex(24);
+        let now = now_ms();
+        let claim = PendingClaim {
+            token: token.clone(),
+            name: name.to_string(),
+            project_root: project.display.clone(),
+            cwd: cwd.map(|c| normalize_path(c).display),
+            command: command.map(str::to_string),
+            cols,
+            rows,
+            created_at: now,
+            expires_at: now + CLAIM_TTL_MS,
+            client_id: client_id.map(str::to_string),
+            consumed: false,
+            in_flight: false,
+        };
+        let expires_at = claim.expires_at;
+        self.claims.borrow_mut().add(claim);
+        let command = claim_paste_command(&token);
+        self.audit(client_id, None, "claim_prepare", Some(digest(&format!("{name}:{}", project.key))), Some(code::OK));
+        ok_with(
+            obj! {
+                "name" => name,
+                "token" => token,
+                "expires_at" => expires_at,
+                "expires_in_ms" => CLAIM_TTL_MS,
+                "command" => command.clone(),
+                "history_recoverable" => false,
+                "recoveries" => json!([{ "action": "paste_and_run", "tool": "terminal_claim_prepare", "history_recoverable": false, "suggested_command": command, "suggested_name": name }])
+            },
+            "Paste the command into the visible native terminal. Output from before that point will not be imported.",
+        )
+    }
+
+    pub async fn complete_claim(self: &Rc<Self>, token: &str, cwd: Option<&str>, cols: Option<f64>, rows: Option<f64>, client_id: Option<&str>) -> Result<Value, String> {
+        self.claims.borrow_mut().sweep();
+        let Some(pending) = self.claims.borrow().get(token) else { return Ok(fail(code::CLAIM_INVALID, "Unknown claim token. Call terminal_claim_prepare again.")) };
+        if pending.consumed {
+            return Ok(fail(code::CLAIM_CONSUMED, "This claim token was already used."));
+        }
+        if pending.expires_at <= now_ms() {
+            self.claims.borrow_mut().delete(token);
+            return Ok(fail(code::CLAIM_EXPIRED, "Claim token expired. Call terminal_claim_prepare again."));
+        }
+        if pending.in_flight {
+            return Ok(fail(code::CLAIM_CONSUMED, "This claim token is already being completed."));
+        }
+        self.claims.borrow_mut().update(token, |c| c.in_flight = true);
+        let effective_client = client_id.filter(|c| !c.is_empty()).map(str::to_string).or(pending.client_id.clone());
+        let created = self
+            .create(CreateInput {
+                name: pending.name.clone(),
+                project_root: pending.project_root.clone(),
+                cwd: cwd.filter(|c| !c.is_empty()).map(str::to_string).or(pending.cwd.clone()),
+                command: pending.command.clone(),
+                cols: cols.or(pending.cols),
+                rows: rows.or(pending.rows),
+                keep_awake: None,
+                client_id: effective_client.clone(),
+                env: None,
+            })
+            .await;
+        self.claims.borrow_mut().update(token, |c| c.in_flight = false);
+        let created = created?;
+        self.audit(effective_client.as_deref(), created["terminal"]["id"].as_str(), "claim_complete", Some(digest(&pending.name)), Some(results::code_of(&created)));
+        let mut map = fields(created.clone());
+        if !is_ok(&created) {
+            map.insert("history_recoverable".into(), Value::Bool(false));
+            return Ok(Value::Object(map));
+        }
+        self.claims.borrow_mut().update(token, |c| c.consumed = true);
+        map.insert("claimed".into(), Value::Bool(true));
+        map.insert("history_recoverable".into(), Value::Bool(false));
+        map.insert("message".into(), Value::from("Nested shell claimed. Output from before this point was not imported."));
+        Ok(Value::Object(map))
+    }
+
+    // ---- create / respawn -----------------------------------------------------------
+
+    fn reject_if_shell_disallowed(&self, config: &crate::config::Config) -> Option<Value> {
+        let env: BTreeMap<std::ffi::OsString, std::ffi::OsString> = std::env::vars_os().collect();
+        match termbridge_common::shell::resolve_shell(&env) {
+            Ok(launch) if config.security.allowed_shells.contains(&launch.kind) => None,
+            Ok(launch) => Some(fail(code::UNSUPPORTED_SHELL, &format!("Shell {} is not in security.allowed_shells", launch.kind))),
+            Err(error) => Some(fail(code::UNSUPPORTED_SHELL, &error)),
+        }
+    }
+
+    pub async fn create(self: &Rc<Self>, input: CreateInput) -> Result<Value, String> {
+        let project = normalize_path(&input.project_root);
+        let key = format!("{}\0{}", project.key, input.name);
+        let inflight = self.creates.borrow().get(&key).cloned();
+        if let Some(flight) = inflight {
+            let result = flight.wait().await;
+            if !is_ok(&result) {
+                return Ok(result);
+            }
+            return Ok(ok_with(obj! { "terminal" => result["terminal"].clone(), "reused" => true }, "Reusing in-flight create"));
+        }
+        let flight = Flight::new();
+        self.creates.borrow_mut().insert(key.clone(), flight.clone());
+        let existing = self.registry.find_by_name(&project.key, &input.name);
+        let outcome = match existing {
+            Some(existing) => self.states.synchronized(&existing.id, self.create_unlocked(input, project.clone())).await,
+            None => self.create_unlocked(input, project.clone()).await,
+        };
+        let current = self.creates.borrow().get(&key).is_some_and(|f| Rc::ptr_eq(f, &flight));
+        if current {
+            self.creates.borrow_mut().remove(&key);
+        }
+        let shared = match &outcome {
+            Ok(value) => value.clone(),
+            Err(error) => fail(code::WORKER_UNREACHABLE, error),
+        };
+        flight.finish(shared);
+        outcome
+    }
+
+    async fn reuse_live(self: &Rc<Self>, row: &TerminalRow, keep_awake: Option<bool>) -> Option<Value> {
+        if !self.has_live(&row.id) {
+            return None;
+        }
+        if let Some(keep_awake) = keep_awake {
+            let live = self.live(&row.id)?;
+            if live.client.request("set_keep_awake", json!({ "keep_awake": keep_awake }), 20_000).await.is_err() {
+                self.handle_connection_lost(&row.id).await;
+            }
+        }
+        if !self.has_live(&row.id) {
+            return None;
+        }
+        let fresh = self.registry.get(&row.id).unwrap_or_else(|| row.clone());
+        Some(ok_with(obj! { "terminal" => self.to_summary(&fresh, true), "reused" => true }, "Reusing running terminal with the same name"))
+    }
+
+    async fn create_unlocked(self: &Rc<Self>, input: CreateInput, project: crate::scope::NormalizedPath) -> Result<Value, String> {
+        if !name_pattern().is_match(&input.name) {
+            return Ok(fail(code::INVALID_NAME, "Terminal name must be alphanumeric with . _ -"));
+        }
+        let config = self.config();
+        if !is_path_allowed(&project.display, &config.security.allowed_roots) {
+            return Ok(fail(code::PATH_NOT_ALLOWED, "project_root is outside allowed_roots"));
+        }
+        let cwd = normalize_path(input.cwd.as_deref().filter(|c| !c.is_empty()).unwrap_or(&project.display));
+        if !is_path_allowed(&cwd.display, &config.security.allowed_roots) {
+            return Ok(fail(code::PATH_NOT_ALLOWED, "cwd is outside allowed_roots"));
+        }
+        if let Some(denied) = self.reject_if_shell_disallowed(&config) {
+            return Ok(denied);
+        }
+        let existing = self.registry.find_by_name(&project.key, &input.name);
+        let git = match &existing {
+            Some(existing) if existing.project_root_key == project.key => crate::scope::GitRoots { worktree_root: existing.worktree_root.clone(), git_common_dir: existing.git_common_dir.clone() },
+            _ => detect_git_roots(&cwd.display),
+        };
+        if let Some(existing) = existing.as_ref().filter(|e| e.status == RUNNING || e.status == DETACHED) {
+            if !self.has_live(&existing.id) {
+                self.reconnect(existing).await;
+            }
+            if let Some(reused) = self.reuse_live(existing, input.keep_awake).await {
+                return Ok(reused);
+            }
+            if self.worker_alive(&existing.id, None) {
+                self.states.mark_connection_lost(&existing.id);
+                let fresh = self.registry.get(&existing.id).unwrap_or_else(|| existing.clone());
+                return Ok(fail_with(code::WORKER_UNREACHABLE, "The existing worker is still alive; retry when its connection recovers. It has not been restarted.", obj! { "terminal" => self.to_summary(&fresh, false), "reused" => true }));
+            }
+        }
+        let active = self.registry.list_active();
+        let replaces_active = existing.as_ref().is_some_and(|e| active.iter().any(|row| row.id == e.id));
+        let active_count = active.len() as u64 - u64::from(replaces_active);
+        let max_total = config.terminal.max_total as u64;
+        self.create_slots.set(self.create_slots.get() + 1);
+        if active_count + self.create_slots.get() > max_total {
+            self.create_slots.set(self.create_slots.get() - 1);
+            return Ok(fail_full(
+                code::TERMINAL_LIMIT,
+                &format!("Active terminal limit reached ({max_total}). Stop or delete a terminal before creating another."),
+                Obj::new(),
+                Some(json!([{ "action": "list", "tool": "terminal_list", "history_recoverable": false }, { "action": "delete", "tool": "terminal_delete", "history_recoverable": false }])),
+                None,
+            ));
+        }
+        let result = self.create_reserved(&input, &project, &cwd, git, existing, &config).await;
+        self.create_slots.set(self.create_slots.get() - 1);
+        result
+    }
+
+    async fn create_reserved(self: &Rc<Self>, input: &CreateInput, project: &crate::scope::NormalizedPath, cwd: &crate::scope::NormalizedPath, git: crate::scope::GitRoots, existing: Option<TerminalRow>, config: &crate::config::Config) -> Result<Value, String> {
+        let cols = clamp_dim(input.cols, config.terminal.default_cols, 400, 20);
+        let rows = clamp_dim(input.rows, config.terminal.default_rows, 120, 5);
+        if let Some(existing) = existing.filter(|e| e.status != state::DELETED) {
+            self.shutdown_worker(&existing.id, None).await?;
+            return self.respawn(existing, &cwd.display, input, cols, rows).await;
+        }
+        let id = termbridge_common::paths::random_uuid();
+        let created_at = now_ms() as i64;
+        let started = self
+            .start_worker(SpawnInput { id: id.clone(), generation: 1, cwd: cwd.display.clone(), cols, rows, command: input.command.clone(), keep_awake: input.keep_awake, env: input.env.clone() })
+            .await?;
+        let meta = match started {
+            StartOutcome::Started(meta) => meta,
+            StartOutcome::Failed(error) => return Ok(fail(code::WORKER_UNREACHABLE, &error)),
+        };
+        let row = TerminalRow {
+            id: id.clone(),
+            project_root: project.display.clone(),
+            project_root_key: project.key.clone(),
+            worktree_root: git.worktree_root,
+            git_common_dir: git.git_common_dir,
+            name: input.name.clone(),
+            shell: meta.shell_kind.clone(),
+            cwd: cwd.display.clone(),
+            status: RUNNING.into(),
+            generation: 1,
+            pid: meta.pty_pid.map(|p| p as i64),
+            pid_started_at: meta.pty_started_at.map(|s| s as i64),
+            worker_pid: Some(meta.pid as i64),
+            worker_started_at: meta.started_at.map(|s| s as i64),
+            created_at,
+            last_output_at: None,
+            exit_code: None,
+            exit_signal: None,
+            termination_reason: None,
+            output_complete: None,
+            unpersisted_bytes: None,
+            latest_seq: 0,
+            oldest_seq: 1,
+        };
+        if self.states.mark_created(&row, input.command.as_deref()).is_err() {
+            let _ = self.shutdown_worker(&id, None).await;
+            crate::procs::kill_tree_if_started(Some(meta.pid as i64), meta.started_at.map(|s| s as i64), false).await;
+            if let Some(again) = self.registry.find_by_name(&project.key, &input.name) {
+                if !self.has_live(&again.id) {
+                    self.reconnect(&again).await;
+                }
+                if let Some(reused) = self.reuse_live(&again, input.keep_awake).await {
+                    return Ok(reused);
+                }
+            }
+            return Ok(fail(code::NAME_IN_USE, "A managed terminal with this name already exists"));
+        }
+        self.adopt(id.clone(), 1, &meta).await?;
+        self.audit(input.client_id.as_deref(), Some(&id), "create", None, Some(code::OK));
+        Ok(ok_with(obj! { "terminal" => self.to_summary(&row, true), "reused" => false }, "Terminal created"))
+    }
+
+    async fn respawn(self: &Rc<Self>, existing: TerminalRow, cwd: &str, input: &CreateInput, cols: u64, rows: u64) -> Result<Value, String> {
+        let config = self.config();
+        if let Some(denied) = self.reject_if_shell_disallowed(&config) {
+            return Ok(denied);
+        }
+        let generation = existing.generation + 1;
+        let started = self
+            .start_worker(SpawnInput { id: existing.id.clone(), generation, cwd: cwd.to_string(), cols, rows, command: input.command.clone(), keep_awake: input.keep_awake, env: input.env.clone() })
+            .await?;
+        let meta = match started {
+            StartOutcome::Started(meta) => meta,
+            StartOutcome::Failed(error) => return Ok(fail(code::WORKER_UNREACHABLE, &error)),
+        };
+        let patch = [
+            Col::Text("shell", Some(meta.shell_kind.clone())),
+            Col::Int("pid", meta.pty_pid.map(|p| p as i64)),
+            Col::Int("pid_started_at", meta.pty_started_at.map(|s| s as i64)),
+            Col::Int("worker_pid", Some(meta.pid as i64)),
+            Col::Int("worker_started_at", meta.started_at.map(|s| s as i64)),
+            Col::Text("cwd", Some(cwd.to_string())),
+            Col::Int("exit_code", None),
+            Col::Int("exit_signal", None),
+            Col::Text("termination_reason", None),
+            Col::Int("output_complete", None),
+            Col::Int("unpersisted_bytes", None),
+            Col::Int("latest_seq", Some(0)),
+            Col::Int("oldest_seq", Some(1)),
+        ];
+        let applied = match self.states.mark_respawned(&existing.id, generation, &patch, input.command.as_deref()) {
+            Ok(applied) => applied,
+            Err(error) => {
+                crate::procs::kill_tree_if_started(Some(meta.pid as i64), meta.started_at.map(|s| s as i64), false).await;
+                return Err(error.to_string());
+            }
+        };
+        if !applied {
+            crate::procs::kill_tree_if_started(Some(meta.pid as i64), meta.started_at.map(|s| s as i64), false).await;
+            return Ok(fail(code::NOT_FOUND, "Terminal was deleted while it was being recreated"));
+        }
+        let row = self.registry.get(&existing.id).ok_or("terminal row vanished")?;
+        self.adopt(existing.id.clone(), generation, &meta).await?;
+        self.audit(input.client_id.as_deref(), Some(&existing.id), "respawn", None, Some(code::OK));
+        Ok(ok_with(obj! { "terminal" => self.to_summary(&row, true), "reused" => false }, "Terminal recreated with a new generation"))
+    }
+
+    pub async fn run_command(self: &Rc<Self>, id: &str, generation: u64, project_root: &str, client_id: Option<&str>, run: &Value) -> Value {
+        if let Some(denied) = self.reject_if_out_of_scope(id, Some(project_root)) {
+            return denied;
+        }
+        if let Some(row) = self.registry.get(id) {
+            if !self.has_live(id) {
+                self.reconnect(&row).await;
+            }
+        }
+        let gate = self.assert_write(id, generation, client_id, false);
+        if !is_ok(&gate) {
+            return gate;
+        }
+        let Some(live) = self.live(id) else { return fail(code::WORKER_UNREACHABLE, "Cannot write: worker is not attached") };
+        match live.client.request("run", json!({ "run": run }), 10_000).await {
+            Ok(result) => {
+                let run = result.get("run").filter(|r| !r.is_null()).cloned();
+                if result["ok"] == Value::Bool(true) {
+                    let mut extra = Obj::new();
+                    if let Some(run) = run {
+                        extra.insert("run".into(), run);
+                    }
+                    ok_with(extra, "Command accepted")
+                } else {
+                    let mut extra = Obj::new();
+                    if let Some(run) = run {
+                        extra.insert("run".into(), run);
+                    }
+                    fail_with(&code::or(result["code"].as_str(), code::FEATURE_UNAVAILABLE), result["message"].as_str().unwrap_or("Command runs are unavailable"), extra)
+                }
+            }
+            Err(message) => fail(if message.contains("unknown method") { code::FEATURE_UNAVAILABLE } else { code::INPUT_UNCONFIRMED }, &message),
+        }
+    }
+
+    pub async fn sweep_logs(self: &Rc<Self>) -> disk::SweepResult {
+        self.registry.prune_audit();
+        let config = self.config();
+        let protect = self.owned_log_dirs();
+        let result = disk::sweep_retention(config.retention.max_disk_mb_total * 1024.0 * 1024.0, config.retention.max_age_days * 24.0 * 60.0 * 60.0 * 1000.0, &protect);
+        let mut ids: HashSet<String> = self.registry.all_ids().into_iter().collect();
+        ids.extend(self.spawning.borrow().iter().cloned());
+        disk::sweep_screen_checkpoints(&ids);
+        result
+    }
+}
+
+pub fn base64_decode(text: &str) -> Vec<u8> {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.decode(text.as_bytes()).unwrap_or_default()
+}
+
+/// OutputStore.search over a journal on disk.
+pub fn store_search(store: &Store, query: &str, regex: Option<&Regex>, from_seq: Option<u64>, max_hits: usize) -> Result<Vec<Value>, String> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let hits = store.view().search(query, regex, from_seq, max_hits.clamp(1, termbridge_common::contract::MAX_SEARCH_HITS as usize), deadline)?;
+    Ok(hits.into_iter().map(|hit| Value::Object(obj! { "seq" => hit.seq, "ts" => hit.ts, "text" => hit.text })).collect())
+}
+
+/// claimPasteCommand: the installed shim, or the CLI entry under Node.
+pub fn claim_paste_command(token: &str) -> String {
+    let root = crate::layout::state_root();
+    let shim = root.join("bin").join("termbridge");
+    let quote = |value: &str| -> String {
+        if !value.is_empty() && value.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.:/-".contains(&b)) {
+            value.to_string()
+        } else {
+            termbridge_common::runs::quote_posix(value)
+        }
+    };
+    let parts: Vec<String> = if shim.exists() {
+        vec![shim.display().to_string(), "claim".into(), "--token".into(), token.into()]
+    } else {
+        let repo = crate::daemon::repo_root();
+        let compiled = repo.join("dist/apps/cli/main.js");
+        let node = std::env::var("TERMBRIDGE_NODE").unwrap_or_else(|_| "node".into());
+        if compiled.exists() {
+            vec![node, compiled.display().to_string(), "claim".into(), "--token".into(), token.into()]
+        } else {
+            vec![node, "--import".into(), format!("file://{}", repo.join("node_modules/tsx/dist/loader.mjs").display()), repo.join("apps/cli/main.ts").display().to_string(), "claim".into(), "--token".into(), token.into()]
+        }
+    };
+    let quoted = parts.iter().map(|p| quote(p)).collect::<Vec<_>>().join(" ");
+    match std::env::var("TERMBRIDGE_HOME").ok().filter(|h| !h.is_empty()) {
+        Some(home) => format!("TERMBRIDGE_HOME='{}' {quoted}", home.replace('\'', "'\\''")),
+        None => quoted,
+    }
+}

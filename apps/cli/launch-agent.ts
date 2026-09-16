@@ -1,7 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
 
-import { execFileCaptured, launchAgentLabel, launchAgentLogPath, launchAgentPlistPath, stateRoot } from "../../packages/security/index.js";
+import { execFileCaptured } from "../../packages/platform/index.js";
+import { launchAgentLabel, launchAgentLogPath, launchAgentPlistPath, stateRoot } from "../../packages/state-paths/index.js";
 import { sanitizedLaunchPath } from "./node-path.js";
 
 export function launchAgentPath(): string {

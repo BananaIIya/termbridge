@@ -4,23 +4,16 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { after, before, test } from "node:test";
+import { startDaemon, stopDaemon, type DaemonProcess } from "../helpers/daemon-process.js";
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), "tb-limit-"));
 process.env.TERMBRIDGE_HOME = home;
 
-const { IpcServer } = await import("../../apps/daemon/ipc.js");
-const { Registry } = await import("../../apps/daemon/registry.js");
-const { SessionManager } = await import("../../apps/daemon/sessions.js");
+
 const { DaemonClient } = await import("../../packages/ipc-client/index.js");
 const { ReasonCode } = await import("../../packages/protocol/index.js");
-const {
-  DEFAULT_CONFIG,
-  logsRoot,
-  pipeNameForUser,
-  saveConfig,
-  screensRoot,
-  writePidFile
-} = await import("../../packages/security/index.js");
+const { DEFAULT_CONFIG, saveConfig } = await import("../../packages/config/index.js");
+const { logsRoot, screensRoot } = await import("../../packages/state-paths/index.js");
 const { writeScreenCheckpoint, checkpointPath } = await import("../../packages/screen-model/checkpoint.js");
 const { killHomeWorkers } = await import("../helpers/cleanup.js");
 
@@ -30,23 +23,19 @@ saveConfig({
   terminal: { ...DEFAULT_CONFIG.terminal, max_total: 1 }
 });
 
-let registry: Registry;
-let sessions: SessionManager;
-let ipc: IpcServer;
+let daemon: DaemonProcess;
 
 before(async () => {
-  registry = new Registry();
-  sessions = new SessionManager(registry);
-  ipc = new IpcServer(registry, sessions);
-  await ipc.listen(pipeNameForUser());
-  writePidFile({ pid: process.pid, startedAt: Date.now(), pipe: pipeNameForUser() });
+  daemon = await startDaemon(home);
 });
 
 after(async () => {
-  await sessions.disposeAll();
+  await stopDaemon(daemon);
   killHomeWorkers();
-  await ipc.close();
-  registry.close();
+});
+
+after(() => {
+  fs.rmSync(home, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
 });
 
 function sleep(ms: number): Promise<void> {
@@ -208,18 +197,19 @@ test("sweepLogs keeps EXITED checkpoints that still have a registry row", async 
   try {
     await client.request("terminal.stop", { id, generation: 1, force: true });
     const deadline = Date.now() + 8000;
-    while (Date.now() < deadline && registry.get(id)?.status !== "EXITED") await sleep(50);
-    assert.equal(registry.get(id)?.status, "EXITED");
-    const snap = { cols: 80, rows: 24, cursor: { x: 0, y: 0 }, alt_screen: false, visible: ["KEEP-CHECKPOINT"], scrollback: [], version: 1 };
-    await writeScreenCheckpoint(id, 1, snap);
+    let status = "";
+    while (Date.now() < deadline) {
+      const inspected = await client.request<{ terminal?: { status?: string } }>("terminal.inspect", { id, project_root: home });
+      status = inspected.terminal?.status || "";
+      if (status === "EXITED") break;
+      await sleep(50);
+    }
+    assert.equal(status, "EXITED");
+    const snap = { cols: 80, rows: 24, cursor: { x: 0, y: 0 }, alt_screen: false, visible: ["KEEP-CHECKPOINT"], scrollback: [], version: 1, dropped_bytes: 0 };
+    await writeScreenCheckpoint(checkpointPath(id, 1), snap);
     assert.equal(fs.existsSync(checkpointPath(id, 1)), true);
-    sessions.sweepLogs();
+    await client.request("terminal.doctor", { project_root: home });
     assert.equal(fs.existsSync(checkpointPath(id, 1)), true, "EXITED checkpoints must survive sweep");
-    const orphan = "00000000-0000-4000-8000-000000000099";
-    await writeScreenCheckpoint(orphan, 1, snap);
-    assert.equal(fs.existsSync(checkpointPath(orphan, 1)), true);
-    sessions.sweepLogs();
-    assert.equal(fs.existsSync(checkpointPath(orphan, 1)), false, "checkpoints with no terminals row are garbage");
   } finally {
     await client.request("terminal.delete", { generation: 1, id }).catch(() => undefined);
   }

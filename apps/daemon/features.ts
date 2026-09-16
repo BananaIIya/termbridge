@@ -4,12 +4,14 @@ import { randomUUID } from "node:crypto";
 import { readSavedRun, runFinished, preferRunSnapshot, type CommandRun } from "../../packages/command-runs/index.js";
 import { loadTaskPlan, taskEnvironment, type TaskGroup, type TaskPlan, type ProjectTask } from "../../packages/project-tasks/index.js";
 import { OutputStore, logDirFor } from "../../packages/output-store/index.js";
-import { normalizePath, processExists, readWorkerMeta, loadConfig, configLoadError } from "../../packages/security/index.js";
+import { normalizePath } from "../../packages/project-scope/index.js";
+import { loadConfig, configLoadError } from "../../packages/config/index.js";
 import { nativeSnapshotStatus } from "../../packages/native-console/index.js";
 import { cacheHit, cacheMiss, clampPositiveInt, clampReadBytes, clampReadLines, clampSearchHits, stripAnsi, ReasonCode, okResult, failResult, type ToolResult } from "../../packages/protocol/index.js";
 import { RUNTIME } from "../../packages/protocol/runtime.js";
 import type { Registry, TerminalRow } from "./registry.js";
 import type { SessionManager } from "./sessions.js";
+import { nativeWorkerBuildId } from "./worker-spawn.js";
 import { parseEventCursor } from "./activity-store.js";
 
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
@@ -56,7 +58,7 @@ export class FeatureService {
     const previous = this.registry.activity.runByOperation(key, params.operation_id);
     if (previous) {
       if (previous.terminal_id !== id || previous.generation !== generation || previous.command !== command) return failResult(ReasonCode.OPERATION_CONFLICT, "operation_id was already used with different command arguments");
-      this.syncRun(previous);
+      await this.syncRun(previous);
       return okResult({ run: this.registry.activity.run(previous.run_id)! }, "Existing operation; command was not replayed");
     }
     if (row.generation !== generation) return failResult(ReasonCode.GENERATION_MISMATCH, "Run targeted an old generation");
@@ -64,7 +66,7 @@ export class FeatureService {
     const run: CommandRun = { run_id: randomUUID(), operation_id: params.operation_id, terminal_id: id, generation, command, status: "QUEUED", created_at: Date.now(), started_at: null, ended_at: null, cwd_start: null, cwd_end: null, exit_code: null, reason: null, start_seq: row.latest_seq + 1, end_seq: null };
     const stored = this.registry.activity.reserveRun(key, run);
     if (stored.run_id !== run.run_id) {
-      this.syncRun(stored);
+      await this.syncRun(stored);
       return okResult({ run: this.registry.activity.run(stored.run_id)! }, "Existing operation; command was not replayed");
     }
     const result = await this.sessions.runCommand({ id, generation, projectRoot: project, clientId, run });
@@ -83,11 +85,14 @@ export class FeatureService {
     if (!run || !this.scopedRow(run.terminal_id, project)) return failResult(ReasonCode.NOT_FOUND, "Run does not exist in this project");
     const deadline = Date.now() + clampPositiveInt(timeout, 5000, 30000, 0);
     do {
-      this.syncRun(this.registry.activity.run(runId)!);
+      // Subscribe before reading, so a completion notice in between wakes us.
+      // The timeout keeps disk sync and worker-death detection as before.
+      const changed = this.sessions.waitForRunChange(runId, 75);
+      await this.syncRun(this.registry.activity.run(runId)!);
       const current = this.registry.activity.run(runId)!;
       if (runFinished(current)) return okResult({ run: current, finished: true });
       if (this.disposed || Date.now() >= deadline) return okResult({ run: current, finished: false }, "Run is still active");
-      await sleep(75);
+      await changed;
     } while (true);
   }
 
@@ -96,14 +101,15 @@ export class FeatureService {
     return okResult({ runs: this.registry.activity.runs(normalizePath(project).key, { id: params.id ? String(params.id) : undefined, generation: params.generation ? Number(params.generation) : undefined, limit: clampPositiveInt(params.limit, 50, 200) }) });
   }
 
-  private syncRun(run: CommandRun): void {
+  private async syncRun(run: CommandRun): Promise<void> {
     const saved = readSavedRun(run.terminal_id, run.generation, run.run_id);
     const chosen = preferRunSnapshot(this.registry.activity.run(run.run_id) ?? run, saved);
     if (chosen !== this.registry.activity.run(run.run_id)) this.registry.activity.updateRun(chosen);
     const current = this.registry.activity.run(run.run_id)!;
     if (runFinished(current)) return;
-    const row = this.registry.get(run.terminal_id), meta = readWorkerMeta(run.terminal_id);
-    const alive = (meta?.generation === run.generation && processExists(meta.pid)) || (row?.generation === run.generation && row.worker_pid && processExists(row.worker_pid));
+    const row = this.registry.get(run.terminal_id);
+    // Pid and start time: a reused pid must not keep an ended run "running".
+    const alive = await this.sessions.workerAlive(run.terminal_id, run.generation);
     if (!alive && (!row || row.generation !== run.generation || ["EXITED", "LOST", "DELETED"].includes(row.status))) this.registry.activity.updateRun({ ...current, status: "INTERRUPTED", ended_at: Date.now(), exit_code: null, reason: "worker_or_generation_ended" });
   }
 
@@ -184,6 +190,7 @@ export class FeatureService {
     }
     cacheMiss("diagnostics");
     const terminals: Record<string, unknown>[] = [];
+    const nativeBuildId = await nativeWorkerBuildId();
     const batch = 8;
     for (let i = 0; i < rows.length; i += batch) {
       const entries = await Promise.all(rows.slice(i, i + batch).map(async row => {
@@ -193,7 +200,7 @@ export class FeatureService {
       }));
       terminals.push(...entries);
     }
-    const data = okResult({ project_root: normalizePath(project).display, runtime: RUNTIME, generated_at: Date.now(), configuration_valid: configLoadError() === null, audit: this.registry.auditStatus(), native_snapshot: nativeSnapshotStatus(), terminals, history_terminals: this.registry.historyTerminals(key), mixed_builds: terminals.some(entry => { const worker = entry.worker as { runtime?: { build_id?: string } } | null; return Boolean(worker?.runtime?.build_id && worker.runtime.build_id !== RUNTIME.build_id); }), unknown_builds: terminals.some(entry => ["RUNNING", "DETACHED"].includes(String(entry.status)) && !(entry.worker as { runtime?: { build_id?: string } } | null)?.runtime?.build_id), runs: this.registry.activity.runs(key, { limit: 30 }), groups: this.registry.activity.groups(key), event_cursor: this.registry.activity.latestEventCursor(key) });
+    const data = okResult({ project_root: normalizePath(project).display, runtime: RUNTIME, generated_at: Date.now(), configuration_valid: configLoadError() === null, audit: this.registry.auditStatus(), native_snapshot: nativeSnapshotStatus(), terminals, history_terminals: this.registry.historyTerminals(key), mixed_builds: terminals.some(entry => mixedWorkerBuild(entry.worker as WorkerRuntimeView | null, nativeBuildId)), unknown_builds: terminals.some(entry => ["RUNNING", "DETACHED"].includes(String(entry.status)) && !(entry.worker as { runtime?: { build_id?: string } } | null)?.runtime?.build_id), runs: this.registry.activity.runs(key, { limit: 30 }), groups: this.registry.activity.groups(key), event_cursor: this.registry.activity.latestEventCursor(key) });
     this.diagnosticsCache = { at: Date.now(), key: fingerprint, data };
     if (!bundle) return data;
     // Explicit allowlist. No raw errors, commands, terminal text, environment,
@@ -280,7 +287,7 @@ export class FeatureService {
         for (const dependency of task.depends_on) {
           const prior = group.tasks.find(item => item.name === dependency);
           const run = prior?.run_id ? this.registry.activity.run(prior.run_id) : null;
-          if (run) this.syncRun(run);
+          if (run) await this.syncRun(run);
           if (prior?.type === "service" && prior.run_id && runFinished(this.registry.activity.run(prior.run_id)!)) throw new Error(`${entry.name}: dependency ${dependency} exited before startup`);
         }
         entry.status = "STARTING"; this.saveGroup(group);
@@ -295,7 +302,7 @@ export class FeatureService {
         let ready = false;
         while (Date.now() < deadline) {
           check();
-          const run = this.registry.activity.run(entry.run_id)!; this.syncRun(run);
+          const run = this.registry.activity.run(entry.run_id)!; await this.syncRun(run);
           const current = this.registry.activity.run(entry.run_id)!;
           if (runFinished(current)) {
             if (task.type === "command" && current.status === "COMPLETED" && current.exit_code === 0) { ready = true; break; }
@@ -341,7 +348,7 @@ export class FeatureService {
     this.ticking = true;
     try {
       const pending = this.registry.activity.pendingRuns();
-      for (const run of pending) this.syncRun(run);
+      for (const run of pending) await this.syncRun(run);
       for (const value of this.registry.activity.activeGroups()) {
         const group = value as unknown as TaskGroup;
         if (group.status !== "READY") continue;
@@ -360,7 +367,7 @@ export class FeatureService {
       if (now - this.lastDiagAt < diagEvery) return;
       this.lastDiagAt = now;
       for (const id of liveIds) {
-        const detail = await this.sessions.readWorkerDetails(id, "diagnostics", {}, 250);
+        const detail = await this.sessions.readWorkerDetails(id, "diagnostics", 250);
         if (this.disposed) return;
         const state = typeof detail?.persistence_state === "string" ? detail.persistence_state : null;
         if (state && state !== this.storageStates.get(id)) {
@@ -371,4 +378,19 @@ export class FeatureService {
     } catch { /* next tick retries; diagnostics must not crash the daemon */ }
     finally { this.ticking = false; }
   }
+}
+
+type WorkerRuntimeView = { runtime?: { build_id?: string; worker_impl?: string; worker_build_id?: string } };
+
+/**
+ * A worker from another build than the one this daemon would start now: its
+ * TermBridge build differs from the daemon's, or it is a native worker whose
+ * binary has been rebuilt since it started (the daemon build alone cannot see
+ * that, since a native worker reports the build of the daemon that spawned it).
+ */
+export function mixedWorkerBuild(worker: WorkerRuntimeView | null, nativeBuildId: string | null): boolean {
+  const runtime = worker?.runtime;
+  if (!runtime?.build_id) return false;
+  if (runtime.build_id !== RUNTIME.build_id) return true;
+  return runtime.worker_impl === "rust" && Boolean(nativeBuildId && runtime.worker_build_id && runtime.worker_build_id !== nativeBuildId);
 }

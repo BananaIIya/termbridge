@@ -17,7 +17,10 @@ const { SessionManager } = await import("../../apps/daemon/sessions.js");
 const { IpcServer } = await import("../../apps/daemon/ipc.js");
 const { IpcSession } = await import("../../packages/ipc-client/index.js");
 const { FrameParser, encodeFrame } = await import("../../packages/protocol/index.js");
-const { processExists, readWorkerMeta, removeWorkerMeta, writeWorkerMeta, pipeNameForUser, writePidFile } = await import("../../packages/security/index.js");
+const { processExists } = await import("../../packages/process-control/index.js");
+const { readWorkerMeta, removeWorkerMeta, writeWorkerMeta } = await import("../../packages/worker-meta/index.js");
+const { pipeNameForUser } = await import("../../packages/state-paths/index.js");
+const { writePidFile } = await import("../../packages/fs-safe/index.js");
 const { processStartTime } = await import("../../packages/process-control/index.js");
 const { readTerminalExit } = await import("../../packages/output-store/exit.js");
 const cleanups: Array<() => void | Promise<void>> = [];
@@ -42,7 +45,7 @@ test("startup preserves a stalled worker and readopts the same generation", { sk
   assert.equal(created.ok, true);
   const id = created.terminal!.id, meta = readWorkerMeta(id)!;
   sessions.disconnectAll();
-  clearInterval((sessions as any).heartbeat);
+  clearInterval(sessions.workers.heartbeat);
   process.kill(meta.pid, "SIGSTOP");
   try {
     assert.equal(await sessions.recover(), 0);
@@ -86,14 +89,14 @@ for (const failPing of [1, 2]) test(`failed adoption ping ${failPing} releases e
         pings++;
         socket.write(encodeFrame(pings === failPing
           ? { jsonrpc: "2.0", id: req.id, error: { code: -32603, message: "handshake failed" } }
-          : { jsonrpc: "2.0", id: req.id, result: { pid: 99999999, generation: 1 } }));
+          : { jsonrpc: "2.0", id: req.id, result: { ok: true, pid: 99999999, worker_started_at: null, generation: 1, durable_seq: 0, keep_awake: false, command_runs: true, degraded: false, exited: null } }));
       }
     });
   });
   cleanups.push(async () => { for (const socket of sockets) socket.destroy(); await new Promise<void>(resolve => server.close(() => resolve())); });
   await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(pipe, resolve); });
   for (let i = 0; i < 3; i++) {
-    await assert.rejects((sessions as any).adoptWorker({ id: "fake", generation: 1 }, pipe, 99999999, "utf-8", "zsh"), /handshake failed/);
+    await assert.rejects(sessions.workers.adopt({ id: "fake", generation: 1 }, { pipe, pid: 99999999, encoding: "utf-8", shellKind: "zsh", startedAt: null }), /handshake failed/);
     await until(() => sockets.size === 0, "failed handshake socket must close");
     assert.equal(sessions.liveIds().length, 0);
   }
@@ -122,7 +125,7 @@ test("a shell that exits while the daemon is disconnected recovers its final res
   const id = result.terminal!.id, meta = readWorkerMeta(id)!;
   const { WorkerClient } = await import("../../apps/daemon/worker-client.js");
   const worker = new WorkerClient(meta.pipe);
-  sessions.disconnectAll(); clearInterval((sessions as any).heartbeat);
+  sessions.disconnectAll(); clearInterval(sessions.workers.heartbeat);
   try { await worker.request("send", { text: "exit 7", submit: true }); } finally { worker.close(); }
   await until(() => !processExists(meta.pid), "worker must finish");
   await sessions.recover();
@@ -136,11 +139,15 @@ test("a successful shell exit reports incomplete output when its journal cannot 
   const preload = pathToFileURL(path.resolve("tests/fixtures/fail-worker-journal.mjs")).href;
   let created;
   try {
+    // The Node preload faults the TypeScript worker; the native worker reads
+    // the equivalent test-only switch. Each ignores the other's.
     process.env.NODE_OPTIONS = `${oldOptions ?? ""} --import=${preload}`;
+    process.env.TERMBRIDGE_TEST_FAIL_JOURNAL_OPEN = "1";
     created = await sessions.create({ name: "storage-full", projectRoot: home });
   } finally {
     if (oldOptions === undefined) delete process.env.NODE_OPTIONS;
     else process.env.NODE_OPTIONS = oldOptions;
+    delete process.env.TERMBRIDGE_TEST_FAIL_JOURNAL_OPEN;
   }
   assert.equal(created.ok, true);
   const id = created.terminal!.id;
@@ -199,7 +206,7 @@ test("rejected notification input reports the lease conflict and never reaches t
   let rejected: any;
   b.onNotification = note => { if (note.method === "terminal.input_rejected") rejected = note.params; };
   let forwarded = 0;
-  const worker = (sessions as any).live.get(id).worker, notify = worker.notify.bind(worker);
+  const worker = (sessions.workers.live.get(id) as any).worker, notify = worker.notify.bind(worker);
   worker.notify = (method: string, params: unknown) => { if (method === "send") forwarded++; notify(method, params); };
   b.notify("terminal.send", { ...common, text: "must-not-run\r" });
   await until(() => Boolean(rejected), "input rejection must be visible");

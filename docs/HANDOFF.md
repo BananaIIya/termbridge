@@ -21,7 +21,7 @@ node dist/apps/cli/main.js doctor --project .
 
 ## 配置项（`TERMBRIDGE_HOME/config.json`）
 
-未写文件时用内置默认。热更新：`max_total` / `allowed_shells` / `allowed_roots` / retention 配额在 2s mtime 缓存后生效。活 worker 的日志配额在下一次 prune（写入后或 60s）重读。
+未写文件时用内置默认。热更新：`max_total` / `allowed_shells` / `allowed_roots` / retention 配额在 2s mtime 缓存后生效。worker 不读 `config.json`：启动配置由 daemon 写进 boot 文件，活 worker 的日志配额由 daemon 心跳（3s）以 `config.update` 下发，下一次 prune 生效；没有 daemon 连接的孤儿 worker 不会收到更新。见 [WORKER_PROTOCOL.md](WORKER_PROTOCOL.md)。
 
 | 键 | 默认 | 含义 |
 |---|---|---|
@@ -37,13 +37,14 @@ node dist/apps/cli/main.js doctor --project .
 | `terminal.scrollback_lines` | 1000 | 屏幕模型滚动区 |
 | `terminal.checkpoint_interval_ms` | 2000 | 屏幕检查点最短间隔 |
 
-环境变量：`TERMBRIDGE_HOME`、`TERMBRIDGE_SHELL`、`TERMBRIDGE_ZDOTDIR`、`TERMBRIDGE_DISABLE_NATIVE`、`TERMBRIDGE_KEEP_AWAKE`、`TERMBRIDGE_CODEX_BIN`。安装进 LaunchAgent 的环境以 **install 当时** 为准。
+环境变量：`TERMBRIDGE_HOME`、`TERMBRIDGE_SHELL`、`TERMBRIDGE_ZDOTDIR`、`TERMBRIDGE_DISABLE_NATIVE`、`TERMBRIDGE_KEEP_AWAKE`、`TERMBRIDGE_CODEX_BIN`、`TERMBRIDGE_DAEMON_BIN`（强制指定 daemon 可执行文件）、`TERMBRIDGE_DAEMON_IMPL=typescript`（回退 Node daemon）、`TERMBRIDGE_WORKER_BIN`。安装进 LaunchAgent 的环境以 **install 当时** 为准。默认实现是 Rust；`termbridge doctor` 的 `daemon_impl` / `worker_impl` 用于确认当前跑的是哪一套。
 
 ## 部署 / 更新 / 回退
 
-- **部署：** `npm ci && npm run build && node dist/apps/cli/main.js install`。install 会备份它将改写的用户文件到 `install-backups/`。
-- **更新：** 再 build + install。daemon 随 LaunchAgent 拉起新 `dist`；**已经在跑的 worker 不会换代码**，要对着那些终端 `stop --force` 再 create。
-- **回退：** 检出旧 tree，再 `npm ci && npm run build && install`。不要只换 daemon 而留下新协议的 worker。`uninstall` 可还原 install 改过且用户未再编辑的文件。失败的 install 会从 `install-backups/` 把字节和权限写回。
+- **部署：** `npm ci && npm run build && node dist/apps/cli/main.js install`。`build` 会编译 Rust 并把 `termbridged` / `termbridge-worker` 放到 `dist/native/`，install 再复制进 `$TERMBRIDGE_HOME/libexec/`。install 会备份它将改写的用户文件到 `install-backups/`。
+- **更新：** 再 build + install。LaunchAgent 执行的是 `libexec/termbridged`；**已经在跑的 worker 不会换代码**，要对着那些终端 `stop --force` 再 create。
+- **回退实现：** `TERMBRIDGE_DAEMON_IMPL=typescript node dist/apps/cli/main.js install` 把 wrapper 改回 Node。两套共享同一状态树，运行中的 worker 会被重新接管。
+- **回退版本：** 检出旧 tree，再 `npm ci && npm run build && install`。不要只换 daemon 而留下新协议的 worker。`uninstall` 可还原 install 改过且用户未再编辑的文件。失败的 install 会从 `install-backups/` 把字节和权限写回。
 - **不要** `launchctl unload` 生产 label 来测隔离实例。
 
 ## 备份与恢复
@@ -56,14 +57,14 @@ node dist/apps/cli/main.js doctor --project .
 
 ## 已知限制
 
-- 单机、单用户、Node 每终端一个进程。默认 24 终端大约 **~75MB RSS × N** 的 worker 内存。
+- 单机、单用户。默认 Rust daemon ~5MB，每终端一个 Rust worker（约数 MB RSS）。回退 TypeScript 时仍是 Node 每终端一个进程，默认 24 终端大约 **~75MB RSS × N**。
 - 每条 IPC 连接最多 **32** 个 in-flight；超额 `RESOURCE_EXHAUSTED`，不排队。多客户端可叠加。
 - 超过 `max_total` → `TERMINAL_LIMIT`。`daemon stop` **不杀 worker**，再 start 会 re-adopt，仍占名额。若 **60s** 内没有 daemon 再连上（`TERMBRIDGE_WORKER_ORPHAN_MS`），Worker 会自己停 PTY 并退出，避免 PPID=1 的 ~70MB 孤儿；数秒级重启不受影响。
 - 活日志由该 worker 按 `max_disk_mb_total/max_total` 回收；daemon sweep 不删活目录。
 - 磁盘/句柄耗尽应报 `RESOURCE_EXHAUSTED` 或 `command_integration.last_error`，已有 tblog 应保留。
 - Worker 收到 **SIGTERM** 会先把内存里未落盘的输出刷完再退，写 `exit.json`，registry 记 **EXITED**（`termination_reason=shutdown`），**不是 LOST**。模拟崩溃或强杀请用 **SIGKILL**（handler 跑不到）。依赖「对 worker 发 SIGTERM = 崩溃/LOST」的脚本和运维习惯要改。`killProcessTree` 仍是先 SIGTERM 再 SIGKILL，那是停进程组，不是崩溃语义。
 - Mac 不捕获 Codex 原生标签屏幕。`keep_awake` 只挡空闲睡眠，不挡合盖。
-- IPC `PROTOCOL_VERSION = 1`；advertised ≠ 1 会 `PROTOCOL_MISMATCH`。
+- IPC `PROTOCOL_VERSION = 1`；advertised ≠ 1 会 `PROTOCOL_MISMATCH`。daemon ↔ worker 另有 `WORKER_PROTOCOL_VERSION = 2`：升级前就在跑的版本 1 worker 仍可接管；比 daemon 新的 worker 拒绝接管（回退 daemon 时先停掉那些终端）。
 - 写租约 15s；冲突 `CONTROL_CONFLICT`。
 
 故障码与日志位置见 [TROUBLESHOOTING.md](TROUBLESHOOTING.md)。安全边界见 [SECURITY.md](SECURITY.md)。

@@ -12,7 +12,10 @@ process.env.TERMBRIDGE_HOME = home;
 const { IpcServer } = await import("../../apps/daemon/ipc.js");
 const { Registry } = await import("../../apps/daemon/registry.js");
 const { SessionManager } = await import("../../apps/daemon/sessions.js");
-const { pipeNameForUser, processExists, readWorkerMeta, writePidFile } = await import("../../packages/security/index.js");
+const { pipeNameForUser } = await import("../../packages/state-paths/index.js");
+const { processExists } = await import("../../packages/process-control/index.js");
+const { readWorkerMeta } = await import("../../packages/worker-meta/index.js");
+const { writePidFile } = await import("../../packages/fs-safe/index.js");
 const { DaemonClient } = await import("../../packages/ipc-client/index.js");
 const { killHomeWorkers } = await import("../helpers/cleanup.js");
 
@@ -67,7 +70,7 @@ test("severing the worker pipe must not kill a live terminal", async () => {
   const metaBefore = readWorkerMeta(id)!;
   assert.ok(processExists(metaBefore.ptyPid!), "PTY must be alive before the pipe drop");
 
-  const internals = sessions as unknown as {
+  const internals = sessions.workers as unknown as {
     live: Map<string, { worker: { socket: net.Socket | null } }>;
   };
   const socket = internals.live.get(id)?.worker.socket;

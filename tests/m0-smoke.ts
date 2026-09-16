@@ -5,8 +5,9 @@ import os from "node:os";
 import path from "node:path";
 
 import { DaemonClient, startDaemonDetached } from "../packages/ipc-client/index.js";
-import { independenceReport } from "../apps/daemon/process-tree.js";
-import { processExists, readPidFile } from "../packages/security/index.js";
+import { independenceReport } from "../packages/process-control/ancestry.js";
+import { processExists } from "../packages/process-control/index.js";
+import { readPidFile } from "../packages/fs-safe/index.js";
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), "termbridge-m0-"));
 process.env.TERMBRIDGE_HOME = home;
@@ -21,7 +22,7 @@ async function main(): Promise<void> {
   const pid = health.pid;
   assert.ok(pid && processExists(pid), "daemon pid must be alive");
 
-  const report = independenceReport(pid);
+  const report = await independenceReport(pid);
   if (!report.independent) {
     console.error("independence warning:", report.reason);
   }

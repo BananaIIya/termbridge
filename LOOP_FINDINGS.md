@@ -1873,4 +1873,678 @@ live lock+sigterm          OK  7 pass / 0 fail
 
 生产 pid **1107 / 1577 / 1645** 全程存活；plist hash 未变。未提交。
 
+---
+
+# LOOP_FINDINGS — Ctrl+C 压测中途锁定（定义 / 孤儿失败 / job_survived）
+
+压测继续串行跑，**这里先把三条定死**。写本段时：`summary.jsonl` **11** 行（i=1…11），zsh Ctrl+C **11 pass / 0 fail**，`firedWorker=0`，`firedForced=11`，`expiredWorker=0`。生产 pid 1107/1577/1645 仍在。未提交。
+
+## 判定（Ctrl+C 修复）
+
+**不许宣称修好。** 11 轮全套集成下，真实负载路径 `firedWorker=0` 且 zsh 用例 0 失败，属于给定标准里「deferred_fired 零命中（worker 路径）却也 0 失败」：竞态没被压出来，统计上不能证明 b9f554c 的 deferred interrupt 在原故障路径上生效过。
+
+## (1) firedWorker vs firedForced 定义（必须分开算）
+
+计数脚本：`review-artifacts/ctrlc-stress/run-full-suite-loop.mts` 的 `countDiag()`。只读 `review-artifacts/ctrlc-stress/diagnostics.jsonl`（压测轮次）。**不算** `diagnostics-posix-file-only.jsonl`。
+
+| 计数 | 判定 | 代码路径 |
+|---|---|---|
+| **firedForced** | `outcome=deferred_fired` 且 **没有** `worker_id` | `tests/integration/posix-terminal.test.ts` 用例 `"a soft stop still interrupts a job that takes the terminal after the byte is written"`：`printf` 一出现就 `SIGSTOP` 冻住 shell 进程组，此时 `foreground===own`，`sendCtrlC(pty, startedAt)` **不带** `InterruptContext`。gate 拒绝后 `watchForForegroundHandoff` 等 `SIGCONT`，作业 `tcsetpgrp` 后补 SIGINT。`how` 仍是 `"handoff"`，因为监视器看到的是「冻住时 own==fg，解冻后 fg 变了」——**人造交接，不是负载下自然发生的 fork/tcsetpgrp**。每套集成恰好 1 次，`firedForcedDelta=1`。 |
+| **firedWorker** | `outcome=deferred_fired` 且 **有** `worker_id` | worker `stop` RPC：`apps/worker/main.ts` 调 `sendCtrlC(..., () => ({ worker_id, generation, run_id, run_status }))`。这才是原故障路径：`posix-terminal` 的 `"/bin/zsh: UTF-8, … Ctrl+C …"` 用 `inspect` 看到 `busy-started` 后 `stop {force:false}`，zsh 可能还没 `tcsetpgrp`。 |
+| **expiredWorker** | `outcome=deferred_expired` 且有 `worker_id` | 同上 stop RPC，500ms 窗口内作业没接管前台。 |
+
+`how="handoff"` **不能**用来区分自然/人造。SIGSTOP 用例解冻后也是 `how=handoff`。唯一稳定的分界是 **`worker_id` 在不在**。
+
+### 压测轮次里的 deferred_fired（diagnostics.jsonl，11 轮）
+
+11 条，**全部**无 `worker_id`，`how=handoff`，`before.foreground===own`，`after.foreground===own+7` 左右，`waited_ms` ∈ {34,35,36,38}。每轮 1 条，与 SIGSTOP 用例 1:1。**firedWorker=0。**
+
+`waited_ms≈34` 不是 zsh fork→tcsetpgrp 的固有延迟。`HANDOFF_POLL_MS=25`，监视器 `setTimeout(poll, 25)` 后第一次 `ps`。隔离探针（`handoff-probe.json`，非全套负载）：
+
+- 自然路径：`onData(busy-started)` 后第一次 `ps`，**30/30 已经 foreground≠own**（记 0ms）
+- 立刻 `sendCtrlC`：**30/30 直接 SIGINT**（gate 接受，`refused=0`）
+- 同样 SIGSTOP 人造路径：`waited_ms` 15 次 raw `[31,30,31,32,32,33,32,32,29,30,31,32,32,32,32]`，mean 31.4
+- 空闲 `ps` 成本 p50=1.1ms
+
+所以 34–38ms = 25ms poll + 负载下偏慢的 `ps`，是 **SIGSTOP 用例第一次 poll 的观测粒度**。不能据此说「每次软停刚启动的作业都要等 34ms」，也不能说「3.4% 是字节落在 34ms 窗口坏侧的概率」。那条推论 **不成立**。
+
+### 单独文件 `diagnostics-posix-file-only.jsonl`（不是压测轮次）
+
+这是压测循环启动前，**单独跑 posix-terminal.test.ts** 留下的。禁止和 200 轮计数混在一起充数。
+
+- 1 条 `deferred_fired`：`waited_ms=34`，`how=handoff`，无 `worker_id`，shell 69573→69580。还是上面那个 SIGSTOP 用例。
+- 2 条 `job_survived`：见 (3)，zsh/bash UTF-8 用例，不是原故障。
+
+## (2) 第 2 轮孤儿用例红了 — 产品问题，不是把等待加长
+
+`summary i=2` `exit=1`。TAP：`tests/integration/worker-orphan.test.ts:24`  
+`✖ a worker with no daemon reconnect exits after the orphan grace and reaps its PTY (43379.606042ms)`  
+`AssertionError: worker must self-exit once the orphan grace elapses`（`true !== false`，`processExists(meta.pid)` 仍为 true）。完整 TAP：`review-artifacts/ctrlc-stress/FAIL-orphan-suite-002.log`。
+
+用例本身（**未改断言、未加超时、未缩规模**）：
+
+- `TERMBRIDGE_WORKER_ORPHAN_MS=1500`（文件顶设置，`spawnWorkerProcess` 经 `...process.env` 传给 worker）
+- 断连后 sleep 400ms，断言仍活着（grace 内）
+- 再 **墙钟 8000ms** 内等 worker 退出
+- 测试 `{ timeout: 20000 }`
+
+实测对照（同一全套负载，不是单文件）：
+
+| 轮次 | 该用例结果 | 耗时 |
+|---|---|---|
+| 1, 3–11 | pass | **3608–3641ms**（11 轮里 10 次，几乎一条直线） |
+| 2 | fail，pid 仍在 | **43379ms** |
+
+通过时 3.6s 已经包含 spawn+connect+400ms+grace 1.5s+tick≤375ms+收尸。**8000ms 等待不是太紧**：负载下 10/11 次在 ~1.9s 内自己退了。失败那次是 8s 墙钟走完进程还在。禁止用加大超时弄绿。
+
+43s 墙钟（超过用例声明的 20s timeout）说明 runner 没在 20s 切死，但失败点仍是第 43 行断言，不是 timeout 信息。多出来的时间可能含 `waitForWorker(15000)` 在负载下重试握手；**就算握手慢，8s 轮询结束时进程仍在，grace 没有兑现。**
+
+产品侧已改（`apps/worker/main.ts`，后续压测轮次会吃到源码 worker）：
+
+- `orphan_watch` 诊断：`armed`（带 `grace_ms`/`tick_ms`，用来核对是 1500 还是掉回默认 60000）、真正放弃时的 `orphan_timeout`/`home_gone`、以及 `idle≥grace` 但仍 `clients.size>0` 的 `blocked_by_clients`
+- 每次 tick `pruneClientSockets()`：丢掉 `destroyed` / `!readable` 的死连接（原先 `clients.size>0` 直接 return，死套接字会让 60s/1.5s grace **永远不触发**）
+- `end` 与 `close` 都从 `clients` 里删
+- 孤儿定时器 **不再 `unref()`**（这是收尸安全定时器，不该被安静事件循环往后推）
+
+**没有**改测试超时或断言。第 2 轮现场的 tmp HOME 已随用例 `after()` 删掉，当时没有 `orphan_watch` 行；修好后的轮次若再红，jsonl 里应有 `blocked_by_clients` 或 `grace_ms`。
+
+## (3) job_survived — 全部是 posix zsh/bash UTF-8 用例收尾，不是原故障
+
+`beginSoftStopRecord`（`SOFT_STOP_SETTLE_MS=1200`）在软停时采样。分类：`hadJob && !(after.fg===own && children==0)` → `job_survived`。
+
+压测 `diagnostics.jsonl` 里 **每轮恰好 2 条**（你看到的 6 次 = 前 3 轮 × 2）。写本段时已有 20+ 条，形态同一套：
+
+| 字段 | 每一条都是 |
+|---|---|
+| 归属用例 | `posix-terminal.test.ts`：`/bin/zsh: UTF-8, … Ctrl+C …` 和 `/bin/bash: …` 各一条，两条间隔 ~2s |
+| `deferred` | **false**（gate 当时看到作业已在前台，直接 SIGINT，**不是**原竞态） |
+| `signalled` | **true**（SIGINT 已打到前台组） |
+| `before` | `foreground≠own`，`children=1`（`sleep 60` 已接管） |
+| `after` | `children=0`（作业已死），`foreground=100000` |
+| 紧接着 | 同 `id` 的 `worker_exit outcome=force_stop`，**+3–5ms**，`exit_signal=9` |
+
+Darwin `ps` 的 `tpgid=100000` 是没有前台进程组（`NO_PGID`）。软停已经把 `sleep 60` 杀掉，用例随即 `stop {force:true}` 拆掉 worker；1200ms settle 打在拆 tty 的瞬间，shell 还没（也不会再）`tcsetpgrp` 自己，分类器看到 `fg≠own` 就标了 `job_survived`。
+
+原故障是：作业 **还活着**、`deferred=true`、`signalled=false`、提示符不回来、尾部停在 `^C`。这里相反：作业已死、信号已送、用例 TAP 是 pass。
+
+**6/6（以及之后每一对）都是良性误分类**，不是原故障复现。没有非良性样本，所以没有「后半段 ISIG 关闭」那种现场可抓。分类器未在本轮压测中改，避免前后计数口径混掉。
+
+`diagnostics-posix-file-only.jsonl` 的 2 条 `job_survived` 是同构（zsh id `8becb34b` / bash id `b4fee646`，各自 +4ms `force_stop`），同样不算压测轮次。
+
+## 200 轮怎么跑、耗时怎么处理
+
+**不并行、不改成子集。** 原 flake 只在整套集成负载下出现；并行第二份全套会改变负载，也有碰生产 daemon 的风险。
+
+| 项 | 值 |
+|---|---|
+| 命令 | 串行 `for i in 1..200: npm run test:integration`（`tsx --test --test-concurrency=1 tests/integration/*.test.ts`） |
+| 环境 | `TERMBRIDGE_DIAGNOSTICS_FILE=review-artifacts/ctrlc-stress/diagnostics.jsonl`，`TERMBRIDGE_DIAGNOSTICS=1`。各测试文件自己设隔离 `TERMBRIDGE_HOME`。 |
+| 每轮 | ~189–192s 通过；第 2 轮 228s（孤儿失败） |
+| 前 11 轮 | 23:48:45Z → 00:25:15Z ≈ **3.3 min/轮** |
+| 200 轮预估 | **~11.0 h**（200×198s），不是「200 次单测」 |
+| 10h 包装上限 | 第一圈循环约在 09:48Z 被杀（~173 轮）。`ctrlc_stress_continue.sh` 等 pid 72550 退出后 **不截断 jsonl**，从 `lastCompleted()+1` 续跑到 200。 |
+| `summary.jsonl` 曾为 0 行 | 启动时 `: > summary.jsonl` 清空；`started.json` 立刻写入 `target=200`；**第一行要等第 1 轮 ~190s 跑完才 append**。那是空窗，不是没跑。 |
+
+官方 `npm run test:integration` 在 200 轮进行中 **不再另开一套**（会抢负载）。产品改动后的 `npm run build` + `npm test` 另跑；全套集成以本压测为准，压测结束后再单独跑一次官方集成。
+
+---
+
+# LOOP_FINDINGS — gate 拒绝矛盾：四格数字与原 3.4% 机制
+
+用户已接受前三条（34ms 是 poll 下限；`job_survived` 是 NO_PGID 假阳性；串行全套 ETA 11h）。本段回答「若自然下 gate 从不拒绝，原推断链第 2、3 步还成不成立」。**在这条矛盾解开之前，不对 Ctrl+C 是否修好下最终结论。** 写本段时压测 14/200，`firedWorker=0`，zsh 0 失败。
+
+## 四格：gate 拒绝率（`deferred=true` = `interruptForegroundGroup` 看到 foreground===own）
+
+「空载」= 独立 worker、独立 `TERMBRIDGE_HOME`（`measure-gate-refusal.mts`，N=30）。当时机器上 200 轮循环仍在跑，但探针不在那 95 个测试进程里。「整套负载」= 从压测 `diagnostics.jsonl` 里、真正发生在 `npm run test:integration` 进程内的 `soft_stop`（写本段时 14 轮）。
+
+| 路径 | 空载（隔离 worker） | 整套负载（套件内 jsonl） |
+|---|---|---|
+| **裸 send**：`printf busy-started; sleep 60`，**等到 inspect 看到 marker 再 stop**（原 flake 用例同款） | **0/30**（0%）全部 `interrupted` | **0/28**（0%）`run=null`；分类器修好前 26 条被标 `job_survived`，修好后 2 条 `no_foreground_group`；**deferred 全是 false** |
+| **tracked run**：`run sleep 60` 返回后 **立刻 stop**（QUEUED，wrapper 刚写入 PTY） | **24/30**（80%）`deferred=true` + `shell_idle`；另外 6/30 wrapper 已接管 → `interrupted` | **4/4**（100%）`deferred=true`，`before.fg===own`、`children:0`，`QUEUED→INTERRUPTED`，settle 时 worker 已被用例拆掉 → `shell_gone` |
+
+补充（不是四格里的，但避免把「tracked」混成一种）：tracked **等到 RUNNING 再 stop** — 空载 **0/30**，整套负载 **0/26**。一旦作业真在跑，gate 拒绝率和裸 send 一样是 0。
+
+先前 30/30「printf 字节到 Node 时已经在前台」是 **PTY onData + 直接 sendCtrlC**，不是 worker inspect。worker 路径的裸 send 同样 0/30，结论不变。
+
+## 矛盾怎么解
+
+两条观察都对，测的不是同一条路。
+
+1. **「自然下从不拒绝」** 指的是 **裸 send、等到输出再停**。空载 0/30，整套 0/28。原 flake 用例正是这条。推断链第 2、3 步（作业未进前台 → gate 拒绝 → 回退写 `\x03`）在这条路上 **本轮一次都没发生**。
+2. **你抓到的 `deferred=true`、children:0、fg===own** 是 **tracked QUEUED 立刻停**。`CommandRunner.submit()` 把 wrapper `source` 进 PTY 后立刻返回，status 仍是 QUEUED，要等 `.start` marker 才变 RUNNING。此时 shell 还占着 tty、没有 job 子进程，gate **按设计必须拒绝**。空载 80%，套件里的 `soft stop on a queued run` 4/4。这不是 printf→tcsetpgrp 竞态。
+
+本轮 jsonl 里对应记录是 `outcome=shell_gone`、`QUEUED→INTERRUPTED`，不是 `shell_idle` / `QUEUED→QUEUED`。差别：settle 1200ms 时用例已经 `dispose` worker（所以 `after` 全 null → `shell_gone`）；`noteSoftStop` 会把停在 QUEUED 的 run 收成 INTERRUPTED（方向 7–10 修过的泄漏）。空载探针里同一条路 settle 时 worker 还活着，就是 **`shell_idle` + `deferred=true`**，和你描述的现场同构。更早的 `QUEUED→QUEUED` 是 `noteSoftStop` 修好之前的状态。
+
+## 那原始 2/58≈3.4% 到底是什么？
+
+正面说：**本轮证据不能把它证成「printf 已落盘、zsh 还没 tcsetpgrp、gate 拒绝、`\x03` 打进 ISIG 关闭的 ZLE」那条链。** 理由：
+
+- 原失败用例是裸 send，不是 tracked QUEUED。
+- 裸 send 在空载和整套负载下 gate 拒绝率都是 0。ISIG 关闭只影响写入的 `\x03`；作业已在前台时产品走 `kill(-fg, SIGINT)`，不经过 termios。
+- 失败 TAP 尾部的 `^C` **不能**证明走了 `\x03`：gate 接受时 `echoInterrupt()` 也会往 pump 里写 `^C`。
+- 14 轮 zsh 用例仍 0 失败、`firedWorker=0`。若 p 仍是 3.4%，14 次全空的概率约 62%，**样本不够排除稀有竞态**，也远不够证明修好。
+
+还立得住、但本轮 **没有抓住现场** 的候选：
+
+1. **稀有的 printf/fork 窗口**（原假设），只是比 3.4% 更稀，或时序已被后来的 pump/诊断/`ps` 改变。要证明它，必须在裸 send 上抓到 `deferred=true` 或一次真正的 posix 失败。
+2. **作业已被 SIGINT 打死，但 `recent_output_plain` 在 15s 内没刷出 prompt**（负载下 pump 滞后）。这会 15s 超时、尾部停在 `^C`，但 `shellChildren` 应为空。原 TAP 的 children 行本轮没有存档，无法回放。
+3. **tracked QUEUED 那条拒绝是真的，但它是另一个会通过的用例**，解释不了 posix UTF-8 那 2 次红。
+
+**结论：Ctrl+C 是否修好 — 不下最终判定。** 需要的证据仍是：裸 send 路径上的 `firedWorker>0` 且 0 失败，或一次失败的完整现场（诊断 + 进程组 + 输出尾部）。
+
+## `job_survived` 分类假阳性已修
+
+`terminalHasForegroundJob()`：`tpgid===own` 或 Darwin `tpgid===100000`（NO_PGID）且无子进程 → **不是**作业占前台。settle 现在：
+
+- `interrupted` — shell 收回了 tty
+- `no_foreground_group` — 作业已死、tty 无前台组
+- `job_survived` — 只留给「别的 pgid 占着 fg，或还有子进程」
+
+隔离探针裸 send 30/30 已是 `interrupted`。压测后半出现 2 条 `no_foreground_group`（修后的套件轮次），修前那 26 条旧 `job_survived` 留在 jsonl 里不改写。未提交。
+
+---
+
+# LOOP_FINDINGS — 紧急：诊断轮转与第 18 轮 sweepLogs
+
+## (1) 1MB 轮转差点裁掉压测取证
+
+**产品默认 1MB 上限没改。** `packages/diagnostics/index.ts` 的 `MAX_BYTES = 1024 * 1024` 仍对生产 `$HOME/diagnostics.jsonl` 生效。压测走 `TERMBRIDGE_DIAGNOSTICS_FILE`，这条路径 **跳过 rotate**（源码里已有，此前没做越过阈值的实锤）。
+
+实锤（`review-artifacts/ctrlc-stress/rotate-verify.json` + 对 **正在写的** `diagnostics.jsonl` 动手）：
+
+| 检查 | 结果 |
+|---|---|
+| 覆盖文件填到 1.31MB | 无 `.1`，第一条 pad 还在，marker 还在 |
+| 生产默认（临时 `TERMBRIDGE_HOME`，不设 FILE）填 9000 条 | 有 `.1`、无 `.2`、live 264336 < 1MB |
+| 直播压测文件 pad 前 | size **1010907**，`deferred_fired` **21**（全 forced），无 `.1` |
+| pad 1200 条之后 | size **1216285**（>1MB），无 `.1`，**同一条 first record**，`deferred_fired` 仍 **21**，marker `live-stress-file` 在文件末尾 |
+
+计数没有回退，历史没有丢。正在跑的 loop 的 `countDiag()` 仍只读 live 文件——因为 live 不再轮转，读 live 就是全量。为防以后有人在没设 FILE 的进程里误写这个路径，`run-full-suite-loop.mts` 的 `countDiag()` 已改为同时读 `diagnostics.jsonl.1` + live（**正在跑的 node 进程要等续跑才会加载这段**）。另有 `diagnostics-full-archive.jsonl` 后台追尾。
+
+生产 `~/Library/Application Support/TermBridge/diagnostics.jsonl` 未动（mtime 仍 10:06，2348 字节）。
+
+## (2) 第 18 轮 sweepLogs 回归 — 没走到 sweep，create 就失败了
+
+TAP 已另存：`review-artifacts/ctrlc-stress/FAIL-sweeplogs-suite-018.log`（整份 suite-018，不依赖临时 HOME）。
+
+断言：
+
+```
+AssertionError [ERR_ASSERTION]: worker closed
+false !== true
+at tests/integration/terminal-limit-keep-logs.test.ts:206
+assert.equal(created.ok, true, created.message);
+```
+
+第 206 行是 `terminal.create({ name: "exit-screen" })`。**还没写 checkpoint，也没调用 `sessions.sweepLogs()`。** 所以不是「sweep 把该留的 EXITED checkpoint 扫掉了」。方向 17 的 `sweepScreenCheckpoints(registry.allIds())` 保护逻辑这次 **根本没跑到**。
+
+耗时对照（同一用例，全套负载，concurrency=1）：
+
+| 轮次 | 结果 | 耗时 |
+|---|---|---|
+| 1–17、19 | pass | **1793–1880ms**（中位约 1808ms） |
+| **18** | fail | **184.446ms** |
+
+通过要 ~1.8s（create + force stop + 等到 EXITED + 写 checkpoint + sweep）。失败 184ms 是 create 立刻返回 `ok:false message=worker closed`——WorkerClient 在 adopt/ping 时套接字关了（`apps/daemon/worker-client.ts` 把 in-flight RPC 收成 `"worker closed"`）。
+
+前置：同文件上一例 `forty parallel waits` 在 018 里 **通过了**（2662ms），`finally` 里 force-stop + delete。本例先 `terminal.list` 再删残留，然后 create。`max_total=1`。失败不是超时，没有加大超时的空间。
+
+结论：
+
+- **不是** sweep 产品把有 registry 行的 checkpoint 删了。
+- **是** 负载下 `terminal.create` 偶发 worker 在握手后掉线。1/19 轮。临时 HOME 已随用例 `after()` 删掉，没有那次 worker 的 stderr。
+- **没有**改断言、超时或规模。create 掉线若再出现，jsonl 里会有 `reconnect failed reason=closed` / `worker_spawn failed`；本轮 018 附近有一条 `reconnect … outcome=failed reason=closed`（id `0fb868be`，先 `worker_exit signal=9`），但不能 100% 钉死就是这一次 create——共享 jsonl 里紧挨着下一文件的 `daemon_start`。
+
+zsh Ctrl+C 018 仍 pass。`firedWorker` 仍 0。不对 Ctrl+C 下最终结论。未提交。
+
+写本段时第 21 轮又红了（zsh 仍 pass）：`running commands and event cursors survive daemon reconstruction`，`1 !== 0`，现场是重建后还剩一条 `output.ready`。TAP 已另存 `FAIL-reconstruction-suite-021.log`。与 sweepLogs / Ctrl+C 独立，本紧急轮未展开查。
+
+---
+
+# LOOP_FINDINGS — reconstruction 游标：3 次同构失败与 next_cursor 契约
+
+## TAP 落盘
+
+| 轮 | 耗时 | 文件 |
+|---|---|---|
+| 21 | 2973.812166ms | `FAIL-reconstruction-suite-021.log` |
+| 32 | 2979.956292ms | `FAIL-reconstruction-suite-032.log` |
+| 35 | 2980.762666ms | `FAIL-reconstruction-suite-035.log`（写 032 时又出现，同构，一并保存） |
+
+通过轮次同一用例约 2964–3075ms，失败并不更慢。不是超时。复现率 3/35≈8.6%（用户看到 2/33 时 032 刚红）。
+
+## 三次 rest.events 并排
+
+断言是 `assert.equal((rest.events ?? []).length, 0, JSON.stringify(rest.events))`，所以失败信息就是第二页原文。
+
+**021**
+```json
+[{"event_id":5,"kind":"output.ready","terminal_id":"6fc52c8e-979a-4426-98ba-149e3539bf7b","generation":1,"timestamp":1789260878985,"data":{"latest_seq":4}}]
+```
+
+**032**
+```json
+[{"event_id":5,"kind":"output.ready","terminal_id":"f618b1f1-e52a-4900-a969-ff77726cf2f9","generation":1,"timestamp":1789262969512,"data":{"latest_seq":4}}]
+```
+
+**035**
+```json
+[{"event_id":5,"kind":"output.ready","terminal_id":"211e1cd1-ea7c-45c1-9ac1-51f9707e9bb7","generation":1,"timestamp":1789263543008,"data":{"latest_seq":4}}]
+```
+
+三次都是：**一条**、`kind=output.ready`、**`event_id=5`**、**`data.latest_seq=4`**、generation=1。terminal_id / timestamp 随轮次变。稳定机制，不是随机噪声。
+
+TAP 没有第一页，所以没有 `run.completed` 的 timestamp，算不出相对 completed 的毫秒差。方向 19 隔离探针里 **同一页** 上 completed 与这条 output.ready 差 15ms（completed event_id=4 → ready event_id=5, latest_seq 2→4）。失败轮次是同一条事件落到了 **next_cursor 之后的第二页**：第一页 `events()` 抢在 `noteOutput` 写入之前，第二页才读到。
+
+## 定性：不是 cursor 推进/去重漏洞
+
+**`next_cursor` 契约（代码 + 文档，不是「多一条就改断言」）：**
+
+1. `apps/daemon/activity-store.ts` `events()`：`WHERE event_id > after ORDER BY event_id`；`next_cursor = tbe1:<project>:<last_event_id>`（空页则沿用 after）。续读严格大于上一页最后 id，**不会把已返回的 event_id 再播一遍**。
+2. `docs/FEATURES.md`：事件类型包括「节流后的 `output.ready`」；`next_cursor` 可跨 daemon 重启续读；「消费者按 `event_id` 去重」；分页看 `has_more`。`--watch` 异常退出才可能让最后一批再出现——那是游标文件，不是 `next_cursor` 分页。
+3. `wait_run` 只等到 tracked command 的 `.done`，不保证之后没有 activity 事件。shell 还会打输出/提示符。
+4. `sessions.noteOutput`：同一终端 ≥1s 才写一条 `output.ready`。`eventOutputAt` 是 **内存 Map**。`restart()` 换新 `SessionManager` 后时钟归零；`adoptWorker` 在 ping 的 `durable_seq` 上再调 `noteOutput`（注释：补上握手期间到达的输出）。重建本身就会重新打开 1s 窗口。命令约 1s 后结束，`wait_run` 返回前后正好可能再写一条 `output.ready`。
+
+因此：客户端按 `next_cursor` 续读会看到一条 **新的** `event_id=5`，不是把第一页的 `run.completed` 再消费一次。`latest_seq=4` 表示「日志水位到了 4」；已经读到 seq 4 的客户端再读是空的。这不是去重漏洞。
+
+**结论（写死）：不是产品缺陷，是原断言强于契约。** `rest.length===0` 要求「`wait_run` 之后事件日志冻结」，产品没有这条承诺。方向 19 没改断言是因为当时 **没有** next_cursor 之后的原文；现在三份 TAP（021/032/035）形态一致，都是一条合法的节流 `output.ready`。
+
+原 `length===0` 反而 **测不出重放**：若 `next_cursor` 把第一页的 event_id 再播一遍，只要第二页碰巧也是空的就绿；新断言在「不得重放已见 event_id」上比原来更强。这是换成更精确的契约断言，不是放宽匹配。用户已核过并接受这一判定。
+
+**新断言覆盖的真实风险（第二页 `rest`）：**
+
+| 风险 | 怎么断 | 比 `length===0` |
+|---|---|---|
+| 重放已见 `event_id` | `seen.has(event_id) === false` | **更强**（原断言测不到重放） |
+| 该 run 的第二条 `run.completed` | filter completed for this `run_id` 长度为 0 | 等价于「完成事件不重复」 |
+| 非预期事件类型 | extra 里每一条 `kind === "output.ready"` | 更强（只允许这一种合法后续） |
+| `output.ready` 洪泛 / 节流失效 | **`ready.length <= 1`**（`noteOutput` 同一终端 ≥1s 才写一条；本页在 `wait_run` 后立刻读，1s 窗口内不该有第二条） | **加强**；三次现场都恰好 1 条。先前漏了数量上界，已补上 |
+
+未加大超时、未缩规模。`tests/integration/extensions.test.ts` 整文件在补上界前 **15/15**；上界补上后再跑该文件。全套集成仍由压测承担（后续轮次会吃到新断言）。
+
+## 整套集成负载下的稳定性（不要只报 Ctrl+C）
+
+写本段时 `summary.jsonl` **35** 轮，**5 轮 exit=1**（用户看到 4/33 之后又多了 035）。zsh Ctrl+C 全程 pass，`firedWorker=0`。红的是 **三个不同用例**：
+
+| 轮 | 用例 | 次数 | 性质 |
+|---|---|---|---|
+| 2 | orphan grace 自退 | 1 | 产品：8s 内 worker 没退 |
+| 18 | sweepLogs / EXITED checkpoint | 1 | 没跑到 sweep；`terminal.create` `worker closed` |
+| 21, 32, 35 | events survive reconstruction | 3 | 断言强于 next_cursor 契约；rest 为 `output.ready` |
+
+真实全套负载下官方集成不是「偶发一次」：35 轮里 5 轮红、三条独立线索。Ctrl+C 是否修好仍不下最终结论。未提交。
+
+---
+
+# LOOP_FINDINGS — home_gone 腿不可靠（070/071），与 60s grace 必须分开写
+
+## TAP
+
+- `FAIL-homegone-suite-070.log`（42491ms）
+- `FAIL-homegone-suite-071.log`（57491ms）
+- 写本段时 072/073 同构续红，已另存 `FAIL-homegone-suite-072.log` / `073.log`。074 是 grace 那条腿，075 是 history 用例，TAP 也落了盘，本段只定性 home_gone。
+
+断言两次一样：`gone HOME must terminate the worker`（`processExists(meta.pid)` 仍为 true）。同文件上一例「1500ms grace 自退」**两次都 pass**（~3637ms）。
+
+## 耗时对照
+
+`removing TERMBRIDGE_HOME makes the worker exit without waiting the full grace`：
+
+| 轮次 | 结果 | 耗时 |
+|---|---|---|
+| 1–69（除 014） | pass | **3607–3662ms**（中位约 3614ms） |
+| 014 | pass | **2109ms**（少见的快路径） |
+| **070** | fail | **42491ms** |
+| **071** | fail | **57491ms** |
+
+通过并不等于 home_gone 快退：多数 pass ≈ 3.6s，和 grace 用例同一量级，其实是 **close 之后 1500ms `orphan_timeout` 兜住了**（测试先 `client.close()` 再 `rmSync`，6s 窗口装得下 1.5s grace）。014 的 2.1s 才像检测后立刻退。失败卡在 **rmSync 之后 6s 墙钟走完 pid 还在**，不是 waitForWorker 超时信息。用例 `{ timeout: 15s }` 未被 runner 切死，所以总耗时被拉到 42s/57s（含握手），但判定点仍是第 60 行。
+
+6s 等待不是太紧：69 轮 pass 都在 3.6s 内退了。禁止加超时。
+
+## 诊断（blocked_by_clients 不是原因）
+
+全量 jsonl：`blocked_by_clients` **0**。070/071 对应 worker：
+
+| 轮 | worker_id | 事件 |
+|---|---|---|
+| 70 第一例（grace） | `22c5c629-…` | `armed` grace=1500 → `orphan_timeout` idle=1801 **clients=0** |
+| **70 第二例（homegone）** | `0c8477dc-…` | `armed` grace=1500 → **`home_gone` idle=338 clients=0** |
+| 71 第一例 | `fa5da5e5-…` | `orphan_timeout` idle=1802 clients=0 |
+| **71 第二例** | `cc946d9a-…` | **`home_gone` idle=337 clients=0** |
+
+**检测触发了。** 两次都没有后续 `worker_exit`。`abandonOrphan` 记下 `home_gone` 之后卡在收尾：`stopPty()` → `killProcessTree` 里 **`Atomics.wait` 1500ms 同步堵事件循环**，再 `finalizeExit` → `flushUntilIdle`/checkpoint 往已经删掉的 HOME 写。`waitForFinalize(1500)` 的定时器在同步 `sleepSync` 期间发不出来；pid 在 6s 断言时还在。不是 stat 被吞，也不是客户端挡住。
+
+## 产品修复（两条腿分开）
+
+1. **`home_gone`：检测到就 SIGKILL PTY（`waitMs: 0`）并立刻 `process.exit(0)`**，不再走 1.5s 等待和刷盘。HOME 已经没了，优雅收尾没有对象。
+2. **inode 身份：** `rmSync` 后 worker 自己 `mkdir` 可能把同路径建回来，`existsSync` 又为 true，home_gone 漏检、退回 1500ms grace。启动时记下 `dev+ino`，路径还在但 inode 变了也算 home_gone。
+
+**不能笼统说「孤儿 worker 已修复」：**
+
+| 腿 | 含义 | 070/071 之前 | 之后 |
+|---|---|---|---|
+| `orphan_timeout` | 无 daemon 满 grace（测试 1500ms / 默认 60s） | 多数可用；第 2 轮及偶发仍有 8s 内不退 | **未在本段证明修好** |
+| `home_gone` | 状态根消失应立刻退、不等 grace | 检测有（~337ms），**退出不可靠** | 立即 SIGKILL+exit；inode 防重建漏检 |
+
+实锤：隔离探针 10/10，rm 后 **344–371ms** 退出（修前同探针有 2 次 ~4.5s 走 grace）。`worker-orphan.test.ts`：grace 3939ms pass，homegone **586ms** pass。未加大超时、未放宽断言。未提交。
+
+## 整套稳定性（更新）
+
+写本段时约 **75** 轮，zsh Ctrl+C 仍 0 失败、`firedWorker=0`。红轮至少：2（grace）、18（create worker closed）、21/32/35（reconstruction 断言）、**70–73（home_gone 退出）**、074（grace）、075（history）。真实负载下是多用例稳定性问题，不是 Ctrl+C 一条。Ctrl+C 仍不下最终结论。
+
+---
+
+# LOOP_FINDINGS — 69→70 性质变化：home_gone 从「从未红」变成「连续必红」
+
+第 72 轮 TAP：`FAIL-homegone-suite-072.log`（45436ms）。070/071/072（及 073）连续四轮同一断言。
+
+## (a) 69→70 之间没有产品/测试改动，不是 reconstruction 回归
+
+| 文件 | 本地 mtime | UTC | 相对 69/70 |
+|---|---|---|---|
+| `extensions.test.ts`（reconstruction 断言） | 20:46 CDT | **01:46Z** | 约第 36 轮，之后 **34 轮 homegone 全绿**（36–69） |
+| `worker-orphan.test.ts` | 13:33 CDT | 18:33Z 前一日 | 远早于 70 |
+| `process-control` `waitMs` | 22:58 CDT | **03:58Z** | **第 74 轮中**，70 之后 |
+| `worker/main.ts` home_gone 快退 | 23:03 CDT | **04:03Z** | **第 75 轮前**，70 之后 |
+
+第 69 轮结束 **03:29:34Z**，第 70 轮结束 **03:33:23Z**。这个空隙里 **没有** 改产品或测试。reconstruction 断言改完后又绿了 34 轮，时间对不上 70 的拐点。
+
+## (b) 拐点是「检测到了但退不掉」越过 6s，随后泄漏让失败变稳
+
+对齐（测试窗 = suite 结束 − SIGTERM 用例 − homegone 耗时；`home_gone` 来自 jsonl）：
+
+| 轮 | 结果 | 测试窗 | `home_gone` | 检测距测试开始 | **检测到断言时还剩** | 随后 `worker_exit` |
+|---|---|---|---|---|---|---|
+| 69 | pass 3614ms | 03:29:28.4–31.98Z | 03:29:28.666Z idle=339 clients=0 | 297ms | **3317ms**（赶上 6s） | — |
+| **70** | fail 42491ms | 03:32:38.9–33:21.4Z | 03:32:39.084Z idle=338 clients=0 | 220ms | **42272ms pid 仍在** | **无** |
+| **71** | fail 57491ms | 03:38:46.0–39:43.5Z | 03:38:46.254Z idle=337 clients=0 | 215ms | **57276ms** | **无** |
+| **72** | fail 45436ms | 03:45:19.4–46:04.8Z | 03:45:19.561Z idle=338 clients=0 | 207ms | **45229ms** | **无** |
+| 73 | fail 54989ms | 03:51:38.0–52:33.0Z | 03:51:38.221Z idle=339 clients=0 | 225ms | **54763ms** | **无** |
+| 74 | pass 2270ms | 03:58:43.1–45.4Z | 03:58:43.514Z | 395ms | 1875ms | shutdown +1.56s（`waitMs` 刚进 process-control） |
+| 75 | pass **745ms** | 04:04:57.4–58.1Z | 04:04:57.755Z | 361ms | **383ms** | 快退已进 worker |
+| 76 | pass **587ms** | 04:11:20.7–21.3Z | 04:11:20.898Z | 193ms | **394ms** | 快退 |
+
+检测侧 69 和 70 **一样**：~200–300ms 内 `home_gone`，`clients=0`，`blocked_by_clients` 仍 0。变的是 **home_gone 之后到进程消失**：pass 约 3.3s（`killProcessTree` 的 1500ms `Atomics.wait` + `waitForFinalize` 1500ms），fail 则 **42–57s 仍活着、没有 `worker_exit`**。
+
+6s 等待相对 3.3s 的通过路径只剩 ~0.7s 余量。`ps -axo`（timeout 2s）一旦变慢，同步等待就会顶穿 6s。第 70 轮第一次没退干净，泄漏的 worker 让后面几轮 `ps` 更慢 → **从间歇变成连续必红**。不是随机竞态。
+
+环境（现在）：`tb-*` 临时目录 **18** 个（不是 160+）；`diagnostics.jsonl` **4.27MB**（skip-rotate 后一直涨）；当前 `ps ax` 约 **824** 行。诊断体积不是检测失败的原因（`home_gone` 照样写进 jsonl）。句柄/进程表变肥，才会让 **退出路径** 变慢。
+
+修后同一次 200 轮里 75/76 homegone 已回到 **587–745ms**。禁止加超时。两条腿仍分开：grace/`orphan_timeout` 第 74 轮还红过；home_gone 是「检出后卡住」。未提交。
+
+---
+
+# LOOP_FINDINGS — 4886ms 慢分支：漏检后走了 SIGTERM 那条「刷完再退」
+
+TAP：`FAIL-homegone-suite-072.log` / `073.log` / `074.log` 已落盘。**074 套件红的是 grace 用例**（49811ms `worker must self-exit once the orphan grace elapses`），同文件 homegone 是 **✔ 2270ms**。70–73 才是 homegone 连续失败；70–74 是套件连续 exit=1。
+
+## 探针里 max=4886ms 卡在哪
+
+第一轮探针诊断（inode 前，`homegone-probe-diagnostics.jsonl`）那两次慢样本 **都没走 home_gone**：
+
+| worker | 检测 | idle_ms | timeout→`worker_exit` | 拆段 |
+|---|---|---|---|---|
+| `641e3cca` | **`orphan_timeout`** | 1806 | **1564ms** | 漏检等满 1.5s grace，再 `stopPty` 默认 `Atomics.wait(1500)`，然后 `finalizeExit`/`flushUntilIdle` |
+| `dc1b950a` | **`orphan_timeout`** | 1645 | **1553ms** | 同上 |
+
+所以 4886ms ≈「没当成 HOME 消失」+「优雅收尾 1.5s 同步等」+刷盘。隔离下最坏已经 4.9s，6s 窗口余量很小；负载下 `ps` 再慢就穿。检测本身（home 真消失时 ~330ms）是通的。
+
+## 两条修复会打架，已拆开
+
+- **SIGTERM / `orphan_timeout`**：HOME 还在，继续 `flushUntilIdle` 忽略退避、刷完再退。
+- **`home_gone`**：tblog 目录没了，刷盘无意义。现在 **不 flush**（`flushed:false`），`stopPty({ waitMs: 0 })`，立刻 `process.exit(0)`。
+
+inode 修补后分段探针 11 次（第 12 次被压测握手超时打断）：全部 `detect=home_gone`，`stop_pty_ms` 14–48ms，`flushed=false`，rm→死 **330–370ms**。6 秒窗口未改。
+
+## 两条腿
+
+| 腿 | 证据 | 负载下 |
+|---|---|---|
+| **`orphan_timeout`** | 累计 61+ 次；`blocked_by_clients` 始终 0 | 多数可用；第 2、74 轮 8s 内不退。**不能**说已修好 |
+| **`home_gone`** | 检测可靠；退出曾卡在 1.5s 等待+刷盘 | 漏检会落到 timeout 腿（隔离 max 4.9s）。现已立刻退、不刷盘 |
+
+未加大 6s 窗口。未提交。
+
+---
+
+# LOOP_FINDINGS — 第 70 轮起系统性劣化；Ctrl+C 有效样本截断在 1–69
+
+第 76 轮 TAP：`FAIL-cli-waitrun-suite-076.log`。压测已停（loop pid 72550 与续跑 watchdog 已结束）。生产 1107/1577/1645 仍在。未提交。
+
+## (1) 环境侧，不是产品在长跑里自己烂掉
+
+干净临时 HOME、**不**走全套集成，单独跑稳定失败的那对用例：
+
+```
+✔ orphan grace … (3530ms)
+✔ removing TERMBRIDGE_HOME … (581ms)
+2/2 pass，总 4193ms
+```
+
+隔离下 home_gone 中位 ~0.6s，机制是通的。全套负载从第 70 轮起同一用例 42–57s 仍活着。结论：**累积环境让退出/握手变慢**，不是「跑了 70 轮之后产品状态机坏了」。
+
+## (2) 累积量 vs 系统上限
+
+| 项 | 实测 | 上限 | 逼近？ |
+|---|---|---|---|
+| TMPDIR 总条目 | **894** | 目录项无硬顶 | 肥，不是 inode 满 |
+| `tb-*`/`termbridge-*` | **269 目录**（用户看到 174 时已继续涨） | — | 测试 HOME 没清干净 |
+| `/tmp` tb-* | 19 | — | 否 |
+| `diagnostics.jsonl` | 4.28MB | 覆盖文件不轮转 | 体积大，不是检测失败原因 |
+| 系统打开文件 `lsof` | ~19050 | `kern.maxfiles` 184320；进程 `nofile` 1048575 | **否** |
+| inode `df -i` | `/` 与 Data **0% iused** | 数十亿 free | **否** |
+| 进程数 `ps ax` | 823 | `maxprocperuid` 4000 | **否** |
+| 孤儿 worker PPID=1 | 约 1（用户点） | — | **不是进程泄漏主因** |
+| 生产 worker 1645 RSS | ~76–78MB（用户：59→75） | — | 生产长跑涨 RSS，与隔离测试 HOME 累积是两件事 |
+| 套件墙钟 | **1–69 均值 192s**（max 244s） | **70+ 均值 365s**（max 388s） | **几乎翻倍** |
+
+fd/inode/nproc **都没顶到系统上限**。劣化形态是：套件从 ~190s 变成 ~380s，多个无关用例外都卡在 40–58s（`waitForWorker` 15s + 6–8s 等进程死 + 未执行的 15s test timeout）。`killProcessTree` 要对全表 `ps -axo` 再同步 `Atomics.wait(1500)`，进程表/残留 HOME 变肥后这条路径变慢，6s 窗口被顶穿。第 70 轮第一次没退干净 → 后面几轮更慢 → 失败从 home_gone 扩散到 grace、history、CLI wait-run、shutdown drain、max_total。
+
+停循环后清掉 TMPDIR 下 288 个 `tb-*`/`termbridge-*`（不碰 `Application Support`）。
+
+## (3) 压测对 Ctrl+C 的有效样本必须截断
+
+**第 70 轮起环境已劣化。70 轮以后的所有结果，包括 zsh pass，不得用来支撑「Ctrl+C 修好/没复现」。** 不能拿 200 或 79 当分子分母。
+
+| 区间 | 轮次 | zsh | `firedWorker` | 用途 |
+|---|---|---|---|---|
+| **有效** | **1–69** | **69 pass / 0 fail** | **0** | 唯一可引用的全套负载样本 |
+| 无效 | 70–停 | zsh 仍 pass | 0 | 握手/收尾已经比原 flake 慢一倍，时序不是原条件 |
+
+有效区间内仍是 **`firedWorker=0` 且 zsh 0 失败**：按原判定标准属于「worker 路径 deferred_fired 零命中」，**不能声称 Ctrl+C 修好**。P(69 次全空 \| p=3.4%)≈ 9%，排除不了稀有竞态，也证明不了修复。
+
+有效区间内其它红（不算劣化）：2 grace、18 create worker closed、21/32/35 reconstruction（断言问题，已按契约改）。这些发生在 192s 正常套件时长里，仍算有效负载。
+
+## (4) 决定：停跑，以 1–69 收尾，不在劣化环境里重跑 200
+
+- 已停 loop 与续跑 watchdog，避免再攒无效轮次。
+- **不**立刻再开 200 轮：有效结论已经是 69 次全套、`firedWorker=0`；再跑 11 小时除非环境先证明恢复到 ~190s/轮，否则分母仍然脏。
+- 产品上 `home_gone` 立刻退、不刷盘，仍然保留（那是真问题，69 轮里检测也在触发；70 是退出变慢穿窗）。
+- 若以后要补 Ctrl+C 统计，必须先确认套件时长回到 ~190s，再从头计 `firedWorker`。
+
+未提交。
+
+---
+
+# LOOP_FINDINGS — 砍掉 fd / tmpdir 条目 / 69→70 代码回归；脚本累积也撑不起 190→365s
+
+## 文件描述符：按你的实测排除
+
+`ulimit -n` 1048575，`kern.maxfiles` 184320 / `maxfilesperproc` 92160，全系统 lsof ~18949，daemon 1107 fd=55，worker 1645 fd=51。**不是 fd 耗尽。**
+
+## tmpdir 401 条目：实测不影响 create+worker
+
+干净父目录、塞 401 个子目录、当时真实 TMPDIR（635 项）各 8 次 `mkdtemp`+`spawnWorker`+`waitForWorker`+ping（`tmpdir-spawn.json`）：
+
+| 父目录 | 条目 | mkdir p50 | spawn+ping p50 | spawn max |
+|---|---|---|---|---|
+| 空 | 0 | **0.13ms** | **175ms** | 176ms |
+| 人造拥挤 | 401 | **0.18ms** | **174ms** | 176ms |
+| 真实 TMPDIR | 635 | **0.16ms** | **173ms** | 174ms |
+
+mkdir 亚毫秒；worker 启动三组都在 170–176ms。**目录项数量解释不了 40–58s。**
+
+## (1) 时间线：两次改动都不在 69→70
+
+mtime UTC 对 `summary.jsonl`：
+
+| 改动 | mtime UTC | 当时轮次 |
+|---|---|---|
+| skip-rotate `diagnostics/index.ts` | **00:04:20Z** | **第 4 轮**（第 3 轮 23:59:47Z 结束） |
+| persist-diagnostics `--import` | 00:02:02Z | 第 4 轮 |
+| 直播 jsonl 填过 1MB | ~00:57Z | 第 21 轮前后 |
+| `extensions.test.ts` reconstruction（当前 mtime，含 `ready.length<=1`） | **01:46:32Z** | 第 35 轮 01:41:39Z 结束；第 36 轮 01:44:47Z 结束；**落在 36 刚结束 / 37 进行中** |
+
+第 69 轮 03:29:34Z，第 70 轮 03:33:23Z。skip-rotate 在第 4 轮，reconstruction 在第 36/37 轮。reconstruction 之后 homegone 还绿了 32 轮（38–69）。**不是 69→70 回归。**
+
+你 23:44 / 23:50 确认 `ready.length<=1`：若是 CDT（UTC−5）则是 **04:44Z / 04:50Z**，压测已停（04:36Z）——那是读报告的时间，不是文件落地。落地是 **01:46Z**。
+
+## (2) 压测脚本累积：量过，带不起翻倍
+
+每轮结束 `countDiag()` 整文件 parse：4.49MB / 23263 行 **25.4ms**。往 4.49MB 上 append 200 次 **3.3ms**（0.017ms/次），和小文件 3.0ms 一样。`summary.jsonl` 几十行。归档每 2s seek 增量，不重读全文件。这些发生在**轮与轮之间**，解释不了**轮内**从 3s 变成 40–58s。
+
+归档任务已停。
+
+## 定性
+
+fd / inode / tmpdir 条目 / 4MB 追加 / skip-rotate / reconstruction 断言 **都不是 69→70 拐点**。拐点仍是轮内收尾变慢、第一次泄漏后套件 192s→365s。Ctrl+C 有效样本 **1–69**，`firedWorker=0`，不声称修好。未提交。
+
+---
+
+# LOOP_FINDINGS — 清理现场补记 + 清理后带负载 A/B（至少 10 轮全套）
+
+## (a) 清理动作（当时数字，不改口）
+
+- **时间：** 与 `valid-sample.json` 同一条命令，mtime **2026-09-13T04:36:39.605Z**（loop pid 72550 刚杀掉之后）。
+- **匹配：** 名称前缀 **`tb-` 或 `termbridge-`**；扫描根是 **`$TMPDIR` 和 `/tmp`**；路径含 `Application Support` 则 skip。
+- **没碰** `~/Library/Application Support/TermBridge`。生产 diagnostics.jsonl 仍是 **2026-09-12 10:06:24、2348 字节**；pid 1107/1577/1645 一直在。
+- **清理前计数（我这边脚本，不是你看到的 183）：** TMPDIR 总条目 **894**；其中 `tb-*` 约 **185**（你记的 183 对得上这个前缀）、`termbridge-*` **84**，合计 **269**（268 目录 + 1 文件）；`/tmp` 另有 **19** 个 tb/termbridge。脚本打印 `removed leftover tb/termbridge entries **288**`，随后 TMPDIR 下 tb/termbridge **0**。
+- **总占用字节：清理前没有 `du`。没量过。**
+
+## (b) 清理前有没有量过这批残留如何拖慢 home_gone？
+
+**没有。** 删之前没测：这 269 个 HOME 的 inode、readdir 耗时、是否有挂载残留、也没有把它们和 `killProcessTree`/`ps` 耗时对齐。清理后用 **401 个空 pad 目录** 测过 mkdir+spawn（~175ms，与干净目录无差）——那不是这 269 个真实残留 HOME，**不能事后当成「已经量过拖慢机制」。**
+
+单跑两个用例过（home_gone 581ms / grace 3530ms）只说明无负载下产品路径能走通；**不能**单独推出「产品没问题」。A/B 必须是全套集成负载。
+
+## (c) 清理后带负载 A/B
+
+计划：同样 `npm run test:integration`（concurrency=1），连跑 **10 轮**，诊断写到 `review-artifacts/ctrlc-stress/post-cleanup/`，不并进原来的 Ctrl+C 计数。看 70–79 里红过的用例是否恢复绿。
+
+- 恢复绿 → 环境累积成立，Ctrl+C 有效样本维持 **1–69**
+- 仍红 → 累积不是主因，继续查产品
+
+---
+
+# LOOP_FINDINGS — 残留是测试 teardown 泄漏，不是产品往 TMPDIR 扔目录
+
+A/B 进行中（写本段时 5/10）。每轮 `tb-*` 与 TMPDIR 总项记入 `post-cleanup/tmpdir-counts.jsonl`。
+
+## 泄漏速率（与你的采样一致）
+
+| 时刻 | tb-* | 备注 |
+|---|---|---|
+| A/B 开始前 | 1 | 你的采样 |
+| 第 1 轮后 | 4 | 你的采样 |
+| 第 2 轮后 | 8 | 你的采样 |
+| 第 4 轮后 | 11 | 你的采样 |
+| 第 5 轮后 | **12 tb-*** + **5 termbridge-mcp-***（TMPDIR 总 650） | 脚本快照 |
+
+约 **2.5 个 tb-\*/轮**。外推 70 轮 ≈ 175，与清理前 tb-*≈185 吻合。是**每轮稳定泄漏**，不是单次异常。70–79 的 175–198 是数量阈值区间，对得上。
+
+## 残留是谁的？（必须分开）
+
+A/B 第 5 轮后目录名（当时 round 6 的 `tb-extensions-*` 是**正在跑**的 HOME，不算泄漏）：
+
+| 前缀 | 5 轮后数量 | 来源 | 为何没删 |
+|---|---|---|---|
+| `tb-native-send-*` | 5 = 1/轮 | `native-send-contract.test.ts` `mkdtemp(tb-native-send-)` 设为 `TERMBRIDGE_HOME` | **没有 `after(rmSync)`，也不 import cleanup.ts**。测试 teardown 漏了。 |
+| `tb-scope-other-*` | 5 = 1/轮 | `scope-and-auth.test.ts` 的 `otherProject` | `after()` 只 dispose/killHomeWorkers，**不删 sibling mkdtemp**。cleanup.ts 只删 `TERMBRIDGE_HOME`。测试 teardown 漏了。 |
+| `termbridge-mcp-*` | 5 = 1/轮 | `mcp.test.ts` 的 `TERMBRIDGE_HOME` | `after()` 关 MCP/ipc，**自己不 rmSync(home)**；cleanup 的 after 理论上会删，实证每轮仍留 1 个（MCP 子进程可能让 rm 失败）。仍是**测试没把 HOME 删干净**，不是产品在 TMPDIR 另建目录。 |
+| `tb-zsh-test-*` | 1 | `tests/helpers/shell.ts` 的 `ZDOTDIR` mkdtemp | 只在 `process.on("exit")` 里删；SIGKILL/异常退出不会跑。测试卫生。 |
+| `tb-command-runs-*` | 1 | `command-runs.test.ts` | 文件有 `after(rmSync(home))`，偶发残留。测试卫生。 |
+
+产品 worker/daemon **不会**在 `os.tmpdir()` 下 `mkdtemp(tb-*)`。它们写的是测试赋给的 `TERMBRIDGE_HOME`。这些目录是测试套件创建的隔离 HOME / 夹具，**测试该清没清**。不是「daemon 退出路径在系统 tmp 泄漏产品状态」。
+
+这不等于「产品没问题」：home_gone 退出慢仍是产品路径；这里只定性 **TMPDIR 目录堆积的来源是测试 teardown**。A/B 未改这些 teardown（改了会破坏剂量曲线）。
+
+---
+
+# LOOP_FINDINGS — 三类分开写；sweepLogs 不是劣化
+
+A/B 第 6 轮 **exit=1**，时长仍 **189s**（不是 365s）。failName：`sweepLogs keeps EXITED checkpoints that still have a registry row (186.5395ms)`，断言仍是 `worker closed`（与原压测 018 的 184ms `worker closed` 同构）。TAP：`post-cleanup/FAIL-sweeplogs-ab-06.log`。你同时刻 tb-*=16 / termbridge-*=7；脚本在第 6 轮结束后记到 tb_star=15 / termbridge_star=6 / TMPDIR=654。home_gone / grace / history / CLI / respawn / F05 / forty-waits **全部 pass**。
+
+不许用「前 5 轮全绿」把第 6 轮 sweepLogs 说成累积劣化。
+
+## 三类（结论强度不同，禁止混说）
+
+### A 类 — 与残留量无关的既有 flake
+
+在有效区间 **1–69**（低残留）就红过，或在 A/B 低残留（~16 个 tb-*）再红：
+
+| 用例 | 低残留证据 | 高残留 70–79 | A/B 低残留 |
+|---|---|---|---|
+| **sweepLogs / create `worker closed`** | **原 018**，184ms | 无 | **A/B 第 6 轮** 186ms，tb-*≈15–16 |
+| reconstruction `rest.length===0` | 021/032/035 | 无 | 断言已按契约改，本 A/B 未再红 |
+| **orphan grace 8s 不退** | **原 002**，43379ms | 074 也红 | A/B 1–6 均 pass |
+
+sweepLogs **必须从劣化证据里剔除，单独立案**：低残留两次同构（worker closed，~185ms，没跑到 sweep）。grace 在 1–69 就红过，也是 A 类；074 再红不能单独拿来当「只在 175+ 才出现」。
+
+### B 类 — 只在高残留区（70–79，约 175–198 个）出现、1–69 从未红
+
+| 用例 | 1–69 | 70–79 | A/B 1–6（tb-* 1→16） |
+|---|---|---|---|
+| **home_gone** | 0 次（1–69 全 pass，~3614ms） | **070–073 连续** 42–57s | **6/6 pass**，时长 ~186s |
+| history reads old generations | 0 | 075 | 6/6 pass |
+| CLI run and wait-run | 0 | 076 | 6/6 pass |
+| respawn bypass max_total | 0 | 078 | 6/6 pass |
+| F05 shutdown drain | 0 | 079 | 6/6 pass |
+| forty parallel waits | 0 | 079 | 6/6 pass |
+
+这一簇才是剂量-反应**候选**。A/B 还在低剂量端（外推 10 轮 ≈25 个 tb-*）。剩下 4 轮继续跑完，红了不停、不改 teardown。
+
+### C 类 — Ctrl+C 本体
+
+`firedWorker`（`deferred_fired` 且有 `worker_id`）：原有效区间 **0/69**，劣化段 70–79 不作数，A/B 至第 6 轮仍 **0**。机制未复现。**不能声称修好。**
+
+## A/B 对齐表（每轮计数 ↔ exit/failNames）
+
+| A/B i | duration | exit | tb-* | termbridge-* | TMPDIR 总项 | failNames |
+|---|---|---|---|---|---|---|
+| 0 开始 | — | — | 1 | — | — | — |
+| 1 | 185s | 0 | 4 | — | — | （空） |
+| 2 | 188s | 0 | 8 | — | — | （空） |
+| 4 | 185s | 0 | 11 | — | — | （空） |
+| 5 | 187s | 0 | 12 | 5 | 650 | （空） |
+| **6** | **189s** | **1** | **15**（你采 16） | **6**（你采 7） | 654 / 你采 166† | **sweepLogs worker closed 186ms** |
+
+† 你采到 TMPDIR 总项 166、脚本 654：采样时刻不同（套件中途 vs 结束后），tb-* 差 1。B 类用例本轮全绿。源：`post-cleanup/summary.jsonl` + `tmpdir-counts.jsonl`。
+
+## A/B 10/10 跑完（不停、不改 teardown）
+
+`final.json`：ran=10，suite_fail=**1**（仅第 6 轮 sweepLogs），mean **186.7s**。B 类 7 个监视项 **0 失败**。zsh Ctrl+C 10/10 ✔。`deferred_fired` worker=**0** / forced=10。
+
+| A/B i | dur | exit | tb-* | termbridge-* | TMPDIR | failNames |
+|---|---|---|---|---|---|---|
+| 0 | — | — | 1 | — | — | — |
+| 1 | 184.5s | 0 | 4 | — | — | （空） |
+| 2 | 188.2s | 0 | 8 | — | — | （空） |
+| 4 | 185.0s | 0 | 11 | — | — | （空） |
+| 5 | 186.6s | 0 | 12 | 5 | 650 | （空） |
+| **6** | **189.4s** | **1** | **15** | **6** | 654 | **A 类 sweepLogs worker closed 186ms** |
+| 7 | 188.5s | 0 | 17 | 7 | 657 | （空） |
+| 8 | 183.5s | 0 | 19 | 8 | 660 | （空） |
+| 9 | 188.4s | 0 | 21 | 9 | 663 | （空） |
+| 10 | 185.8s | 0 | 21 | 10 | 664 | （空） |
+
+低剂量端：10 轮累到 **tb-*≈21**（+10 个 mcp HOME），套件时长钉在 **184–189s**。B 类全部绿。唯一红的是 A 类 sweepLogs。这就是「~25 个残留仍全绿（对 B 类）」的低剂量证据；不能拿它证明 175+ 区的 B 类失败「不是真的」，只能说明 **B 类在低残留+~186s 套件下不出现**。
+
+### 三类收口
+
+- **A**：sweepLogs 独立 flake（018 + A/B6，低残留、~185ms `worker closed`）。grace 也是 A（002 就红过）。reconstruction 是断言/契约，已改。
+- **B**：home_gone 等只在 70–79 高残留+~365s 套件出现；A/B 低剂量 10 轮 0 次。候选仍是「残留/收尾变慢」，不是已证实的产品功能回归。home_gone 立刻退仍是产品补丁，与测试泄漏分开。
+- **C**：Ctrl+C `firedWorker` 有效区间 **0/69**，A/B **0/10**。机制未复现。**不能声称修好。** 有效分母不得用 70+。
+
+生产 1107/1577/1645 全程存活。未提交。
+
 

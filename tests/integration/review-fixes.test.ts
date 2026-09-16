@@ -14,7 +14,10 @@ const { IpcServer } = await import("../../apps/daemon/ipc.js");
 const { buildDoctor } = await import("../../apps/daemon/doctor.js");
 const { DaemonClient } = await import("../../packages/ipc-client/index.js");
 const { OutputStore } = await import("../../packages/output-store/index.js");
-const { DEFAULT_CONFIG, saveConfig, pipeNameForUser, writePidFile, normalizePath } = await import("../../packages/security/index.js");
+const { DEFAULT_CONFIG, saveConfig } = await import("../../packages/config/index.js");
+const { pipeNameForUser } = await import("../../packages/state-paths/index.js");
+const { writePidFile } = await import("../../packages/fs-safe/index.js");
+const { normalizePath } = await import("../../packages/project-scope/index.js");
 const { killHomeWorkers } = await import("../helpers/cleanup.js");
 let registry: InstanceType<typeof Registry>; let sessions: InstanceType<typeof SessionManager>; let ipc: InstanceType<typeof IpcServer>;
 before(async () => {
@@ -67,13 +70,13 @@ test("respawning a stopped terminal cannot bypass max_total", async () => {
 });
 
 test("ambiguous PTY input is delivered once and never replayed", async () => {
-  const manager = sessions as any; const old = manager.handleConnectionLost;
-  let sends = 0; manager.handleConnectionLost = async () => {};
-  manager.live.set("ambiguous", { worker: { request: async () => { sends++; throw Error("ack lost after delivery"); } } });
+  const manager = sessions as any; const workers = manager.workers; const old = workers.handleConnectionLost;
+  let sends = 0; workers.handleConnectionLost = async () => {};
+  workers.live.set("ambiguous", { worker: { call: async () => { sends++; throw Error("ack lost after delivery"); } } });
   try {
     await assert.rejects(manager.writeLive("ambiguous", "non-idempotent", true), (e: any) => e.code === "INPUT_UNCONFIRMED");
     assert.equal(sends, 1);
-  } finally { manager.live.delete("ambiguous"); manager.handleConnectionLost = old; }
+  } finally { workers.live.delete("ambiguous"); workers.handleConnectionLost = old; }
 });
 
 function row(id: string, project: string, status = "LOST") {
@@ -83,7 +86,7 @@ function row(id: string, project: string, status = "LOST") {
 test("doctor recovery and lifecycle diagnostics use the same project scope", async () => {
   const a = path.join(home, "project-a"); const b = path.join(home, "project-b");
   registry.insert(row("foreign", b) as any, "SYNTHETIC_PRIVATE_B");
-  const stub = { list: async () => ({ ok: true, terminals: [] }), workerHealth: () => [], stateTransitions: () => [{ id: "foreign" }] } as any;
+  const stub = { list: async () => ({ ok: true, terminals: [] }), workerHealth: async () => [], stateTransitions: () => [{ id: "foreign" }] } as any;
   const denied = await buildDoctor(a, registry, stub, true);
   assert.doesNotMatch(JSON.stringify(denied), /SYNTHETIC_PRIVATE_B|foreign/);
   registry.insert(row("local", a) as any, "LEGITIMATE_A");
@@ -96,14 +99,14 @@ test("wait scans all existing pages including partial event cursors", async () =
   for (let i = 0; i < 5; i++) await store.appendAsync(Buffer.from("x".repeat(48000) + (i === 4 ? "READY_MARKER" : "") + "\n"));
   registry.insert({ ...row("backlog", home, "RUNNING"), latest_seq: 5 } as any, null);
   let reads = 0; const manager = sessions as any;
-  manager.live.set("backlog", { worker: { request: async (_method: string, params: any) => {
+  manager.workers.live.set("backlog", { worker: { call: async (_method: string, params: any) => {
     reads++; const slice = store.read({ fromSeq: params.from_seq, fromOffset: params.from_offset, maxBytes: params.max_bytes, maxLines: params.max_lines });
     return { ...slice, events: slice.events.map((e) => ({ seq: e.seq, ts: e.ts, b64: e.bytes.toString("base64") })) };
   } } });
   try {
     const result = await sessions.wait({ projectRoot: home, cursor: "tb1:backlog:1:1", pattern: "READY_MARKER", timeoutMs: 500 });
     assert.equal(result.ok, true, result.message); assert.ok(reads >= 4);
-  } finally { manager.live.delete("backlog"); registry.update("backlog", { status: "EXITED" as any }); await store.closeAsync(); }
+  } finally { manager.workers.live.delete("backlog"); manager.states.markExited("backlog", 1, 0, "worker_exit"); await store.closeAsync(); }
   await pause(1);
 });
 
@@ -111,7 +114,7 @@ test("wait wakes on compact output notifications and removes its listener", asyn
   const store = new OutputStore({ terminalId: "event-wait", generation: 1 });
   registry.insert(row("event-wait", home, "RUNNING") as any, null);
   const manager = sessions as any; let reads = 0;
-  manager.live.set("event-wait", { worker: { request: async (_method: string, params: any) => {
+  manager.workers.live.set("event-wait", { worker: { call: async (_method: string, params: any) => {
     reads++;
     const slice = store.read({ fromSeq: params.from_seq, fromOffset: params.from_offset, maxBytes: params.max_bytes, maxLines: params.max_lines });
     return { ...slice, events: slice.events.map((e) => ({ seq: e.seq, ts: e.ts, b64: e.bytes.toString("base64") })) };
@@ -129,7 +132,7 @@ test("wait wakes on compact output notifications and removes its listener", asyn
     await manager.waitForOutput("event-wait", 1, 1000);
     assert.equal(manager.outputWaiters.has("event-wait"), false);
   } finally {
-    manager.live.delete("event-wait"); manager.flushSeq("event-wait");
-    registry.update("event-wait", { status: "EXITED" as any }); await store.closeAsync();
+    manager.workers.live.delete("event-wait"); manager.flushSeq("event-wait");
+    manager.states.markExited("event-wait", 1, 0, "worker_exit"); await store.closeAsync();
   }
 });

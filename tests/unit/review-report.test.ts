@@ -18,7 +18,9 @@ const home = fs.mkdtempSync(path.join(os.tmpdir(), "tb-report-unit-"));
 process.env.TERMBRIDGE_HOME = home;
 after(() => fs.rmSync(home, { recursive: true, force: true }));
 const { Registry } = await import("../../apps/daemon/registry.js");
-const { DEFAULT_CONFIG, configPath, loadConfig, saveConfig, configLoadError } = await import("../../packages/security/index.js");
+const { TerminalStateMachine } = await import("../../apps/daemon/terminal-state.js");
+const { DEFAULT_CONFIG, loadConfig, saveConfig, configLoadError } = await import("../../packages/config/index.js");
+const { configPath } = await import("../../packages/state-paths/index.js");
 
 class Child extends EventEmitter implements CodexChild {
   stdin = new PassThrough(); stdout = new PassThrough(); stderr = new PassThrough();
@@ -188,7 +190,7 @@ test("F26 second-table insert and exit failures roll back terminal state", () =>
   assert.equal(registry.get("a"), undefined);
   db.exec("DROP TRIGGER fail_insert"); registry.insert(terminal("a"), null);
   db.exec("CREATE TRIGGER fail_exit BEFORE UPDATE ON terminal_generations BEGIN SELECT RAISE(FAIL, 'injected'); END");
-  assert.throws(() => registry.markExited("a", 1, 0), /injected/);
+  assert.throws(() => new TerminalStateMachine(registry).markExited("a", 1, 0, "worker_exit"), /injected/);
   assert.equal(registry.get("a")!.status, "RUNNING");
   assert.equal(registry.generations("a")[0]!.ended_at, null);
   db.close(); registry.close();

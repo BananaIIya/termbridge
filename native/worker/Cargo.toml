@@ -1,0 +1,25 @@
+[package]
+name = "termbridge-worker"
+description = "Per-terminal PTY worker for TermBridge (drop-in replacement for apps/worker/main.ts)"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+build = "build.rs"
+
+[[bin]]
+name = "termbridge-worker"
+path = "src/main.rs"
+
+[dependencies]
+termbridge-common.workspace = true
+alacritty_terminal.workspace = true
+base64.workspace = true
+getrandom.workspace = true
+libc.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

@@ -6,3 +6,6 @@ coverage/
 .rollback/
 .DS_Store
 Thumbs.db
+native/target/
+native/worker/target/
+review-artifacts/

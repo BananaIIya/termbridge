@@ -8,7 +8,9 @@ process.env.TERMBRIDGE_HOME = home;
 process.env.TERMBRIDGE_DISABLE_NATIVE = "1";
 const { DaemonClient } = await import("../../packages/ipc-client/index.js");
 const { stopForUninstall } = await import("../../apps/cli/uninstall-cleanup.js");
-const { readPidFile, listWorkerMetas, processExists } = await import("../../packages/security/index.js");
+const { readPidFile } = await import("../../packages/fs-safe/index.js");
+const { listWorkerMetas } = await import("../../packages/worker-meta/index.js");
+const { processExists } = await import("../../packages/process-control/index.js");
 const { killHomeWorkers } = await import("../helpers/cleanup.js");
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 

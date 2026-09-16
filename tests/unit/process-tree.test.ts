@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { describe, test } from "node:test";
+import { after, describe, test } from "node:test";
 
 const mac = { skip: process.platform !== "darwin" };
 
@@ -15,7 +15,11 @@ fs.writeFileSync(
 fs.chmodSync(path.join(shimDir, "ps"), 0o755);
 process.env.PATH = `${shimDir}${path.delimiter}${process.env.PATH}`;
 
-const { independenceReport, processAncestry } = await import("../../apps/daemon/process-tree.js");
+after(() => {
+  fs.rmSync(shimDir, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
+});
+
+const { independenceReport, processAncestry } = await import("../../packages/process-control/ancestry.js");
 
 function loggedPs(): string[] {
   try {
@@ -26,9 +30,9 @@ function loggedPs(): string[] {
 }
 
 describe("process-tree", { concurrency: 1, ...mac }, () => {
-test("unix ancestry stops before pid 1", () => {
+test("unix ancestry stops before pid 1", async () => {
   fs.writeFileSync(psLog, "");
-  const chain = processAncestry(process.pid);
+  const chain = await processAncestry(process.pid);
   assert.equal(chain[0]?.pid, process.pid);
   assert.ok(chain.length >= 1);
   assert.ok(chain.every((proc) => proc.pid > 1));
@@ -40,14 +44,14 @@ test("unix ancestry stops before pid 1", () => {
   }
 });
 
-test("independenceReport keeps a 30s cache and serves the second call with zero spawns", () => {
+test("independenceReport keeps a 30s cache and serves the second call with zero spawns", async () => {
   fs.writeFileSync(psLog, "");
-  const report = independenceReport(process.pid);
+  const report = await independenceReport(process.pid);
   const firstCalls = loggedPs().length;
   assert.equal(report.ancestry[0]?.pid, process.pid);
   assert.equal(typeof report.independent, "boolean");
   fs.writeFileSync(psLog, "");
-  const again = independenceReport(process.pid);
+  const again = await independenceReport(process.pid);
   assert.equal(loggedPs().length, 0);
   assert.deepEqual(again, report);
   assert.ok(firstCalls >= 1);

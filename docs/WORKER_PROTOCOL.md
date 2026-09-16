@@ -1,0 +1,130 @@
+# Daemon ↔ Worker 协议
+
+一个契约，两个实现：TypeScript worker（`apps/worker/main.ts`，Windows 和默认 macOS 路径）与 Rust worker（`native/worker`，macOS，`TERMBRIDGE_WORKER_BIN` 选择；Rust daemon 默认用它）。daemon 一侧同样有两个实现：`apps/daemon`（TypeScript）与 `native/daemon`（Rust），两者对 worker 的行为相同。
+
+| 角色 | 位置 |
+|---|---|
+| 事实来源（zod schema） | `packages/worker-protocol/index.ts` |
+| 版本与上限常量 | `packages/protocol/constants.ts`（Rust 由 `build.rs` 生成 `contract.rs`，缺一个就编译失败） |
+| daemon 侧：校验每个回复和通知 | `apps/daemon/worker-client.ts`（`call()` / `notify()` / `onNotification`） |
+| TS worker：按 schema 校验入参 | `apps/worker/main.ts`（`checkedParams`） |
+| Rust 镜像 | `native/worker/src/wire.rs`（方法、通知）；`native/common/src/wire.rs`（`Run` 等落盘结构）、`boot.rs`（boot 文件）、`store.rs`（日志段与 index），worker 和 Rust daemon 共用 |
+| Rust daemon 侧 | `native/daemon/src/worker_client.rs`、`supervisor.rs`、`spawn.rs`（`TERMBRIDGE_DAEMON_BIN` 选择，见 [native/daemon/README.md](../native/daemon/README.md)） |
+| 守门测试 | `tests/integration/worker-contract.test.ts`：两个实现都跑，结果按 **strict** schema 校验，落盘文件用 daemon 自己的读取代码读回 |
+
+daemon 用宽松（loose）schema，未知字段透传；契约测试用严格（strict）schema，任何没写进 schema 的字段都会让测试失败。
+
+## 1. 启动：boot 文件
+
+daemon 把 `state/workers/boot/<id>.json`（0600，与 meta 文件分目录）写好，再用环境变量 `TERMBRIDGE_WORKER_BOOT` 把路径传给 worker。worker 读完立即删除，被拒绝时也删除，因为文件里有初始命令和额外环境变量。worker 没能读到它时（spawn 抛错、握手失败），daemon 在失败路径上删除；daemon 启动时还会清理超过 5 分钟的残留 boot 文件，以及旧版本留在 `state/workers/` 下的 `*.boot.json`。
+
+worker **不从 `TERMBRIDGE_HOME` 推导任何路径，也不读 `config.json`**。状态树布局和配置只归 daemon 管，全部解析好放进 boot 文件：
+
+| 字段 | 含义 |
+|---|---|
+| `boot_version` | 当前为 `2`。不一致时 worker 以退出码 2 退出，stderr 写明原因 |
+| `id` / `generation` / `command` / `cwd` / `cols` / `rows` / `keep_awake` / `env` | 终端本身 |
+| `daemon_build_id` | 拉起它的 daemon 构建，用于 `runtime.build_id` |
+| `paths.state_root` | 状态根目录。启动完成后 worker 不会重建它 |
+| `paths.watch_state_root` | 为 true 时，状态根被删除或替换，worker 立即退出（显式设置了 `TERMBRIDGE_HOME` 时为 true，与之前行为一致） |
+| `paths.socket` / `token_file` / `diagnostics_file` / `workers_dir` / `meta_file` / `log_dir` / `exit_file` / `checkpoint_file` / `run_dir` | worker 读写的每一个位置 |
+| `config.*` | 见 §6 |
+
+两个 worker 都只使用 boot 里给出的路径。TS worker 启动时把状态根和诊断文件钉在 boot 的值上（`pinStateRoot`、`pinDiagnosticsFile`），此后私有目录防护等仍然参考状态根的辅助函数也与 daemon 一致。
+
+worker 仍然读取的环境变量：`TERMBRIDGE_WORKER_BOOT`、`TERMBRIDGE_WORKER_ID` / `TERMBRIDGE_GENERATION`（只用于进程识别和测试清理）、`TERMBRIDGE_SHELL` / `TERMBRIDGE_ZDOTDIR`（选择 shell）、`TERMBRIDGE_WORKER_ORPHAN_MS`、`TERMBRIDGE_DIAGNOSTICS=off`，以及测试开关 `TERMBRIDGE_TEST_FAIL_JOURNAL_OPEN`。`TERMBRIDGE_WORKER_BOOT` 不会传给 shell。
+
+## 2. 传输
+
+- 使用 Unix socket `paths.socket`，socket 文件 0600，目录 0700。帧格式为 4 字节大端长度加 UTF-8 JSON，单帧上限 16 MiB。
+- 消息是 JSON-RPC 2.0，每条都带 `auth`（`auth.token` 的内容，常量时间比较）。替换 token 文件即可轮换密钥。
+- 没有 `id` 的消息是通知。worker 只接受 `send` 和 `unsubscribe` 两种通知，不合规的通知直接丢弃。
+
+| 错误码 | 含义 |
+|---|---|
+| `-32601` | 未知方法，消息为 `unknown method <name>` |
+| `-32602` | 参数不合规。**不做类型转换**：数字字段传字符串、正整数字段传 0、params 不是对象，都会返回这个错误 |
+| `-32603` | 处理失败。`data.code` 为 `RESOURCE_EXHAUSTED`（EMFILE/ENOSPC/ENOMEM 等）或 `INVALID_ARGUMENT` |
+
+`send`、`run`、`search` 结果里的 `code` 以及错误的 `data.code` 取自 `WORKER_RESULT_CODES`（`OK`、`INVALID_ARGUMENT`、`TERMINAL_EXITED`、`RUN_BUSY`、`RUN_NOT_READY`、`INPUT_UNCONFIRMED`、`RESOURCE_EXHAUSTED`、`SEARCH_FAILED`）。strict schema 把两个 worker 限制在这个集合里；daemon 的 loose schema 接受任意字符串，并用 `reasonCodeOr` 把不认识的值归为调用方给定的默认码。
+| `-32001` | 认证失败 |
+
+## 3. 版本、能力与构建
+
+- `WORKER_PROTOCOL_VERSION = 2`。`ping` 返回 `protocol_version`、`worker_impl`（`node` / `rust`）、`worker_build_id`、`capabilities`。
+- `ping` 里没有 `protocol_version` 的 worker 视为版本 1，通常是升级前就在运行的 worker。daemon 仍然接管它，只是不向它推送 `config.update`（它自己读 `config.json`）。
+- 版本超出 daemon 支持的范围（`MIN_WORKER_PROTOCOL_VERSION..WORKER_PROTOCOL_VERSION`）时，接管会以 `WorkerProtocolVersionError` 拒绝；新拉起的 worker 直接判定启动失败，错误里附上 worker 日志。
+- **兼容规则**：只新增可选字段时不升版本；改名、删除字段、改类型或改变方法语义，都必须升版本。
+- 构建标识有两个：
+  - `runtime.build_id`：worker 所属的 TermBridge 构建。TS worker 报自己的，Rust worker 报拉起它的 daemon 的。
+  - `runtime.worker_build_id`：可执行文件自身的构建。TS worker 与 `build_id` 相同；Rust worker 是 `build.rs` 算出的源码哈希，可以用 `termbridge-worker --build-id` 查看。
+  - 诊断里的 `mixed_builds` 两个都比较，所以只重新编译了 Rust 二进制时，已经在跑的旧 worker 也会被标记出来。
+
+## 4. 方法
+
+参数和结果的完整定义以 schema 为准，下表只列语义。
+
+| 方法 | 参数 | 语义 |
+|---|---|---|
+| `ping` | — | 身份（pid、generation、ptyPid）、`durable_seq`、`exited`、版本与能力 |
+| `inspect` | `scrollback_lines?`（null 或省略表示全部）、`include_recent_ansi?`（false 时省略 `recent_output`）、`wait_for_screen?` | 屏幕快照、持久化状态、最近输出、命令集成状态 |
+| `read` | `from_seq?`、`from_offset?`、`max_bytes?`、`max_lines?` | 按 seq 读日志，事件 payload 为 base64。字段名沿用驼峰（`nextSeq` 等），属于版本 1 遗留，改名需要升版本 |
+| `search` | `query`、`regex?`、`max_hits?`、`from_seq?` | 结果为 `{ok:true,hits}` 或 `{ok:false,code:"SEARCH_FAILED",message}` |
+| `send` | `text`、`submit?` | 结果为 `{ok,code,message}`。NUL、超长、空文本等内容问题返回 `ok:false`，不是 RPC 错误 |
+| `resize` | `cols`、`rows`（正整数，worker 会钳到 20–400 和 5–120） | 返回实际生效的尺寸 |
+| `stop` | `force?` | 软停止发 Ctrl+C；强制停止先挂断 shell，再结束整个会话，先回复后执行 |
+| `shutdown` | — | 先回复，再停止、落盘、广播退出后结束进程 |
+| `subscribe` / `unsubscribe` | — | 是否接收 `terminal.output` |
+| `run` | `run`（CommandRun） | 提交跟踪命令。参数结构不合规返回 -32602；内容不合规（id 或 generation 对不上）返回 `ok:false, INVALID_ARGUMENT` |
+| `run.get` | `run_id` | 读取已保存的 run，没有时为 null |
+| `diagnostics` | — | `runtime`、持久化状态、内存 |
+| `set_keep_awake` | `keep_awake` | 持有或释放防睡眠断言 |
+| `config.update` | `config` | 协议 2，能力 `config.update`，见 §6 |
+
+## 5. 通知
+
+| 通知 | 接收方 | 说明 |
+|---|---|---|
+| `terminal.output` | 已 subscribe 的客户端 | 一批已落盘的输出 |
+| `terminal.seq` | 所有已认证客户端，节流 25 ms | 持久化水位 |
+| `terminal.run` | 所有已认证客户端 | 跟踪命令状态变化 |
+| `terminal.exit` | 所有已认证客户端 | shell 结束。worker 先写 `paths.exit_file`，再广播 |
+
+daemon 丢弃不合规的通知并记录诊断 `worker_protocol`，丢弃不会丢状态：输出和水位在下一次 read/ping 时补上，run 已由 worker 落盘，没收到的退出会在 worker 进程消失后从退出文件恢复。所有有序退出都会广播；只有 worker 被 SIGKILL 或关键任务崩溃（没有走到 finalize）时，daemon 才记录 LOST。
+
+## 6. 配置下发
+
+- boot 文件带完整的 `config`：`max_memory_bytes`、`max_segment_bytes`、`retention_max_disk_bytes`（`max_disk_mb_total / max_total`）、`retention_max_age_ms`、`scrollback_lines`、`checkpoint_interval_ms`、`allowed_shells`。换算在 `resolveWorkerConfig()` 里完成，worker 不再自己算。
+- 运行中只有两个保留配额（`retention_max_disk_bytes` 和 `retention_max_age_ms`）会在下一次清理时生效，其余字段只在启动时读取。
+- daemon 在接管 worker 时，以及每次心跳（3 s）时，把当前配置与上次推送给该 worker 的比较，有变化才发 `config.update`。修改配额后，正在运行的终端大约 3–5 s 内生效。
+- 没有 daemon 连着的孤儿 worker 收不到更新，继续使用最后一次拿到的配置。
+
+## 7. 落盘格式
+
+daemon 用下列代码读这些文件，全部经 `WorkerSchemas.disk.*` 校验，不合规的文件当作不存在：`packages/worker-meta`、`packages/output-store`（日志）、`packages/output-store/exit.ts`、`packages/screen-model/checkpoint.ts`、`packages/command-runs`。
+
+这些目录归 worker 所有，daemon 对它们只读：index 落后于 segment 文件时只在内存中修复，不写回。唯一的例外是 retention 清理，它只处理没有存活 worker 的目录。
+
+| 文件 | 格式 |
+|---|---|
+| `paths.meta_file`（`state/workers/<id>.json`） | `{id, generation, pid, startedAt, pipe, ptyPid, ptyStartedAt, encoding, shellKind}`。worker 存活期间存在，daemon 靠它重新接管 |
+| `paths.log_dir/segment-NNNNNN.tblog` | 文件头为 4 字节魔数 `TBL1`，之后逐条记录：`u32 LE seq`、`u64 LE ts(ms)`、`u32 LE len`、payload。seq 在记录里只有 32 位，单个 generation 超过 2³² 条记录前需要改格式。旧的 JSONL 段仍然可读 |
+| `paths.log_dir/index.json` | `{oldestSeq, latestSeq, segments:[{file, firstSeq, lastSeq, bytes, createdAt, lastWriteAt?, positions?:[{seq, offset}]}]}`，其中 `positions` 大约每 16 KiB 一个。`createdAt`、`lastWriteAt` 是整数毫秒：写入方必须写整数（strict），读取方兼容旧版本重建 index 时写入的小数（loose） |
+| `paths.checkpoint_file` | 与 `inspect.screen` 相同的屏幕快照 |
+| `paths.exit_file` | 与 `terminal.exit` 相同 |
+| `paths.run_dir/<run_id>.json` | CommandRun。同目录下的 `ready`、`*.start`、`*.done` 标记和 `integration.sh` 是 worker 与自己的 shell 之间的约定，不属于本契约；但两个 worker 生成的脚本逐字节相同，由 `tests/fixtures/shell-integration` 同时锁定 |
+
+## 8. 允许的实现差异
+
+两个实现在契约内仍有已知差异（正则引擎、会话清理范围等），见 [native/worker/README.md](../native/worker/README.md#known-differences)。每一项差异都由测试钉住：契约测试对正则按实现分别断言文档化的行为；其他依赖差异的测试用 `tests/helpers/worker-impl.ts` 的 `onlyWorker()` 显式按实现跳过，并写明原因。
+
+以下曾经的差异已经消除，并由契约测试守住：长行搜索按 UTF-16 单元切窗、snippet 不切断代理对（与 daemon 的磁盘搜索逐条一致）；屏幕历史上限两边都是 `MAX_SCREEN_HISTORY_LINES`（2000，`resolveWorkerConfig` 统一下发）；`wait_for_screen` 在两边都保证屏幕已追上落盘输出；`soft_stop.child_states` 两边都是 `"<pgid> <状态字母>"`。
+
+## 9. 修改协议
+
+1. 改 `packages/worker-protocol/index.ts`，按 §3 的兼容规则判断是否升级 `WORKER_PROTOCOL_VERSION`。
+2. 两个 worker 同步实现，Rust 侧改 `wire.rs` / `boot.rs`。
+3. daemon 侧如果依赖新字段或新方法，在低版本或缺少对应能力的 worker 上要有降级路径。
+4. 在 `tests/integration/worker-contract.test.ts` 里覆盖新字段或新方法。先 `npm run build:worker`，这个文件会同时跑两个实现；`npm run test:integration:both` 会先编译 Rust，再让整套集成测试各跑一遍。
+   新增或修改常量只改 `packages/protocol/constants.ts`，Rust 侧重新编译即可。
+5. 更新本文档。

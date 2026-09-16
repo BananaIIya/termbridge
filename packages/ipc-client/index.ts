@@ -2,7 +2,6 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 
 import {
   encodeFrame,
@@ -10,6 +9,7 @@ import {
   FrameParser,
   PROTOCOL_VERSION,
   ReasonCode,
+  reasonCodeOr,
   RpcErrorCode,
   type JsonRpcFailure,
   type JsonRpcNotification,
@@ -17,9 +17,12 @@ import {
   type JsonRpcResponse,
   type ToolResult
 } from "../protocol/index.js";
-import { DAEMON_TASK_NAME, execFileHidden, launchAgentLabel, launchAgentPlistPath, pipeNameForUser, processExists, readOrCreateToken, readPidFile, stateRoot } from "../security/index.js";
-import { startDetachedProcess } from "../process-control/index.js";
-import { quotePosixArg } from "../platform/index.js";
+import { DAEMON_TASK_NAME, execFileHidden } from "../platform/index.js";
+import { daemonLaunch, repoRootFromHere } from "../entrypoints/index.js";
+import { launchAgentLabel, launchAgentPlistPath, pipeNameForUser, stateRoot } from "../state-paths/index.js";
+import { processExists, startDetachedProcess } from "../process-control/index.js";
+import { readOrCreateToken } from "../auth/index.js";
+import { readPidFile } from "../fs-safe/index.js";
 
 export class DaemonClient {
   private readonly session: IpcSession;
@@ -268,7 +271,7 @@ function mapRpcError(raw: JsonRpcFailure): ReturnType<typeof failResult> {
   const dataCode = (raw.error.data as { code?: string } | undefined)?.code;
   if (dataCode === ReasonCode.AUTH_FAILED) return failResult(ReasonCode.AUTH_FAILED, raw.error.message);
   if (dataCode && dataCode !== ReasonCode.DAEMON_UNAVAILABLE) {
-    return failResult(dataCode as typeof ReasonCode.INVALID_ARGUMENT, raw.error.message);
+    return failResult(reasonCodeOr(dataCode, ReasonCode.INVALID_ARGUMENT), raw.error.message);
   }
   if (raw.error.code === RpcErrorCode.AUTH) return failResult(ReasonCode.AUTH_FAILED, raw.error.message);
   if (raw.error.code === RpcErrorCode.METHOD_NOT_FOUND || raw.error.code === RpcErrorCode.INTERNAL) {
@@ -279,10 +282,6 @@ function mapRpcError(raw: JsonRpcFailure): ReturnType<typeof failResult> {
     return failResult(ReasonCode.DAEMON_UNAVAILABLE, message);
   }
   return failResult(ReasonCode.INVALID_ARGUMENT, raw.error.message);
-}
-
-export function launchArgs(entry: string): string[] {
-  return entry.endsWith(".js") ? [entry] : ["--import", import.meta.resolve("tsx"), entry];
 }
 
 export function startDaemonDetached(): number | undefined {
@@ -317,67 +316,13 @@ export function startDaemonDetached(): number | undefined {
       // task not installed; fall through
     }
   }
-  const entry = daemonEntry();
+  const { executable, args } = daemonLaunch();
   return startDetachedProcess({
-    executable: process.execPath,
-    args: launchArgs(entry),
+    executable,
+    args,
     cwd: repoRootFromHere(),
     env: { ...process.env }
   });
-}
-
-export function repoRootFromHere(): string {
-  let dir = path.dirname(fileURLToPath(import.meta.url));
-  for (let i = 0; i < 6; i += 1) {
-    if (fs.existsSync(path.join(dir, "package.json")) && fs.existsSync(path.join(dir, "apps", "daemon"))) {
-      return dir;
-    }
-    const parent = path.dirname(dir);
-    if (parent === dir) break;
-    dir = parent;
-  }
-  return path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
-}
-
-export function daemonEntry(): string {
-  const root = repoRootFromHere();
-  const compiled = path.join(root, "dist", "apps", "daemon", "main.js");
-  const source = path.join(root, "apps", "daemon", "main.ts");
-  if (fileURLToPath(import.meta.url).endsWith(".ts") && fs.existsSync(source)) return source;
-  if (fs.existsSync(compiled)) return compiled;
-  return source;
-}
-
-export function cliEntry(): string {
-  const root = repoRootFromHere();
-  const compiled = path.join(root, "dist", "apps", "cli", "main.js");
-  const source = path.join(root, "apps", "cli", "main.ts");
-  if (fileURLToPath(import.meta.url).endsWith(".ts") && fs.existsSync(source)) return source;
-  if (fs.existsSync(compiled)) return compiled;
-  return source;
-}
-
-export function claimPasteCommand(token: string): string {
-  const shim = process.platform === "win32"
-    ? path.join(stateRoot(), "bin", "termbridge.cmd")
-    : path.join(stateRoot(), "bin", "termbridge");
-  const parts = fs.existsSync(shim)
-    ? [shim, "claim", "--token", token]
-    : [process.execPath, ...launchArgs(cliEntry()), "claim", "--token", token];
-  const quoted = parts.map(quoteCmdArg).join(" ");
-  const home = process.env.TERMBRIDGE_HOME;
-  if (process.platform === "win32") {
-    const prefix = home ? `$env:TERMBRIDGE_HOME='${home.replace(/'/g, "''")}'; ` : "";
-    return `${prefix}& ${quoted}`;
-  }
-  const prefix = home ? `TERMBRIDGE_HOME='${home.replace(/'/g, `'\\''`)}' ` : "";
-  return `${prefix}${quoted}`;
-}
-
-function quoteCmdArg(value: string): string {
-  if (process.platform !== "win32") return /^[A-Za-z0-9_.:/-]+$/.test(value) ? value : quotePosixArg(value);
-  if (/^[A-Za-z0-9_.:\\/-]+$/.test(value)) return value;
-  return `"${value.replace(/"/g, '\\"')}"`;
 }
 
 function sleep(ms: number): Promise<void> {

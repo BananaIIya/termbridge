@@ -3,37 +3,29 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { after, before, test } from "node:test";
+import { startDaemon, stopDaemon, type DaemonProcess } from "../helpers/daemon-process.js";
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), "tb-sigterm-"));
 process.env.TERMBRIDGE_HOME = home;
+
 process.env.TERMBRIDGE_DISABLE_NATIVE = "1";
 
-const { IpcServer } = await import("../../apps/daemon/ipc.js");
-const { Registry } = await import("../../apps/daemon/registry.js");
-const { SessionManager } = await import("../../apps/daemon/sessions.js");
 const { DaemonClient } = await import("../../packages/ipc-client/index.js");
-const { pipeNameForUser, processExists, readWorkerMeta, writePidFile } = await import("../../packages/security/index.js");
+const { processExists } = await import("../../packages/process-control/index.js");
+const { readWorkerMeta } = await import("../../packages/worker-meta/index.js");
 const { readTerminalExit } = await import("../../packages/output-store/exit.js");
 const { killHomeWorkers, removeTemporaryTestHome } = await import("../helpers/cleanup.js");
 
 
-let registry: Registry;
-let sessions: SessionManager;
-let ipc: IpcServer;
+let daemon: DaemonProcess;
 
 before(async () => {
-  registry = new Registry();
-  sessions = new SessionManager(registry);
-  ipc = new IpcServer(registry, sessions);
-  await ipc.listen(pipeNameForUser());
-  writePidFile({ pid: process.pid, startedAt: Date.now(), pipe: pipeNameForUser() });
+  daemon = await startDaemon(home);
 });
 
 after(async () => {
-  await sessions.disposeAll();
+  await stopDaemon(daemon);
   killHomeWorkers();
-  await ipc.close();
-  registry.close();
   removeTemporaryTestHome();
 });
 

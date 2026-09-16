@@ -1,7 +1,9 @@
 import fs from "node:fs";
 import path from "node:path";
 
-import { execFileHiddenAsync, normalizePath, cwdInProject, stateRoot } from "../security/index.js";
+import { execFileHiddenAsync } from "../platform/index.js";
+import { normalizePath, cwdInProject } from "../project-scope/index.js";
+import { stateRoot } from "../state-paths/index.js";
 import { looksLikeTuiFrame } from "../session-transcript/index.js";
 import { TerminalStatus, type ScreenSnapshot, type TerminalSummary } from "../protocol/index.js";
 
@@ -127,7 +129,9 @@ export function nativeScreen(native: NativeTerminal): ScreenSnapshot {
     alt_screen: true,
     visible: native.screen,
     scrollback: native.scrollback.slice(-INSPECT_SCROLLBACK_LINES),
-    version: nativeSeq(native)
+    version: nativeSeq(native),
+    // A console buffer sample, not a parsed byte stream: nothing can be dropped.
+    dropped_bytes: 0
   };
 }
 

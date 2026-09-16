@@ -1,7 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
 
-import { ensureStateDirs, stateRoot } from "../security/index.js";
+import { ensureStateDirs } from "../fs-safe/index.js";
+import { stateRoot } from "../state-paths/index.js";
 
 /**
  * Append-only record of events that are too rare to catch by running the suite
@@ -32,7 +33,15 @@ export function diagnosticsEnabled(): boolean {
   return process.env.TERMBRIDGE_DIAGNOSTICS !== "off";
 }
 
+let pinnedDiagnosticsFile: string | null = null;
+
+/** A worker records into the file its boot names (paths.diagnostics_file). */
+export function pinDiagnosticsFile(file: string): void {
+  pinnedDiagnosticsFile = file;
+}
+
 export function diagnosticsPath(): string {
+  if (pinnedDiagnosticsFile) return pinnedDiagnosticsFile;
   // An override lets a test, or a run being watched deliberately, collect into a
   // file of its own instead of the daemon's.
   return process.env.TERMBRIDGE_DIAGNOSTICS_FILE || path.join(stateRoot(), "diagnostics.jsonl");
@@ -54,12 +63,23 @@ function rotate(file: string): void {
 }
 
 /** Best effort by design: a diagnostic must never break what it observes. */
+let overrideDirEnsured = false;
+
 export function recordDiagnostic(kind: string, data: Record<string, unknown> = {}): void {
   if (!diagnosticsEnabled()) return;
   try {
     const file = diagnosticsPath();
-    if (!process.env.TERMBRIDGE_DIAGNOSTICS_FILE) ensureStateDirs();
-    rotate(file);
+    if (process.env.TERMBRIDGE_DIAGNOSTICS_FILE) {
+      // A collection file is the caller's to bound. Rotating it would drop the
+      // very events a multi-hour isolated run is trying to keep.
+      if (!overrideDirEnsured) {
+        fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+        overrideDirEnsured = true;
+      }
+    } else {
+      ensureStateDirs();
+      rotate(file);
+    }
     fs.appendFileSync(file, `${JSON.stringify({ at: Date.now(), kind, ...data })}\n`, { mode: 0o600 });
   } catch {
     // ignore

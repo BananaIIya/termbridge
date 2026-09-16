@@ -1,7 +1,7 @@
 import path from "node:path";
 
-import { execFileHidden } from "../../packages/security/index.js";
-import { cacheHit, cacheMiss } from "../../packages/protocol/index.js";
+import { execFileHiddenAsync } from "../platform/index.js";
+import { cacheHit, cacheMiss } from "../protocol/cache-stats.js";
 
 export type ProcessInfo = {
   pid: number;
@@ -10,32 +10,35 @@ export type ProcessInfo = {
   cmd: string;
 };
 
-const FORBIDDEN_NAME = /^(codex|chatgpt|termbridge-mcp)(\.exe)?$/i;
-const FORBIDDEN_CMD = /\/(?:Codex|ChatGPT)\.app\/|termbridge-mcp|@openai[\\/]codex|chatgpt\.exe|\\codex\.exe/i;
-const INDEPENDENCE_CACHE_MS = 30_000;
-
-type IndependenceReport = {
+export type IndependenceReport = {
   independent: boolean;
   reason: string | null;
   ancestry: ProcessInfo[];
 };
 
+const FORBIDDEN_NAME = /^(codex|chatgpt|termbridge-mcp)(\.exe)?$/i;
+const FORBIDDEN_CMD = /\/(?:Codex|ChatGPT)\.app\/|termbridge-mcp|@openai[\\/]codex|chatgpt\.exe|\\codex\.exe/i;
+const INDEPENDENCE_CACHE_MS = 30_000;
+
 let independenceCache: { pid: number; at: number; value: IndependenceReport } | null = null;
 
-export function processAncestry(pid: number, depth = 8): ProcessInfo[] {
-  if (process.platform !== "win32") {
-    return unixAncestry(pid, depth);
-  }
-  return windowsAncestry(pid, depth);
+/** `pid` and its ancestors, nearest first, without blocking the event loop. */
+export function processAncestry(pid: number, depth = 8): Promise<ProcessInfo[]> {
+  return process.platform === "win32" ? windowsAncestry(pid, depth) : unixAncestry(pid, depth);
 }
 
-export function independenceReport(pid: number): IndependenceReport {
+/**
+ * Whether `pid` runs outside Codex and termbridge-mcp: a daemon started from
+ * inside one of them dies with its host. Cached for 30 s, since health and
+ * doctor ask often and ancestry does not change under a running process.
+ */
+export async function independenceReport(pid: number): Promise<IndependenceReport> {
   if (independenceCache && independenceCache.pid === pid && Date.now() - independenceCache.at < INDEPENDENCE_CACHE_MS) {
     cacheHit("process.ancestry");
     return independenceCache.value;
   }
   cacheMiss("process.ancestry");
-  const ancestry = processAncestry(pid);
+  const ancestry = await processAncestry(pid);
   let value: IndependenceReport = { independent: true, reason: null, ancestry };
   for (const proc of ancestry.slice(1)) {
     if (FORBIDDEN_NAME.test(proc.name) || FORBIDDEN_CMD.test(proc.cmd)) {
@@ -51,7 +54,7 @@ export function independenceReport(pid: number): IndependenceReport {
   return value;
 }
 
-function windowsAncestry(pid: number, depth: number): ProcessInfo[] {
+async function windowsAncestry(pid: number, depth: number): Promise<ProcessInfo[]> {
   const safePid = Math.max(0, Math.floor(pid));
   const safeDepth = Math.max(1, Math.min(16, Math.floor(depth)));
   const script = [
@@ -69,7 +72,7 @@ function windowsAncestry(pid: number, depth: number): ProcessInfo[] {
     "}"
   ].join("; ");
   try {
-    const output = execFileHidden("powershell.exe", ["-NoProfile", "-Command", script]).trim();
+    const output = (await execFileHiddenAsync("powershell.exe", ["-NoProfile", "-Command", script])).trim();
     if (!output) return [];
     const chain: ProcessInfo[] = [];
     for (const line of output.split(/\r?\n/)) {
@@ -83,12 +86,12 @@ function windowsAncestry(pid: number, depth: number): ProcessInfo[] {
   }
 }
 
-function unixAncestry(pid: number, depth: number): ProcessInfo[] {
+async function unixAncestry(pid: number, depth: number): Promise<ProcessInfo[]> {
   const chain: ProcessInfo[] = [];
   let current = pid;
   for (let i = 0; i < depth && current > 1; i += 1) {
     try {
-      const stat = execFileHidden("ps", ["-o", "pid=,ppid=,comm=,args=", "-p", String(current)]).trim();
+      const stat = (await execFileHiddenAsync("ps", ["-o", "pid=,ppid=,comm=,args=", "-p", String(current)], { timeout: 2000 })).trim();
       const match = stat.match(/^\s*(\d+)\s+(\d+)\s+(\S+)\s+(.*)$/);
       if (!match) break;
       const args = match[4] || "";

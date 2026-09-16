@@ -2,8 +2,10 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 
-import { execFileHidden, execFileHiddenAsync, processExists, stateRoot } from "../security/index.js";
+import { execFileHidden, execFileHiddenAsync } from "../platform/index.js";
+import { stateRoot } from "../state-paths/index.js";
 import { cacheExtra, cacheHit, cacheMiss } from "../protocol/cache-stats.js";
+import { recordDiagnostic } from "../diagnostics/index.js";
 
 const JOB_HOLDER_SCRIPT = `
 param([Parameter(Mandatory=$true)][int]$ParentPid)
@@ -70,70 +72,204 @@ Write-Output 'OK'
 [Console]::OpenStandardInput().ReadToEnd() | Out-Null
 `.trim();
 
-export function killProcessTree(pid?: number | null): void {
-  if (!pid || !processExists(pid)) return;
-  if (process.platform === "win32") {
-    try {
-      execFileHidden("taskkill.exe", ["/T", "/F", "/PID", String(pid)], { stdio: "ignore" });
-    } catch {
-      try {
-        process.kill(pid);
-      } catch {
-        // ignore
-      }
+export type KillTreeOptions = {
+  /** Grace period between SIGTERM and SIGKILL. The wait ends early once every target is gone. */
+  waitMs?: number;
+  /**
+   * The root is an interactive shell ending its terminal. It gets SIGHUP, which
+   * zsh and bash treat as a closed terminal: save history, hang up their jobs,
+   * exit within milliseconds. SIGTERM alone is ignored by an interactive shell,
+   * which made every stop wait out the grace period and SIGKILL it. Every other
+   * target also gets SIGHUP before SIGTERM.
+   */
+  hangup?: boolean;
+  /**
+   * Also end processes still attached to the root's terminal that are no longer
+   * under it in the process tree, such as `(cmd &)` or a job whose parent exited.
+   * Read from the same process-table snapshot, while the root still owns the tty.
+   */
+  sameTerminal?: boolean;
+};
+
+type KillTarget = { pid: number; startedAt: number | null };
+type KillPlan = { pid: number; targets: KillTarget[]; refreshed: boolean; hangup: boolean };
+
+/**
+ * What a tree kill will signal, from one process-table snapshot taken while the
+ * root still exists. Interactive Unix shells put foreground/background jobs in
+ * separate groups, so killing only -shellPid misses those jobs. A start time the
+ * table did not carry stays null here; the caller fills it in.
+ */
+function targetsFromTable(pid: number, rows: ProcessTableRow[], options?: KillTreeOptions): KillTarget[] {
+  const descendants: KillTarget[] = [];
+  const seen = new Set<number>([pid]);
+  const visit = (parent: number): void => {
+    for (const row of rows) {
+      if (!row.pid || row.ppid !== parent || seen.has(row.pid)) continue;
+      seen.add(row.pid);
+      descendants.push({ pid: row.pid, startedAt: row.startedAt });
+      visit(row.pid);
     }
-    return;
+  };
+  visit(pid);
+  const tty = rows.find((row) => row.pid === pid)?.tty;
+  if (options?.sameTerminal && tty && !/^\?+$/.test(tty)) {
+    for (const row of rows) {
+      if (!row.pid || row.tty !== tty || seen.has(row.pid) || row.pid === process.pid) continue;
+      seen.add(row.pid);
+      descendants.push({ pid: row.pid, startedAt: row.startedAt });
+    }
   }
-  // Interactive Unix shells put foreground/background jobs in separate groups.
-  // Killing only -shellPid misses those jobs. Snapshot descendants while the
-  // shell still exists and verify their identities before signalling each one.
-  const descendants: Array<{ pid: number; startedAt: number | null }> = [];
+  return descendants.reverse();
+}
+
+/** Snapshot what a tree kill will signal, while the root still exists. */
+function planKill(pid: number, options?: KillTreeOptions): KillPlan {
+  let targets: KillTarget[] = [];
   try {
-    const rows = readProcessTable();
-    const visit = (parent: number, seen = new Set<number>([pid])): void => {
-      for (const row of rows) {
-        if (!row.pid || row.ppid !== parent || seen.has(row.pid)) continue;
-        seen.add(row.pid);
-        // On macOS the start time came out of the same table read; elsewhere it
-        // comes from /proc, which costs no process spawn either way.
-        descendants.push({ pid: row.pid, startedAt: row.startedAt ?? processStartTime(row.pid, { fresh: true }) });
-        visit(row.pid, seen);
-      }
-    };
-    visit(pid);
+    targets = targetsFromTable(pid, readProcessTable(), options);
   } catch {
     // Group signalling still handles the shell if process enumeration fails.
   }
+  // On macOS the start time came out of the same table read; elsewhere it comes
+  // from /proc, which costs no process spawn either way.
+  for (const target of targets) target.startedAt ??= processStartTime(target.pid, { fresh: true });
   // Refresh every descendant's start time in one pass. The identity check below
   // still compares against data read after the snapshot -- so a pid recycled in
   // between is refused -- without spawning `ps` once per descendant.
-  const refreshed = primeStartTimes(descendants.map((child) => child.pid));
-  const youngestFirst = descendants.slice().reverse();
-  const signalTree = (signal: NodeJS.Signals): void => {
-    for (const child of youngestFirst) {
-      if (!processMatchesStartStrict(child.pid, child.startedAt, { fresh: !refreshed })) continue;
-      try { process.kill(child.pid, signal); } catch { /* already exited */ }
-    }
+  const refreshed = primeStartTimes(targets.map((child) => child.pid));
+  return { pid, targets, refreshed, hangup: Boolean(options?.hangup) };
+}
+
+/** planKill without a synchronous spawn: the table read and the start-time
+ *  refresh both run off the event loop. */
+async function planKillAsync(pid: number, options?: KillTreeOptions): Promise<KillPlan> {
+  let targets: KillTarget[] = [];
+  try {
+    targets = targetsFromTable(pid, await readProcessTableAsync(), options);
+  } catch {
+    // Group signalling still handles the shell if process enumeration fails.
+  }
+  // /proc reads cost no spawn. On macOS the table carried the start time; one it
+  // could not parse stays unknown, and the fail-closed check skips that pid.
+  if (process.platform !== "darwin") {
+    for (const target of targets) target.startedAt ??= processStartTime(target.pid, { fresh: true });
+  }
+  const plan: KillPlan = { pid, targets, refreshed: false, hangup: Boolean(options?.hangup) };
+  plan.refreshed = await refreshPlanAsync(plan);
+  return plan;
+}
+
+/**
+ * Re-read every target's start time into the cache with one spawn, so the
+ * identity checks in signalPlan compare against data read just now and spawn
+ * nothing themselves. False when the read failed: signalPlan then falls back
+ * to its own fresh per-pid reads.
+ */
+async function refreshPlanAsync(plan: KillPlan): Promise<boolean> {
+  if (plan.targets.length === 0) return true;
+  return rememberStartTimesAsync(plan.targets.map((target) => target.pid));
+}
+
+function signalPlan(plan: KillPlan, signal: NodeJS.Signals, withGroup: boolean): void {
+  for (const child of plan.targets) {
+    if (!processMatchesStartStrict(child.pid, child.startedAt, { fresh: !plan.refreshed })) continue;
+    try { process.kill(child.pid, signal); } catch { /* already exited */ }
+  }
+  if (!withGroup) return;
+  try {
+    process.kill(-plan.pid, signal);
+  } catch {
     try {
-      process.kill(-pid, signal);
+      process.kill(plan.pid, signal);
     } catch {
-      try {
-        process.kill(pid, signal);
-      } catch {
-        // ignore
-      }
+      // ignore
     }
-  };
-  signalTree("SIGTERM");
-  sleepSync(1500);
-  signalTree("SIGKILL");
+  }
+}
+
+function beginKill(plan: KillPlan): void {
+  if (plan.hangup) {
+    try { process.kill(plan.pid, "SIGHUP"); } catch { /* already exited */ }
+    signalPlan(plan, "SIGHUP", false);
+  }
+  signalPlan(plan, "SIGTERM", true);
+}
+
+/** Liveness only (kill 0) while waiting; identities are re-checked before SIGKILL. */
+function planStillRunning(plan: KillPlan): boolean {
+  return processExists(plan.pid) || plan.targets.some((child) => processExists(child.pid));
+}
+
+export function killProcessTree(pid?: number | null, options?: KillTreeOptions): void {
+  if (!pid || !processExists(pid)) return;
+  if (process.platform === "win32") {
+    killWindowsTree(pid);
+    return;
+  }
+  const plan = planKill(pid, options);
+  beginKill(plan);
+  const deadline = Date.now() + (options?.waitMs ?? 1500);
+  while (Date.now() < deadline && planStillRunning(plan)) {
+    sleepSync(Math.min(25, Math.max(1, deadline - Date.now())));
+  }
+  signalPlan(plan, "SIGKILL", true);
+}
+
+/**
+ * The same kill without blocking the event loop during the grace period. A
+ * worker must keep reading its PTY meanwhile: a shell that is hanging up writes
+ * to the terminal (job notices, history), and blocks there if nobody reads,
+ * until the grace period ends and it is SIGKILLed after all.
+ */
+export async function killProcessTreeAsync(pid?: number | null, options?: KillTreeOptions): Promise<void> {
+  if (!pid || !processExists(pid)) return;
+  if (process.platform === "win32") {
+    await killWindowsTreeAsync(pid);
+    return;
+  }
+  // Every read here is asynchronous too: in the daemon a synchronous `ps` stalls
+  // every terminal and client, not just the one being killed.
+  const plan = await planKillAsync(pid, options);
+  beginKill(plan);
+  const deadline = Date.now() + (options?.waitMs ?? 1500);
+  while (Date.now() < deadline && planStillRunning(plan)) {
+    await new Promise((resolve) => setTimeout(resolve, Math.min(25, Math.max(1, deadline - Date.now()))));
+  }
+  // The grace period is long enough for a pid to be reused: verify survivors again.
+  if (plan.targets.some((target) => processExists(target.pid))) plan.refreshed = await refreshPlanAsync(plan);
+  signalPlan(plan, "SIGKILL", true);
+}
+
+function killWindowsTree(pid: number): void {
+  try {
+    execFileHidden("taskkill.exe", ["/T", "/F", "/PID", String(pid)], { stdio: "ignore" });
+  } catch {
+    try {
+      process.kill(pid);
+    } catch {
+      // ignore
+    }
+  }
+}
+
+async function killWindowsTreeAsync(pid: number): Promise<void> {
+  try {
+    await execFileHiddenAsync("taskkill.exe", ["/T", "/F", "/PID", String(pid)]);
+  } catch {
+    try {
+      process.kill(pid);
+    } catch {
+      // ignore
+    }
+  }
 }
 
 function sleepSync(ms: number): void {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
-type ProcessTableRow = { pid: number; ppid: number; startedAt: number | null };
+type ProcessTableRow = { pid: number; ppid: number; tty: string; startedAt: number | null };
 
 /**
  * One process-table read. macOS has no /proc, so every start time otherwise
@@ -141,19 +277,33 @@ type ProcessTableRow = { pid: number; ppid: number; startedAt: number | null };
  * collapses "enumerate the tree" into a single spawn.
  */
 function readProcessTable(): ProcessTableRow[] {
+  const [file, args] = processTableCommand();
+  return parseProcessTable(execFileHidden(file, args, { env: PS_ENV(), timeout: 2000 }));
+}
+
+async function readProcessTableAsync(): Promise<ProcessTableRow[]> {
+  const [file, args] = processTableCommand();
+  return parseProcessTable(await execFileHiddenAsync(file, args, { env: PS_ENV(), timeout: 2000, maxBuffer: 16 * 1024 * 1024 }));
+}
+
+/** lstart is only parseable in a fixed locale and zone. */
+const PS_ENV = (): NodeJS.ProcessEnv => ({ ...process.env, LC_ALL: "C", TZ: "UTC" });
+
+function processTableCommand(): [string, string[]] {
   const darwin = process.platform === "darwin";
-  const output = execFileHidden(darwin ? "/bin/ps" : "ps", ["-axo", darwin ? "pid=,ppid=,lstart=" : "pid=,ppid="], {
-    env: { ...process.env, LC_ALL: "C", TZ: "UTC" },
-    timeout: 2000
-  });
+  return [darwin ? "/bin/ps" : "ps", ["-axo", darwin ? "pid=,ppid=,tty=,lstart=" : "pid=,ppid=,tty="]];
+}
+
+function parseProcessTable(output: string): ProcessTableRow[] {
   const rows: ProcessTableRow[] = [];
   for (const line of output.trim().split(/\r?\n/)) {
-    const match = /^\s*(\d+)\s+(\d+)\s*(.*)$/.exec(line);
+    const match = /^\s*(\d+)\s+(\d+)\s+(\S+)\s*(.*)$/.exec(line);
     if (!match) continue;
     rows.push({
       pid: Number(match[1]),
       ppid: Number(match[2]),
-      startedAt: parsePsLstartUtc(match[3]!.trim())
+      tty: match[3]!,
+      startedAt: parsePsLstartUtc(match[4]!.trim())
     });
   }
   return rows;
@@ -181,6 +331,63 @@ export function refreshStartTimes(pids: number[]): boolean {
     return !cached || now - cached.at >= START_TIME_CACHE_MS;
   });
   return primeStartTimes(stale);
+}
+
+/** refreshStartTimes without a synchronous spawn, and without a minimum batch:
+ *  `ps -p` takes a list, so one small spawn serves any number of pids. */
+export async function refreshStartTimesAsync(pids: number[]): Promise<boolean> {
+  if (process.platform !== "darwin") return false;
+  const now = Date.now();
+  const stale = pids.filter((pid) => {
+    const cached = startTimeCache.get(pid);
+    return !cached || now - cached.at >= START_TIME_CACHE_MS;
+  });
+  if (stale.length === 0) return true;
+  return rememberStartTimesAsync(stale);
+}
+
+/**
+ * Read the start time of every pid now and cache it, a pid that no longer exists
+ * as unknown. One `ps -p` spawn on macOS, /proc reads elsewhere, one PowerShell
+ * call per pid on Windows. False when the read itself failed, so nothing was
+ * learned and callers must not treat the cache as fresh.
+ */
+async function rememberStartTimesAsync(pids: number[]): Promise<boolean> {
+  const unique = [...new Set(pids.filter((pid) => Number.isInteger(pid) && pid > 0))];
+  // A pid that does not exist is unknown without asking ps. It also must not
+  // reach ps: one out-of-range pid makes `ps -p` print nothing for the others.
+  const live = unique.filter((pid) => {
+    if (processExists(pid)) return true;
+    rememberStartTime(pid, null);
+    return false;
+  });
+  if (live.length === 0) return true;
+  cacheExtra("process.startTime", "ps", 1);
+  if (process.platform !== "darwin") {
+    await Promise.all(live.map(async (pid) => rememberStartTime(pid, await readProcessStartTimeAsync(pid))));
+    return true;
+  }
+  let output: string;
+  try {
+    output = await execFileHiddenAsync("/bin/ps", ["-p", live.join(","), "-o", "pid=,lstart="], { env: PS_ENV(), timeout: 2000 });
+  } catch (error) {
+    // ps exits 1 when every pid exited since the check above; anything else is a failed read.
+    const failed = error as { code?: unknown; stdout?: unknown };
+    if (failed.code !== 1 || typeof failed.stdout !== "string") return false;
+    output = failed.stdout;
+  }
+  const found = new Set<number>();
+  for (const line of output.trim().split(/\r?\n/)) {
+    const match = /^\s*(\d+)\s+(.*)$/.exec(line);
+    if (!match) continue;
+    const pid = Number(match[1]);
+    rememberStartTime(pid, parsePsLstartUtc(match[2]!.trim()));
+    found.add(pid);
+  }
+  for (const pid of live) {
+    if (!found.has(pid)) rememberStartTime(pid, null);
+  }
+  return true;
 }
 
 /**
@@ -262,6 +469,21 @@ export function processStartTime(pid: number, options?: { fresh?: boolean }): nu
   return rememberStartTime(pid, readProcessStartTime(pid));
 }
 
+/** processStartTime without a synchronous spawn. */
+export async function processStartTimeAsync(pid: number, options?: { fresh?: boolean }): Promise<number | null> {
+  if (!Number.isInteger(pid) || pid <= 0) return null;
+  if (!options?.fresh) {
+    const cached = startTimeCache.get(pid);
+    if (cached && Date.now() - cached.at < START_TIME_CACHE_MS) {
+      cacheHit("process.startTime");
+      return cached.value;
+    }
+  }
+  cacheMiss("process.startTime");
+  if (!(await rememberStartTimesAsync([pid]))) return rememberStartTime(pid, null);
+  return startTimeCache.get(pid)?.value ?? null;
+}
+
 /** Linux /proc/<pid>/stat field 22 is ticks since boot; convert to wall-clock ms. */
 function procStartTimeMs(pid: number): number | null {
   try {
@@ -294,16 +516,27 @@ function readProcessStartTime(pid: number): number | null {
     return procStartTimeMs(pid);
   }
   try {
-    const output = execFileHidden("powershell.exe", [
-      "-NoProfile",
-      "-Command",
-      `[DateTimeOffset]::new((Get-Process -Id ${Math.floor(pid)} -ErrorAction Stop).StartTime.ToUniversalTime()).ToUnixTimeMilliseconds()`
-    ]).trim();
+    const output = execFileHidden("powershell.exe", ["-NoProfile", "-Command", windowsStartTimeScript(pid)]).trim();
     const ms = Number(output);
     return Number.isFinite(ms) ? ms : null;
   } catch {
     return null;
   }
+}
+
+async function readProcessStartTimeAsync(pid: number): Promise<number | null> {
+  if (process.platform !== "win32") return procStartTimeMs(pid);
+  try {
+    const output = (await execFileHiddenAsync("powershell.exe", ["-NoProfile", "-Command", windowsStartTimeScript(pid)])).trim();
+    const ms = Number(output);
+    return Number.isFinite(ms) ? ms : null;
+  } catch {
+    return null;
+  }
+}
+
+function windowsStartTimeScript(pid: number): string {
+  return `[DateTimeOffset]::new((Get-Process -Id ${Math.floor(pid)} -ErrorAction Stop).StartTime.ToUniversalTime()).ToUnixTimeMilliseconds()`;
 }
 
 export function processMatchesStart(
@@ -341,9 +574,41 @@ export function processMatchesStartStrict(
  * Destructive variant: fail closed. Unlike processMatchesStart, an unknown
  * start time or an unreadable one refuses the kill.
  */
-export function killProcessTreeIfStarted(pid?: number | null, startedAt?: number | null): boolean {
+export function killProcessTreeIfStarted(pid?: number | null, startedAt?: number | null, options?: KillTreeOptions): boolean {
   if (!processMatchesStartStrict(pid ?? 0, startedAt, { fresh: true })) return false;
-  killProcessTree(pid!);
+  killProcessTree(pid!, options);
+  return true;
+}
+
+/** processMatchesStart without a synchronous spawn. */
+export async function processMatchesStartAsync(
+  pid: number,
+  startedAt: number | null | undefined,
+  options?: { fresh?: boolean }
+): Promise<boolean> {
+  if (!pid || !processExists(pid)) return false;
+  if (startedAt == null) return true;
+  const current = await processStartTimeAsync(pid, options);
+  if (current == null) return true;
+  return Math.abs(current - startedAt) <= START_TIME_TOLERANCE_MS;
+}
+
+/** processMatchesStartStrict without a synchronous spawn. */
+export async function processMatchesStartStrictAsync(
+  pid: number,
+  startedAt: number | null | undefined,
+  options?: { fresh?: boolean }
+): Promise<boolean> {
+  if (!pid || !processExists(pid)) return false;
+  if (startedAt == null) return false;
+  const current = await processStartTimeAsync(pid, { fresh: options?.fresh ?? true });
+  if (current == null) return false;
+  return current === startedAt;
+}
+
+export async function killProcessTreeIfStartedAsync(pid?: number | null, startedAt?: number | null, options?: KillTreeOptions): Promise<boolean> {
+  if (!(await processMatchesStartStrictAsync(pid ?? 0, startedAt, { fresh: true }))) return false;
+  await killProcessTreeAsync(pid!, options);
   return true;
 }
 
@@ -353,6 +618,22 @@ export type TerminalGroups = {
   /** Process group the terminal currently sends its signals to. */
   foreground: number;
 };
+
+/** Darwin `ps` tpgid when the session has no foreground process group (NO_PGID). */
+export const NO_FOREGROUND_PGID = 100_000;
+
+/** True only when a job process group holds the tty, not when the shell owns
+ *  it and not when Darwin reports no foreground group. */
+export function terminalHasForegroundJob(
+  groups: TerminalGroups | null | undefined,
+  childCount = 0
+): boolean {
+  if (childCount > 0) return true;
+  if (!groups) return false;
+  if (groups.foreground === groups.own) return false;
+  if (groups.foreground === NO_FOREGROUND_PGID) return false;
+  return true;
+}
 
 const PS_GROUP_ARGS = ["-o", "pgid=,tpgid="] as const;
 
@@ -442,6 +723,9 @@ const HANDOFF_POLL_MS = 25;
 
 export type PendingInterrupt = { cancel(): void };
 
+/** Extra structured fields for a deferred-interrupt diagnostic. Never command text. */
+export type InterruptContext = () => Record<string, unknown>;
+
 /**
  * Deliver a deferred SIGINT to a job that takes the terminal foreground just
  * after an interrupt was written.
@@ -460,29 +744,51 @@ export type PendingInterrupt = { cancel(): void };
 export function watchForForegroundHandoff(
   shellPid: number,
   startedAt?: number | null,
-  onSignalled?: () => void
+  onSignalled?: () => void,
+  context?: InterruptContext
 ): PendingInterrupt | null {
   if (process.platform === "win32") return null;
   if (!processMatchesStart(shellPid, startedAt)) return null;
+  const watchStartedAt = Date.now();
   const initial = terminalProcessGroups(shellPid);
+  const extra = (): Record<string, unknown> => {
+    try { return context?.() ?? {}; } catch { return {}; }
+  };
+  const groupsOf = (g: { own: number; foreground: number } | null | undefined) =>
+    g ? { own: g.own, foreground: g.foreground } : null;
+
+  const fire = (groups: { own: number; foreground: number }, how: "already_foreground" | "handoff"): void => {
+    try {
+      process.kill(-groups.foreground, "SIGINT");
+      onSignalled?.();
+    } catch {
+      // the job finished on its own
+    }
+    recordDiagnostic("soft_stop", {
+      outcome: "deferred_fired",
+      how,
+      waited_ms: Date.now() - watchStartedAt,
+      shell_pid: shellPid,
+      before: groupsOf(initial),
+      after: groupsOf(groups),
+      ...extra()
+    });
+  };
+
   // The handoff already completed, in the gap between the read that declined the
   // direct interrupt and this one. Nothing has signalled the job -- the gate saw
   // the shell still holding the terminal, and the byte we wrote landed in the
   // same unreliable window -- so signal it here instead of waiting for a handoff
   // that is already behind us.
   if (initial && initial.foreground !== initial.own) {
-    try {
-      process.kill(-initial.foreground, "SIGINT");
-      onSignalled?.();
-    } catch {
-      // the job finished on its own
-    }
+    fire(initial, "already_foreground");
     return null;
   }
   // An unreadable first snapshot is not "the shell is idle". Keep watching and
   // lock the group identity on the first successful read instead of dropping
   // the interrupt because one ps failed.
   let shellGroup = initial?.own ?? null;
+  let lastGroups = initial;
   const deadline = Date.now() + HANDOFF_WINDOW_MS;
   let timer: NodeJS.Timeout | null = null;
   let cancelled = false;
@@ -491,6 +797,17 @@ export function watchForForegroundHandoff(
     cancelled = true;
     if (timer) clearTimeout(timer);
     timer = null;
+  };
+
+  const expire = (): void => {
+    recordDiagnostic("soft_stop", {
+      outcome: "deferred_expired",
+      waited_ms: Date.now() - watchStartedAt,
+      shell_pid: shellPid,
+      before: groupsOf(initial),
+      after: groupsOf(lastGroups),
+      ...extra()
+    });
   };
 
   const poll = async (): Promise<void> => {
@@ -505,19 +822,18 @@ export function watchForForegroundHandoff(
     if (cancelled) return;
     if (!processMatchesStart(shellPid, startedAt)) return;
     if (groups) {
+      lastGroups = groups;
       if (shellGroup != null && groups.own !== shellGroup) return;
       if (shellGroup == null) shellGroup = groups.own;
       if (groups.foreground !== groups.own) {
-        try {
-          process.kill(-groups.foreground, "SIGINT");
-          onSignalled?.();
-        } catch {
-          // the job finished on its own
-        }
+        fire(groups, "handoff");
         return;
       }
     }
-    if (Date.now() >= deadline) return;
+    if (Date.now() >= deadline) {
+      expire();
+      return;
+    }
     timer = setTimeout(() => void poll(), HANDOFF_POLL_MS);
     timer.unref();
   };
@@ -895,4 +1211,15 @@ function jobHolderPath(): string {
     return file;
   }
   return file;
+}
+
+export function processExists(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return code === "EPERM" || code === "EACCES";
+  }
 }

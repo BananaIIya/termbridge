@@ -1,9 +1,10 @@
 import fs from "node:fs";
 import path from "node:path";
 
-import type { ScreenSnapshot } from "../protocol/index.js";
 import { cacheHit, cacheInvalidate, cacheMiss } from "../protocol/cache-stats.js";
-import { atomicWriteFileAsync, ensurePrivateDir, screensRoot } from "../security/index.js";
+import { atomicWriteFileAsync, ensurePrivateDir } from "../fs-safe/index.js";
+import { screensRoot } from "../state-paths/index.js";
+import { WorkerSchemas, type ScreenSnapshot } from "../worker-protocol/index.js";
 
 const checkpointMemo = new Map<string, { mtime: number; snap: ScreenSnapshot }>();
 const CHECKPOINT_MEMO_MAX = 64;
@@ -12,27 +13,13 @@ function checkpointKey(terminalId: string, generation: number): string {
   return `${terminalId}:${generation}`;
 }
 
-function validSnapshot(value: unknown): value is ScreenSnapshot {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-  const snap = value as ScreenSnapshot;
-  return Number.isInteger(snap.cols) && snap.cols > 0
-    && Number.isInteger(snap.rows) && snap.rows > 0
-    && Array.isArray(snap.visible)
-    && Array.isArray(snap.scrollback)
-    && Number.isFinite(Number(snap.version));
-}
-
 export function checkpointPath(terminalId: string, generation: number): string {
   return path.join(screensRoot(), terminalId, String(generation), "checkpoint.json");
 }
 
-/** Async atomic checkpoint write: the worker writes these on its output hot path. */
-export async function writeScreenCheckpoint(
-  terminalId: string,
-  generation: number,
-  snapshot: ScreenSnapshot
-): Promise<string> {
-  const file = checkpointPath(terminalId, generation);
+/** Async atomic checkpoint write to the worker's boot-assigned `checkpoint_file`,
+ *  on the worker's output hot path. */
+export async function writeScreenCheckpoint(file: string, snapshot: ScreenSnapshot): Promise<string> {
   ensurePrivateDir(path.dirname(file));
   await atomicWriteFileAsync(file, `${JSON.stringify(snapshot)}\n`, { fsync: false });
   return file;
@@ -56,12 +43,13 @@ export function readScreenCheckpoint(terminalId: string, generation: number): Sc
   }
   cacheMiss("screen.checkpoint");
   try {
-    const parsed: unknown = JSON.parse(fs.readFileSync(file, "utf8"));
-    if (!validSnapshot(parsed)) {
+    const checked = WorkerSchemas.disk.checkpoint.safeParse(JSON.parse(fs.readFileSync(file, "utf8")));
+    if (!checked.success) {
       cacheInvalidate("screen.checkpoint");
       checkpointMemo.delete(key);
       return null;
     }
+    const parsed = checked.data;
     if (checkpointMemo.size >= CHECKPOINT_MEMO_MAX) {
       const oldest = checkpointMemo.keys().next().value;
       if (oldest !== undefined) checkpointMemo.delete(oldest);

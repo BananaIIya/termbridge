@@ -1,8 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
-import { atomicWriteFileSync, ensurePrivateDir, restrictToCurrentUser } from "../../packages/security/index.js";
-import { runDirectory, readSavedRun, runFinished, type CommandRun } from "../../packages/command-runs/index.js";
+import { atomicWriteFileSync, ensurePrivateDir, restrictToCurrentUser } from "../../packages/fs-safe/index.js";
+import { readSavedRun, runFinished, type CommandRun } from "../../packages/command-runs/index.js";
 import { ReasonCode } from "../../packages/protocol/index.js";
 import { integrationScript, executionScript, sourceScript } from "../../packages/command-runs/shell.js";
 import type { ShellKind } from "../../packages/terminal-core/index.js";
@@ -17,7 +17,7 @@ export class CommandRunner {
   private submitting = false;
   private closed = false;
   private interruptDeadline = 0;
-  private readonly timer: NodeJS.Timeout;
+  private timer: NodeJS.Timeout | null = null;
   lastError: string | null = null;
   cwd: string | null = null;
 
@@ -25,14 +25,37 @@ export class CommandRunner {
     write: (text: string) => void;
     seq: () => number;
     changed: (run: CommandRun) => void;
-  }) {
-    this.directory = runDirectory(id, generation);
+  }, directory: string) {
+    this.directory = directory;
     ensurePrivateDir(this.directory);
     const file = path.join(this.directory, shell === "bash" || shell === "zsh" ? "integration.sh" : "integration.ps1");
-    atomicWriteFileSync(file, integrationScript(this.directory, this.nonce, shell));
+    // Regenerated on every start and only read by this worker's shell: no fsync.
+    atomicWriteFileSync(file, integrationScript(this.directory, this.nonce, shell), { fsync: false });
     this.bootstrap = sourceScript(file, shell);
-    this.timer = setInterval(() => this.poll(), 75);
+    this.schedulePoll();
+  }
+
+  /**
+   * Poll markers every 20 ms while something waits on them (a tracked run, a
+   * submit, a soft stop's settle window) and once a second otherwise; prompt
+   * state is also read on demand by snapshot() and submit().
+   */
+  private schedulePoll(): void {
+    if (this.closed) return;
+    const fast = this.active !== null || this.submitting || this.interruptDeadline > 0;
+    this.timer = setTimeout(() => {
+      this.timer = null;
+      this.poll();
+      this.schedulePoll();
+    }, fast ? 20 : 1000);
     this.timer.unref();
+  }
+
+  /** Something now waits on the markers: switch to fast polling right away. */
+  private kick(): void {
+    if (this.timer) clearTimeout(this.timer);
+    this.timer = null;
+    this.schedulePoll();
   }
 
   snapshot() { this.poll(); return { ready: this.idle && !this.active && !this.submitting && !this.closed, cwd: this.cwd, active_run_id: this.active?.run_id ?? null, last_error: this.lastError }; }
@@ -47,10 +70,11 @@ export class CommandRunner {
   noteSoftStop(): void {
     this.poll();
     this.interruptDeadline = Date.now() + 300;
+    this.kick();
   }
 
   async submit(run: CommandRun): Promise<{ ok: boolean; code?: string; message?: string; run?: CommandRun }> {
-    const prior = readSavedRun(this.id, this.generation, run.run_id);
+    const prior = readSavedRun(this.id, this.generation, run.run_id, this.directory);
     if (prior) return { ok: true, run: prior };
     if (this.closed || this.active || this.submitting) return { ok: false, code: "RUN_BUSY", message: "A command run is already active or the shell is closed" };
     this.submitting = true;
@@ -59,9 +83,11 @@ export class CommandRunner {
       while (!this.idle && !this.closed && Date.now() < deadline) { this.poll(); await new Promise(resolve => setTimeout(resolve, 50)); }
       if (!this.idle || this.closed) return { ok: false, code: "RUN_NOT_READY", message: "Shell integration has not confirmed an idle prompt. Finish the foreground command or incomplete input before running." };
       const extension = this.shell === "bash" || this.shell === "zsh" ? ".sh" : ".ps1";
-      atomicWriteFileSync(path.join(this.directory, `${run.run_id}.command${extension}`), run.command + "\n");
+      // Scripts the shell sources right away and that are deleted once the run
+      // finishes; the durable record is the run JSON saved below.
+      atomicWriteFileSync(path.join(this.directory, `${run.run_id}.command${extension}`), run.command + "\n", { fsync: false });
       const wrapper = path.join(this.directory, `${run.run_id}.run${extension}`);
-      atomicWriteFileSync(wrapper, executionScript(this.directory, run.run_id, this.shell));
+      atomicWriteFileSync(wrapper, executionScript(this.directory, run.run_id, this.shell), { fsync: false });
       this.active = { ...run, start_seq: this.io.seq() + 1 };
       try { this.save(this.active); } // Reserve durably before sending anything to the PTY.
       catch (error) {
@@ -71,13 +97,14 @@ export class CommandRunner {
         return { ok: false, code: exhausted ? ReasonCode.RESOURCE_EXHAUSTED : ReasonCode.INVALID_ARGUMENT, message };
       }
       this.idle = false;
+      this.kick();
       try { this.io.write(sourceScript(wrapper, this.shell)); }
       catch (error) {
         // The write may have reached the shell. Keep its scripts and reservation
         // until a marker or worker exit resolves delivery; never permit a replay.
         this.active = { ...this.active!, status: "UNCERTAIN", reason: error instanceof Error ? error.message : String(error) };
         this.save(this.active);
-        return { ok: false, code: "INPUT_UNCONFIRMED", message: "Run delivery is unconfirmed; query this run_id instead of submitting again", run: readSavedRun(this.id, this.generation, run.run_id)! };
+        return { ok: false, code: "INPUT_UNCONFIRMED", message: "Run delivery is unconfirmed; query this run_id instead of submitting again", run: readSavedRun(this.id, this.generation, run.run_id, this.directory)! };
       }
       return { ok: true, run: this.active! };
     } finally { this.submitting = false; }
@@ -94,7 +121,8 @@ export class CommandRunner {
 
   close(code: number | null, interrupted: boolean): void {
     this.closed = true;
-    clearInterval(this.timer);
+    if (this.timer) clearTimeout(this.timer);
+    this.timer = null;
     this.finish(code, interrupted ? "INTERRUPTED" : "COMPLETED", interrupted ? "worker_stopped" : "shell_exit");
   }
 

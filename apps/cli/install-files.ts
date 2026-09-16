@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
-import { atomicWriteFileSync } from "../../packages/security/index.js";
+import { atomicWriteFileSync } from "../../packages/fs-safe/index.js";
 
 type Snapshot = { data: string; mode: number } | null;
 type ManagedFile = { file: string; before: Snapshot; installed: string | null; installedData?: Snapshot };

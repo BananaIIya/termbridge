@@ -5,37 +5,33 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { after, before, test } from "node:test";
+import { startDaemon, stopDaemon, type DaemonProcess } from "../helpers/daemon-process.js";
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), "tb-scope-"));
 process.env.TERMBRIDGE_HOME = home;
 
-const { IpcServer } = await import("../../apps/daemon/ipc.js");
-const { Registry } = await import("../../apps/daemon/registry.js");
-const { SessionManager } = await import("../../apps/daemon/sessions.js");
+
 const { DaemonClient } = await import("../../packages/ipc-client/index.js");
 const { encodeCursor, encodeFrame, FrameParser, ReasonCode } = await import("../../packages/protocol/index.js");
-const { pipeNameForUser, readOrCreateToken, writePidFile } = await import("../../packages/security/index.js");
+const { pipeNameForUser } = await import("../../packages/state-paths/index.js");
+const { readOrCreateToken } = await import("../../packages/auth/index.js");
 const { killHomeWorkers } = await import("../helpers/cleanup.js");
 
 const otherProject = fs.mkdtempSync(path.join(os.tmpdir(), "tb-scope-other-"));
 
-let registry: Registry;
-let sessions: SessionManager;
-let ipc: IpcServer;
+let daemon: DaemonProcess;
 
 before(async () => {
-  registry = new Registry();
-  sessions = new SessionManager(registry);
-  ipc = new IpcServer(registry, sessions);
-  const pipe = await ipc.listen(pipeNameForUser());
-  writePidFile({ pid: process.pid, startedAt: Date.now(), pipe });
+  daemon = await startDaemon(home);
 });
 
 after(async () => {
-  await sessions.disposeAll();
+  await stopDaemon(daemon);
   killHomeWorkers();
-  await ipc.close();
-  registry.close();
+});
+
+after(() => {
+  fs.rmSync(otherProject, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
 });
 
 test("explicit id and cursor cannot reach a terminal from another project", async () => {
@@ -123,7 +119,8 @@ test("a stolen client_id cannot release another connection's lease", async () =>
 });
 
 test("replacing auth.token rotates the secret without a daemon restart", async () => {
-  const { generateToken, tokenPath } = await import("../../packages/security/index.js");
+  const { generateToken } = await import("../../packages/auth/index.js");
+const { tokenPath } = await import("../../packages/state-paths/index.js");
   const oldToken = readOrCreateToken();
   const newToken = generateToken();
   fs.writeFileSync(tokenPath(), newToken, { encoding: "utf8", mode: 0o600 });

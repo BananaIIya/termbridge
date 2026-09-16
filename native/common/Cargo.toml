@@ -1,0 +1,21 @@
+[package]
+name = "termbridge-common"
+description = "Shared by the TermBridge native worker and daemon: protocol constants and framing, the state tree, the output journal, process identity"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+build = "build.rs"
+
+[dependencies]
+base64.workspace = true
+getrandom.workspace = true
+libc.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+
+[lints]
+workspace = true

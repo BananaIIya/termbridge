@@ -8,7 +8,9 @@ const home = fs.mkdtempSync(path.join(os.tmpdir(), "tb-m5-"));
 process.env.TERMBRIDGE_HOME = home;
 
 const { DaemonClient, startDaemonDetached } = await import("../packages/ipc-client/index.js");
-const { processExists, readPidFile, workersDir } = await import("../packages/security/index.js");
+const { processExists } = await import("../packages/process-control/index.js");
+const { readPidFile } = await import("../packages/fs-safe/index.js");
+const { workersDir } = await import("../packages/state-paths/index.js");
 
 async function waitFor(client: DaemonClient, id: string, project: string, pattern: RegExp) {
   const deadline = Date.now() + 12000;

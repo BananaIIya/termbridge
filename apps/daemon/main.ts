@@ -4,20 +4,9 @@ import path from "node:path";
 
 import { DaemonClient } from "../../packages/ipc-client/index.js";
 import { PRODUCT_VERSION } from "../../packages/protocol/index.js";
-import {
-  daemonLogPath,
-  ensureStateDirs,
-  launchAgentLogPath,
-  lockDownStateTree,
-  pipeNameForUser,
-  processExists,
-  readPidFile,
-  readWorkerMeta,
-  restrictToCurrentUser,
-  stateRoot,
-  writePidFile
-} from "../../packages/security/index.js";
-import { killProcessTreeIfStarted, processMatchesStart, processStartTime } from "../../packages/process-control/index.js";
+import { daemonLogPath, launchAgentLogPath, pipeNameForUser, stateRoot } from "../../packages/state-paths/index.js";
+import { ensureStateDirs, lockDownStateTree, readPidFile, restrictToCurrentUser, writePidFile } from "../../packages/fs-safe/index.js";
+import { processExists, processMatchesStart, processMatchesStartAsync, processStartTime } from "../../packages/process-control/index.js";
 import { IpcServer } from "./ipc.js";
 import { Registry } from "./registry.js";
 import { SessionManager } from "./sessions.js";
@@ -156,27 +145,22 @@ async function main(): Promise<void> {
   }
   writePidFile({ pid: process.pid, startedAt: processStartTime(process.pid) ?? Date.now(), pipe });
 
+  // Recovery settles every active terminal: re-adopted, DETACHED with a live
+  // worker, or reaped (process tree ended, EXITED or LOST recorded).
   const recovered = await sessions.recover();
   if (recovered) log(`reconnected ${recovered} worker(s)`);
-  const lost = registry.reconcile();
-  if (lost.length) {
-    for (const row of lost) {
-      const workerStartedAt = readWorkerMeta(row.id)?.startedAt ?? null;
-      if (row.pid) killProcessTreeIfStarted(row.pid, row.pid_started_at);
-      if (row.worker_pid) killProcessTreeIfStarted(row.worker_pid, workerStartedAt);
+  const sweep = async () => {
+    try {
+      const result = await sessions.sweepLogs();
+      if (result.deletedDirs || result.deletedSegments) {
+        log(`retention removed dirs=${result.deletedDirs} segments=${result.deletedSegments}`);
+      }
+    } catch (error) {
+      log(`retention sweep failed ${error instanceof Error ? error.message : String(error)}`);
     }
-    log(`reconciled ${lost.length} stale terminal(s) to LOST`);
-  }
-  const swept = sessions.sweepLogs();
-  if (swept.deletedDirs || swept.deletedSegments) {
-    log(`retention removed dirs=${swept.deletedDirs} segments=${swept.deletedSegments}`);
-  }
-  const sweepTimer = setInterval(() => {
-    const result = sessions.sweepLogs();
-    if (result.deletedDirs || result.deletedSegments) {
-      log(`retention removed dirs=${result.deletedDirs} segments=${result.deletedSegments}`);
-    }
-  }, RETENTION_SWEEP_MS);
+  };
+  await sweep();
+  const sweepTimer = setInterval(() => void sweep(), RETENTION_SWEEP_MS);
   sweepTimer.unref();
   log(`termbridged ${PRODUCT_VERSION} listening on ${pipe} pid=${process.pid} ppid=${process.ppid}`);
   // Records accumulated over days only mean something when the reader can see
@@ -266,7 +250,7 @@ async function waitForPidExit(pid: number, startedAt: number | null | undefined,
   const deadline = Date.now() + ms;
   while (Date.now() < deadline) {
     if (!processExists(pid)) return;
-    if (startedAt != null && !processMatchesStart(pid, startedAt, { fresh: true })) return;
+    if (startedAt != null && !(await processMatchesStartAsync(pid, startedAt, { fresh: true }))) return;
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
 }

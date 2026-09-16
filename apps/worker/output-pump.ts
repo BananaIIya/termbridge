@@ -18,6 +18,11 @@ export class OutputPump {
   // Normal PTYs stop at HIGH_WATER_BYTES. This cap also bounds already queued
   // callbacks and forced-exit draining if the producer cannot be paused.
   static readonly MAX_PENDING_BYTES = 8 * 1024 * 1024;
+  /** Small output waits this long for the rest of its burst... */
+  static readonly QUICK_FLUSH_MS = 2;
+  /** ...unless output is sustained, where records coalesce over this window. */
+  static readonly COALESCE_MS = 50;
+  private recentFlushes: number[] = [];
 
   constructor(private readonly io: {
     append: (data: Buffer) => Promise<unknown>;
@@ -52,7 +57,7 @@ export class OutputPump {
       this.io.pause();
     }
     if (this.bytes >= OutputPump.CHUNK_BYTES) void this.flush();
-    else this.schedule(50);
+    else this.schedule(this.sustained() ? OutputPump.COALESCE_MS : OutputPump.QUICK_FLUSH_MS);
   }
 
   flush(force = false): Promise<void> {
@@ -100,6 +105,18 @@ export class OutputPump {
     this.timer = null;
   }
 
+  /**
+   * A command's echo and its output arrive a few milliseconds apart; holding
+   * both for a fixed 50 ms made every interactive step (attach echo, wait,
+   * inspect) lag by that much. Coalesce only when records are already being
+   * written back to back: four or more within the last 100 ms.
+   */
+  private sustained(): boolean {
+    const since = Date.now() - 100;
+    this.recentFlushes = this.recentFlushes.filter((at) => at >= since);
+    return this.recentFlushes.length >= 4;
+  }
+
   private schedule(ms: number): void {
     if (this.timer || this.closed) return;
     this.timer = setTimeout(() => { this.timer = null; this.retryAt = 0; void this.flush(); }, ms);
@@ -142,6 +159,8 @@ export class OutputPump {
       this.delay = 250;
       this.retryBatch = null;
       this.bytes -= data.length;
+      this.recentFlushes.push(Date.now());
+      if (this.recentFlushes.length > 8) this.recentFlushes.shift();
       try {
         this.io.durable(data.toString("utf8"));
       } catch {

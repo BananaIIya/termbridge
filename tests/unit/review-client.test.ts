@@ -45,7 +45,7 @@ test("inspect readable statuses have distinct exit semantics from mutations", as
 });
 
 test("project containment respects platform path separators", async () => {
-  const { cwdInProject } = await import("../../packages/security/index.js");
+  const { cwdInProject } = await import("../../packages/project-scope/index.js");
   const path = await import("node:path");
   const project = path.resolve("fixture-owner");
   assert.equal(cwdInProject(path.join(project, "sub"), project), true);

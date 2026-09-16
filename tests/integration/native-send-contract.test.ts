@@ -2,10 +2,14 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { test } from "node:test";
+import { after, test } from "node:test";
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), "tb-native-send-"));
 process.env.TERMBRIDGE_HOME = home;
+
+after(() => {
+  fs.rmSync(home, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
+});
 
 const { Registry } = await import("../../apps/daemon/registry.js");
 const { SessionManager } = await import("../../apps/daemon/sessions.js");

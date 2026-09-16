@@ -11,7 +11,7 @@ process.env.TERMBRIDGE_HOME = home;
 
 const { spawnWorkerProcess, waitForWorker } = await import("../../apps/daemon/worker-spawn.js");
 const { WorkerClient } = await import("../../apps/daemon/worker-client.js");
-const { processExists } = await import("../../packages/security/index.js");
+const { processExists } = await import("../../packages/process-control/index.js");
 const { killHomeWorkers } = await import("../helpers/cleanup.js");
 
 after(() => {

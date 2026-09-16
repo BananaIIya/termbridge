@@ -12,11 +12,14 @@ test("corrupt or shapeless checkpoint files are ignored instead of thrown", asyn
   process.env.TERMBRIDGE_HOME = home;
   try {
     const { writeScreenCheckpoint, readScreenCheckpoint, checkpointPath } = await import("../../packages/screen-model/checkpoint.js");
-    await writeScreenCheckpoint("t1", 1, { cols: 80, rows: 24, cursor: { x: 0, y: 0 }, alt_screen: false, visible: ["ok"], scrollback: [], version: 3 });
+    await writeScreenCheckpoint(checkpointPath("t1", 1), { cols: 80, rows: 24, cursor: { x: 0, y: 0 }, alt_screen: false, visible: ["ok"], scrollback: [], version: 3, dropped_bytes: 0 });
     assert.equal(readScreenCheckpoint("t1", 1)?.visible[0], "ok");
     fs.writeFileSync(checkpointPath("t1", 1), "{not-json");
     assert.equal(readScreenCheckpoint("t1", 1), null);
     fs.writeFileSync(checkpointPath("t1", 1), JSON.stringify({ cols: 80 }));
+    assert.equal(readScreenCheckpoint("t1", 1), null);
+    // Off-contract (packages/worker-protocol disk.checkpoint): a negative cursor.
+    fs.writeFileSync(checkpointPath("t1", 1), JSON.stringify({ cols: 80, rows: 24, cursor: { x: -1, y: 0 }, alt_screen: false, visible: [], scrollback: [], version: 1, dropped_bytes: 0 }));
     assert.equal(readScreenCheckpoint("t1", 1), null);
   } finally {
     if (previous === undefined) delete process.env.TERMBRIDGE_HOME;

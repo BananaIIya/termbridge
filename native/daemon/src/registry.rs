@@ -1,0 +1,613 @@
+//! The terminals registry (apps/daemon/registry.ts): the same SQLite file,
+//! schema version 3 and migrations as the TypeScript daemon, so either daemon
+//! can open what the other wrote.
+
+use std::cell::{Cell, RefCell};
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use rusqlite::types::{Value as SqlValue, ValueRef};
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
+use serde_json::{Map, Value};
+
+use crate::activity::ActivityStore;
+use crate::layout::{ensure_state_dirs, restrict_sqlite};
+
+pub const REGISTRY_SCHEMA_VERSION: i64 = 3;
+const MAX_AUDIT_QUEUE: usize = 5000;
+const OPEN_TIMEOUT_MS: u64 = 15_000;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TerminalRow {
+    pub id: String,
+    pub project_root: String,
+    pub project_root_key: String,
+    pub worktree_root: Option<String>,
+    pub git_common_dir: Option<String>,
+    pub name: String,
+    pub shell: String,
+    pub cwd: String,
+    pub status: String,
+    pub generation: u64,
+    pub pid: Option<i64>,
+    pub pid_started_at: Option<i64>,
+    pub worker_pid: Option<i64>,
+    pub worker_started_at: Option<i64>,
+    pub created_at: i64,
+    pub last_output_at: Option<i64>,
+    pub exit_code: Option<i64>,
+    pub exit_signal: Option<i64>,
+    pub termination_reason: Option<String>,
+    pub output_complete: Option<i64>,
+    pub unpersisted_bytes: Option<i64>,
+    pub latest_seq: i64,
+    pub oldest_seq: i64,
+}
+
+/// A column assignment. Status is not one: it only changes through the state machine.
+#[derive(Clone, Debug)]
+pub enum Col {
+    Int(&'static str, Option<i64>),
+    Text(&'static str, Option<String>),
+}
+
+impl Col {
+    fn name(&self) -> &'static str {
+        match self {
+            Col::Int(name, _) | Col::Text(name, _) => name,
+        }
+    }
+    fn value(&self) -> SqlValue {
+        match self {
+            Col::Int(_, Some(v)) => SqlValue::Integer(*v),
+            Col::Text(_, Some(v)) => SqlValue::Text(v.clone()),
+            _ => SqlValue::Null,
+        }
+    }
+}
+
+pub struct AuditEvent {
+    pub client_id: Option<String>,
+    pub terminal_id: Option<String>,
+    pub action: String,
+    pub argument_digest: Option<String>,
+    pub result_code: Option<String>,
+}
+
+struct QueuedAudit {
+    timestamp: i64,
+    client_id: Option<String>,
+    terminal_id: Option<String>,
+    action: String,
+    argument_digest: Option<String>,
+    result_code: Option<String>,
+}
+
+pub struct Registry {
+    pub db: Connection,
+    audit_queue: RefCell<Vec<QueuedAudit>>,
+    savepoint: Cell<u64>,
+    audit_failures: Cell<u64>,
+    audit_dropped: Cell<u64>,
+}
+
+const BASE_SCHEMA: &str = r#"
+  CREATE TABLE IF NOT EXISTS terminals (
+    id TEXT PRIMARY KEY,
+    project_root TEXT NOT NULL,
+    project_root_key TEXT NOT NULL,
+    worktree_root TEXT,
+    git_common_dir TEXT,
+    name TEXT NOT NULL,
+    shell TEXT NOT NULL,
+    cwd TEXT NOT NULL,
+    status TEXT NOT NULL,
+    generation INTEGER NOT NULL,
+    pid INTEGER,
+    pid_started_at INTEGER,
+    worker_pid INTEGER,
+    created_at INTEGER NOT NULL,
+    last_output_at INTEGER,
+    exit_code INTEGER,
+    latest_seq INTEGER NOT NULL DEFAULT 0,
+    oldest_seq INTEGER NOT NULL DEFAULT 1
+  );
+  CREATE UNIQUE INDEX IF NOT EXISTS terminals_project_name
+    ON terminals(project_root_key, name) WHERE status != 'DELETED';
+  CREATE INDEX IF NOT EXISTS terminals_status ON terminals(status);
+  CREATE INDEX IF NOT EXISTS terminals_project_last
+    ON terminals(project_root_key, last_output_at DESC, created_at DESC) WHERE status != 'DELETED';
+  CREATE INDEX IF NOT EXISTS terminals_git
+    ON terminals(git_common_dir) WHERE status != 'DELETED';
+  CREATE INDEX IF NOT EXISTS terminals_project_created
+    ON terminals(project_root_key, created_at DESC);
+  CREATE TABLE IF NOT EXISTS terminal_generations (
+    terminal_id TEXT NOT NULL,
+    generation INTEGER NOT NULL,
+    command TEXT,
+    started_at INTEGER NOT NULL,
+    ended_at INTEGER,
+    exit_code INTEGER,
+    PRIMARY KEY (terminal_id, generation)
+  );
+  CREATE TABLE IF NOT EXISTS audit_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    timestamp INTEGER NOT NULL,
+    client_id TEXT,
+    terminal_id TEXT,
+    action TEXT NOT NULL,
+    argument_digest TEXT,
+    result_code TEXT,
+    approval_context TEXT
+  );
+"#;
+
+const EXIT_COLUMNS: [(&str, &str); 4] = [("exit_signal", "INTEGER"), ("termination_reason", "TEXT"), ("output_complete", "INTEGER"), ("unpersisted_bytes", "INTEGER")];
+
+fn is_busy(error: &rusqlite::Error) -> bool {
+    matches!(error, rusqlite::Error::SqliteFailure(e, _) if e.code == rusqlite::ErrorCode::DatabaseBusy || e.code == rusqlite::ErrorCode::DatabaseLocked)
+        || error.to_string().contains("database is locked")
+}
+
+/// Wait out a shutting-down peer's lock instead of failing immediately.
+pub fn open_database(file: &Path) -> Result<Connection, String> {
+    let deadline = Instant::now() + Duration::from_millis(OPEN_TIMEOUT_MS);
+    let mut last: String;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(50)).min(Duration::from_secs(5));
+        let attempt = (|| -> rusqlite::Result<Connection> {
+            let db = Connection::open(file)?;
+            db.busy_timeout(remaining)?;
+            db.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))?;
+            db.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY; PRAGMA foreign_keys = ON;")?;
+            Ok(db)
+        })();
+        match attempt {
+            Ok(db) => return Ok(db),
+            Err(error) => {
+                last = error.to_string();
+                if !is_busy(&error) || Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+    Err(format!("Registry sqlite is still locked after {OPEN_TIMEOUT_MS}ms; previous daemon may still be shutting down ({last})"))
+}
+
+fn row_from(row: &rusqlite::Row) -> rusqlite::Result<TerminalRow> {
+    Ok(TerminalRow {
+        id: row.get("id")?,
+        project_root: row.get("project_root")?,
+        project_root_key: row.get("project_root_key")?,
+        worktree_root: row.get("worktree_root")?,
+        git_common_dir: row.get("git_common_dir")?,
+        name: row.get("name")?,
+        shell: row.get("shell")?,
+        cwd: row.get("cwd")?,
+        status: row.get("status")?,
+        generation: row.get::<_, i64>("generation")? as u64,
+        pid: row.get("pid")?,
+        pid_started_at: row.get("pid_started_at")?,
+        worker_pid: row.get("worker_pid")?,
+        worker_started_at: row.get("worker_started_at").unwrap_or(None),
+        created_at: row.get("created_at")?,
+        last_output_at: row.get("last_output_at")?,
+        exit_code: row.get("exit_code")?,
+        exit_signal: row.get("exit_signal").unwrap_or(None),
+        termination_reason: row.get("termination_reason").unwrap_or(None),
+        output_complete: row.get("output_complete").unwrap_or(None),
+        unpersisted_bytes: row.get("unpersisted_bytes").unwrap_or(None),
+        latest_seq: row.get("latest_seq")?,
+        oldest_seq: row.get("oldest_seq")?,
+    })
+}
+
+/// A result row as a JSON object with the statement's column names (SELECT *).
+pub fn row_object(row: &rusqlite::Row) -> Map<String, Value> {
+    let mut map = Map::new();
+    let names: Vec<String> = row.as_ref().column_names().iter().map(|n| n.to_string()).collect();
+    for (i, name) in names.into_iter().enumerate() {
+        let value = match row.get_ref(i) {
+            Ok(ValueRef::Null) | Err(_) => Value::Null,
+            Ok(ValueRef::Integer(n)) => Value::from(n),
+            Ok(ValueRef::Real(f)) => crate::util::json_number(f),
+            Ok(ValueRef::Text(t)) => Value::from(String::from_utf8_lossy(t).into_owned()),
+            Ok(ValueRef::Blob(b)) => Value::from(String::from_utf8_lossy(b).into_owned()),
+        };
+        map.insert(name, value);
+    }
+    map
+}
+
+impl Registry {
+    pub fn open(file: &Path) -> Result<Self, String> {
+        let _ = ensure_state_dirs();
+        if let Some(dir) = file.parent() {
+            let _ = termbridge_common::paths::mkdir_p_mode(dir, 0o700);
+        }
+        let db = open_database(file)?;
+        restrict_sqlite(file);
+        let registry = Registry { db, audit_queue: RefCell::new(Vec::new()), savepoint: Cell::new(0), audit_failures: Cell::new(0), audit_dropped: Cell::new(0) };
+        registry.migrate().map_err(|e| e.to_string())?;
+        restrict_sqlite(file);
+        Ok(registry)
+    }
+
+    pub fn activity(&self) -> ActivityStore<'_> {
+        ActivityStore { db: &self.db }
+    }
+
+    pub fn transaction<T>(&self, run: impl FnOnce() -> rusqlite::Result<T>) -> rusqlite::Result<T> {
+        let id = self.savepoint.get() + 1;
+        self.savepoint.set(id);
+        let name = format!("registry_{id}");
+        self.db.execute_batch(&format!("SAVEPOINT {name}"))?;
+        match run() {
+            Ok(value) => {
+                self.db.execute_batch(&format!("RELEASE {name}"))?;
+                Ok(value)
+            }
+            Err(error) => {
+                let _ = self.db.execute_batch(&format!("ROLLBACK TO {name}; RELEASE {name}"));
+                Err(error)
+            }
+        }
+    }
+
+    pub fn schema_version(&self) -> i64 {
+        self.db.query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap_or(0)
+    }
+
+    fn columns(&self, table: &str) -> rusqlite::Result<Vec<String>> {
+        let mut statement = self.db.prepare(&format!("PRAGMA table_info({table})"))?;
+        let names = statement.query_map([], |row| row.get::<_, String>("name"))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(names)
+    }
+
+    fn add_missing_columns(&self, table: &str, columns: &[(&str, &str)]) -> rusqlite::Result<()> {
+        let present = self.columns(table)?;
+        for (name, kind) in columns {
+            if !present.iter().any(|p| p == name) {
+                self.db.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {name} {kind}"))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn drop_columns_if_present(&self, table: &str, names: &[&str]) -> rusqlite::Result<()> {
+        let present = self.columns(table)?;
+        for name in names {
+            if present.iter().any(|p| p == name) {
+                self.db.execute_batch(&format!("ALTER TABLE {table} DROP COLUMN {name}"))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The same idempotent steps as the TypeScript registry.
+    fn migrate(&self) -> rusqlite::Result<()> {
+        let from = self.schema_version();
+        self.transaction(|| {
+            self.db.execute_batch(BASE_SCHEMA)?;
+            self.add_missing_columns("terminals", &EXIT_COLUMNS)?;
+            self.add_missing_columns("terminal_generations", &EXIT_COLUMNS)?;
+            ActivityStore::ensure_schema(&self.db)?;
+            self.add_missing_columns("terminals", &[("worker_started_at", "INTEGER")])?;
+            self.drop_columns_if_present("terminal_generations", &["log_path", "screen_checkpoint_path"])?;
+            Ok(())
+        })?;
+        if from < REGISTRY_SCHEMA_VERSION {
+            self.db.execute_batch(&format!("PRAGMA user_version = {REGISTRY_SCHEMA_VERSION}"))?;
+        }
+        Ok(())
+    }
+
+    /// A new terminal row. TerminalStateMachine::mark_created is the only caller.
+    pub fn insert(&self, row: &TerminalRow, command: Option<&str>) -> rusqlite::Result<()> {
+        self.transaction(|| {
+            self.db.execute(
+                "INSERT INTO terminals (
+                  id, project_root, project_root_key, worktree_root, git_common_dir, name, shell, cwd,
+                  status, generation, pid, pid_started_at, worker_pid, worker_started_at, created_at, last_output_at,
+                  exit_code, latest_seq, oldest_seq
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                params![
+                    row.id, row.project_root, row.project_root_key, row.worktree_root, row.git_common_dir, row.name, row.shell, row.cwd,
+                    row.status, row.generation as i64, row.pid, row.pid_started_at, row.worker_pid, row.worker_started_at, row.created_at,
+                    row.last_output_at, row.exit_code, row.latest_seq, row.oldest_seq
+                ],
+            )?;
+            self.db.execute("INSERT INTO terminal_generations (terminal_id, generation, command, started_at) VALUES (?,?,?,?)", params![row.id, row.generation as i64, command, row.created_at])?;
+            Ok(())
+        })
+    }
+
+    pub fn get(&self, id: &str) -> Option<TerminalRow> {
+        self.db.query_row("SELECT * FROM terminals WHERE id = ?", [id], row_from).optional().ok().flatten()
+    }
+
+    pub fn find_by_name(&self, key: &str, name: &str) -> Option<TerminalRow> {
+        self.db.query_row("SELECT * FROM terminals WHERE project_root_key = ? AND name = ? AND status != 'DELETED'", [key, name], row_from).optional().ok().flatten()
+    }
+
+    fn rows(&self, sql: &str, args: &[&dyn rusqlite::ToSql]) -> Vec<TerminalRow> {
+        let Ok(mut statement) = self.db.prepare_cached(sql) else { return Vec::new() };
+        let Ok(rows) = statement.query_map(args, row_from) else { return Vec::new() };
+        rows.filter_map(Result::ok).collect()
+    }
+
+    pub fn list_by_project(&self, key: &str) -> Vec<TerminalRow> {
+        self.rows("SELECT * FROM terminals WHERE project_root_key = ? AND status != 'DELETED' ORDER BY last_output_at DESC, created_at DESC", &[&key])
+    }
+
+    pub fn list_by_git_common_dir(&self, common: &str, exclude_key: &str) -> Vec<TerminalRow> {
+        self.rows("SELECT * FROM terminals WHERE git_common_dir = ? AND project_root_key != ? AND status != 'DELETED'", &[&common, &exclude_key])
+    }
+
+    /// Terminals whose worker should be alive: RUNNING or DETACHED.
+    pub fn list_active(&self) -> Vec<TerminalRow> {
+        self.rows("SELECT * FROM terminals WHERE status IN ('RUNNING','DETACHED')", &[])
+    }
+
+    pub fn list_all(&self) -> Vec<TerminalRow> {
+        self.rows("SELECT * FROM terminals WHERE status != 'DELETED'", &[])
+    }
+
+    pub fn all_ids(&self) -> Vec<String> {
+        let Ok(mut statement) = self.db.prepare_cached("SELECT id FROM terminals") else { return Vec::new() };
+        statement.query_map([], |row| row.get::<_, String>(0)).map(|rows| rows.filter_map(Result::ok).collect()).unwrap_or_default()
+    }
+
+    pub fn orphan_generations(&self) -> usize {
+        self.db
+            .query_row("SELECT COUNT(*) FROM terminal_generations g LEFT JOIN terminals t ON t.id = g.terminal_id WHERE t.id IS NULL", [], |row| row.get::<_, i64>(0))
+            .unwrap_or(0) as usize
+    }
+
+    pub fn last_command(&self, id: &str, generation: Option<u64>) -> Option<String> {
+        let result = match generation.filter(|g| *g > 0) {
+            Some(generation) => self.db.query_row("SELECT command FROM terminal_generations WHERE terminal_id = ? AND generation = ?", params![id, generation as i64], |row| row.get::<_, Option<String>>(0)),
+            None => self.db.query_row("SELECT command FROM terminal_generations WHERE terminal_id = ? ORDER BY generation DESC LIMIT 1", [id], |row| row.get::<_, Option<String>>(0)),
+        };
+        result.optional().ok().flatten().flatten()
+    }
+
+    pub fn generations(&self, id: &str) -> Vec<Map<String, Value>> {
+        let Ok(mut statement) = self.db.prepare_cached("SELECT * FROM terminal_generations WHERE terminal_id = ? ORDER BY generation DESC") else { return Vec::new() };
+        statement.query_map([id], |row| Ok(row_object(row))).map(|rows| rows.filter_map(Result::ok).collect()).unwrap_or_default()
+    }
+
+    pub fn history_terminals(&self, key: &str) -> Vec<Map<String, Value>> {
+        let Ok(mut statement) = self.db.prepare_cached("SELECT id,name,status,generation FROM terminals WHERE project_root_key = ? ORDER BY created_at DESC LIMIT 500") else { return Vec::new() };
+        statement.query_map([key], |row| Ok(row_object(row))).map(|rows| rows.filter_map(Result::ok).collect()).unwrap_or_default()
+    }
+
+    /// Any columns but the status.
+    pub fn update(&self, id: &str, patch: &[Col]) {
+        if patch.is_empty() {
+            return;
+        }
+        let assignments: Vec<String> = patch.iter().map(|c| format!("{} = ?", c.name())).collect();
+        let mut values: Vec<SqlValue> = patch.iter().map(Col::value).collect();
+        values.push(SqlValue::Text(id.to_string()));
+        let _ = self.db.execute(&format!("UPDATE terminals SET {} WHERE id = ?", assignments.join(", ")), params_from_iter(values));
+    }
+
+    /// Compare-and-swap status transition. A change of status appends a
+    /// `terminal.<status>` activity event with the exit code and reason when set.
+    pub fn transition_status(&self, id: &str, from: &[&str], status: &str, patch: &[Col]) -> bool {
+        if from.is_empty() {
+            return false;
+        }
+        let previous = self.get(id).map(|row| row.status);
+        let mut assignments: Vec<String> = patch.iter().map(|c| format!("{} = ?", c.name())).collect();
+        assignments.push("status = ?".into());
+        let mut values: Vec<SqlValue> = patch.iter().map(Col::value).collect();
+        values.push(SqlValue::Text(status.to_string()));
+        values.push(SqlValue::Text(id.to_string()));
+        values.extend(from.iter().map(|s| SqlValue::Text(s.to_string())));
+        let placeholders = vec!["?"; from.len()].join(", ");
+        let changed = self.db.execute(&format!("UPDATE terminals SET {} WHERE id = ? AND status IN ({placeholders})", assignments.join(", ")), params_from_iter(values)).unwrap_or(0);
+        let applied = changed > 0;
+        if applied && previous.as_deref() != Some(status) {
+            let mut data = crate::obj! { "status" => status };
+            for col in patch {
+                match col {
+                    Col::Int("exit_code", value) => {
+                        data.insert("exit_code".into(), value.map(Value::from).unwrap_or(Value::Null));
+                    }
+                    Col::Text("termination_reason", value) => {
+                        data.insert("reason".into(), value.clone().map(Value::from).unwrap_or(Value::Null));
+                    }
+                    _ => {}
+                }
+            }
+            self.activity().terminal_event(id, &format!("terminal.{}", status.to_lowercase()), Value::Object(data), None);
+        }
+        applied
+    }
+
+    pub fn insert_generation(&self, id: &str, generation: u64, command: Option<&str>) -> rusqlite::Result<()> {
+        self.db.execute("INSERT OR REPLACE INTO terminal_generations (terminal_id, generation, command, started_at) VALUES (?,?,?,?)", params![id, generation as i64, command, termbridge_common::util::now_ms() as i64])?;
+        Ok(())
+    }
+
+    pub fn record_generation_end(&self, id: &str, generation: u64, exit_code: Option<i64>, exit_signal: Option<i64>, termination_reason: &str, output_complete: Option<i64>, unpersisted_bytes: Option<i64>) -> rusqlite::Result<()> {
+        self.db.execute(
+            "UPDATE terminal_generations SET ended_at = ?, exit_code = ?, exit_signal = ?, termination_reason = ?, output_complete = ?, unpersisted_bytes = ? WHERE terminal_id = ? AND generation = ?",
+            params![termbridge_common::util::now_ms() as i64, exit_code, exit_signal, termination_reason, output_complete, unpersisted_bytes, id, generation as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn audit_status(&self) -> Value {
+        Value::Object(crate::obj! { "pending" => self.audit_queue.borrow().len(), "failures" => self.audit_failures.get(), "dropped" => self.audit_dropped.get() })
+    }
+
+    /// Queue an audit row; create/delete/stop flush at once. Returns whether a
+    /// deferred flush should be scheduled.
+    pub fn audit(&self, event: AuditEvent) -> bool {
+        if self.audit_queue.borrow().len() >= MAX_AUDIT_QUEUE {
+            self.audit_dropped.set(self.audit_dropped.get() + 1);
+            return false;
+        }
+        let immediate = matches!(event.action.as_str(), "create" | "delete" | "stop");
+        self.audit_queue.borrow_mut().push(QueuedAudit {
+            timestamp: termbridge_common::util::now_ms() as i64,
+            client_id: event.client_id,
+            terminal_id: event.terminal_id,
+            action: event.action,
+            argument_digest: event.argument_digest,
+            result_code: event.result_code,
+        });
+        if immediate && self.flush_audit().is_ok() {
+            return false;
+        }
+        true
+    }
+
+    pub fn audit_retry_delay_ms(&self) -> u64 {
+        (250u64 * 2u64.pow(self.audit_failures.get().min(4) as u32)).min(5000)
+    }
+
+    pub fn flush_audit(&self) -> rusqlite::Result<()> {
+        let batch: Vec<(i64, Option<String>, Option<String>, String, Option<String>, Option<String>)> = self
+            .audit_queue
+            .borrow()
+            .iter()
+            .map(|a| (a.timestamp, a.client_id.clone(), a.terminal_id.clone(), a.action.clone(), a.argument_digest.clone(), a.result_code.clone()))
+            .collect();
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let result = self.transaction(|| {
+            let mut statement = self.db.prepare_cached("INSERT INTO audit_events (timestamp, client_id, terminal_id, action, argument_digest, result_code) VALUES (?,?,?,?,?,?)")?;
+            for row in &batch {
+                statement.execute(params![row.0, row.1, row.2, row.3, row.4, row.5])?;
+            }
+            Ok(())
+        });
+        match result {
+            Ok(()) => {
+                self.audit_queue.borrow_mut().drain(..batch.len());
+                Ok(())
+            }
+            Err(error) => {
+                self.audit_failures.set(self.audit_failures.get() + 1);
+                Err(error)
+            }
+        }
+    }
+
+    pub fn list_audit(&self, limit: i64) -> Vec<Map<String, Value>> {
+        let _ = self.flush_audit();
+        let Ok(mut statement) = self.db.prepare_cached("SELECT id, timestamp, client_id, terminal_id, action, argument_digest, result_code FROM audit_events ORDER BY id DESC LIMIT ?") else { return Vec::new() };
+        statement.query_map([limit], |row| Ok(row_object(row))).map(|rows| rows.filter_map(Result::ok).collect()).unwrap_or_default()
+    }
+
+    pub fn prune_audit(&self) {
+        let _ = self.flush_audit();
+        let cutoff = termbridge_common::util::now_ms() as i64 - 7 * 24 * 60 * 60 * 1000;
+        let _ = self.db.execute("DELETE FROM audit_events WHERE timestamp < ?", [cutoff]);
+        let keep: Option<i64> = self.db.query_row("SELECT id FROM audit_events ORDER BY id DESC LIMIT 1 OFFSET ?", [5000], |row| row.get(0)).optional().ok().flatten();
+        if let Some(keep) = keep {
+            let _ = self.db.execute("DELETE FROM audit_events WHERE id < ?", [keep]);
+        }
+    }
+
+    pub fn close(&self) {
+        let _ = self.flush_audit();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::Connection;
+
+    #[test]
+    fn audit_rows_are_batched_but_visible_to_every_reader() {
+        let home = crate::layout::init_test_home();
+        let registry = Registry::open(&home.join("audit.db")).unwrap();
+        registry.audit(AuditEvent { client_id: Some("c1".into()), terminal_id: Some("t1".into()), action: "send".into(), argument_digest: None, result_code: Some("OK".into()) });
+        registry.audit(AuditEvent { client_id: Some("c2".into()), terminal_id: Some("t1".into()), action: "resize".into(), argument_digest: None, result_code: Some("OK".into()) });
+        let events = registry.list_audit(10);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[1]["action"], "send");
+        assert_eq!(events[0]["action"], "resize");
+        registry.close();
+    }
+
+    #[test]
+    fn close_flushes_queued_audit_rows() {
+        let home = crate::layout::init_test_home();
+        let file = home.join("audit-close.db");
+        {
+            let first = Registry::open(&file).unwrap();
+            first.audit(AuditEvent { client_id: Some("c1".into()), terminal_id: Some("t2".into()), action: "stop".into(), argument_digest: None, result_code: Some("OK".into()) });
+            first.close();
+        }
+        let second = Registry::open(&file).unwrap();
+        let events = second.list_audit(10);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["action"], "stop");
+        second.close();
+    }
+
+    #[test]
+    fn migrate_promotes_schema_2_to_3() {
+        let home = crate::layout::init_test_home();
+        let file = home.join("legacy.db");
+        {
+            let db = Connection::open(&file).unwrap();
+            db.execute_batch(
+                r#"
+                CREATE TABLE terminals (
+                  id TEXT PRIMARY KEY,
+                  project_root TEXT NOT NULL,
+                  project_root_key TEXT NOT NULL,
+                  worktree_root TEXT,
+                  git_common_dir TEXT,
+                  name TEXT NOT NULL,
+                  shell TEXT NOT NULL,
+                  cwd TEXT NOT NULL,
+                  status TEXT NOT NULL,
+                  generation INTEGER NOT NULL,
+                  pid INTEGER,
+                  pid_started_at INTEGER,
+                  worker_pid INTEGER,
+                  created_at INTEGER NOT NULL,
+                  last_output_at INTEGER,
+                  exit_code INTEGER,
+                  latest_seq INTEGER NOT NULL DEFAULT 0,
+                  oldest_seq INTEGER NOT NULL DEFAULT 1
+                );
+                CREATE TABLE terminal_generations (
+                  terminal_id TEXT NOT NULL,
+                  generation INTEGER NOT NULL,
+                  command TEXT,
+                  started_at INTEGER NOT NULL,
+                  ended_at INTEGER,
+                  exit_code INTEGER,
+                  log_path TEXT,
+                  screen_checkpoint_path TEXT,
+                  PRIMARY KEY (terminal_id, generation)
+                );
+                PRAGMA user_version = 2;
+                "#,
+            )
+            .unwrap();
+        }
+        let registry = Registry::open(&file).unwrap();
+        assert_eq!(registry.schema_version(), REGISTRY_SCHEMA_VERSION);
+        let columns = registry.columns("terminals").unwrap();
+        assert!(columns.iter().any(|name| name == "worker_started_at"));
+        assert!(columns.iter().any(|name| name == "exit_signal"));
+        let generations = registry.columns("terminal_generations").unwrap();
+        assert!(!generations.iter().any(|name| name == "log_path"));
+        assert!(!generations.iter().any(|name| name == "screen_checkpoint_path"));
+        registry.close();
+    }
+}

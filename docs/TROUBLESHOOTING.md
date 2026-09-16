@@ -17,7 +17,8 @@
 | `RESOURCE_EXHAUSTED` | 单条 IPC 连接超过 32 个 in-flight，或 OS 返回 EMFILE/ENOSPC/ENOMEM。失败不排队；检查 `ulimit -n`、磁盘和 `command_integration.last_error`。 |
 | 需要备份/回退 | 停 daemon 后复制整棵 `TERMBRIDGE_HOME`。没有 `backup` 子命令。见 [HANDOFF.md](HANDOFF.md)。 |
 | `Daemon instance is busy` | 另一个 daemon 仍持有实例锁，可能暂时无响应。等待其恢复后重试；不要删除 `run/daemon-lock.sqlite` 或 socket 强行启动第二个实例。 |
-| 登录服务不运行 | 用下方 launchctl 命令检查；Node/仓库移动后重新 build/install。SSH 无图形登录域时使用直接 daemon start。 |
+| 登录服务不运行 | 用下方 launchctl 命令检查；默认 LaunchAgent 执行 `libexec/termbridged`。回退 TypeScript 后若移动了仓库或 Node，重新 build/install。SSH 无图形登录域时使用直接 daemon start。 |
+| doctor 显示 `daemon_impl=typescript` | 默认应是 rust。未 `npm run build`、或安装时设了 `TERMBRIDGE_DAEMON_IMPL=typescript`。确认 `dist/native/termbridged` 存在后重新 install。 |
 | 原生标签为空 | Mac 上属于明确的平台限制，doctor 的 `native_screen_capture` 为 false。 |
 | socket 路径过长 | 默认使用短路径 `/tmp/termbridge-UID`；如设置 `XDG_RUNTIME_DIR`，确保完整 socket 路径短于 104 字节。 |
 | 后台任务在睡眠时暂停 | 正常系统行为。macOS 上用 `terminal_create` 的 `keep_awake`（CLI `--keep-awake`）可以挡住*空闲*睡眠；合盖睡眠和系统重启后的进程恢复仍然不在承诺范围内。 |
@@ -53,7 +54,7 @@ termbridge daemon start
 间歇性故障靠一次复现抓不到，`~/Library/Application Support/TermBridge/diagnostics.jsonl` 因此长期累积事件，每行一条 JSON。文件上限 1 MiB，轮转一代（`diagnostics.jsonl.1`），两份合计不超过 2 MiB。记录只含状态：pid、进程组、计数、标志和固定词表的错误分类，不含命令文本、程序输出或错误原文——原文仍在 daemon/Worker 日志里。
 
 - `termbridge diagnostics log --summary` 看累计计数，`--kind KIND --limit N` 看具体记录。读取只读磁盘文件，不会启动 daemon。
-- `soft_stop`：一次软停的结果。`interrupted` 作业被中断、`job_survived` 作业仍占前台（要找的故障）、`shell_idle` 当时无作业、`shell_gone` 观察窗口内 shell 退出。`deferred` 表示是否走了前台交接的延迟中断，`signalled` 表示是否真的有 SIGINT 送达某个作业组，`run` 给出被跟踪命令在软停前后的状态。
+- `soft_stop`：一次软停的结果。`interrupted` 作业被中断且 shell 已收回 tty；`no_foreground_group` 作业已死、Darwin `tpgid=100000`（无前台组），不是作业仍占着；`job_survived` 作业仍占前台（要找的故障）；`shell_idle` 当时无作业；`shell_gone` 观察窗口内 shell 退出。`deferred` 表示是否走了前台交接的延迟中断，`signalled` 表示是否真的有 SIGINT 送达某个作业组，`run` 给出被跟踪命令在软停前后的状态。
 - `worker_exit`：Worker 结束时的退出码、信号、终止原因，以及是否向 daemon 通报（未通报即 daemon 记 LOST）。
 - `worker_lost`：daemon 收殓一个消失的 Worker。`exited_late` 表示找到了尚未读取的 `exit.json`，`lost` 表示没有。
 - `reconnect`：`readopted` 重连成功；`refused` 附带被哪一项前置检查拒绝；`failed` 附带握手错误分类。

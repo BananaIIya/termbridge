@@ -7,28 +7,19 @@ import { after, before, test } from "node:test";
 import { Client } from "@modelcontextprotocol/client";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 
-import { IpcServer } from "../../apps/daemon/ipc.js";
-import { Registry } from "../../apps/daemon/registry.js";
-import { SessionManager } from "../../apps/daemon/sessions.js";
 import { MCP_INSTRUCTIONS } from "../../packages/protocol/index.js";
-import { pipeNameForUser, writePidFile } from "../../packages/security/index.js";
 import { killHomeWorkers } from "../helpers/cleanup.js";
+import { startDaemon, stopDaemon, type DaemonProcess } from "../helpers/daemon-process.js";
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), "termbridge-mcp-"));
 process.env.TERMBRIDGE_HOME = home;
 
-let registry: Registry;
-let sessions: SessionManager;
-let ipc: IpcServer;
+let daemon: DaemonProcess;
 let client: Client;
 let transport: StdioClientTransport;
 
 before(async () => {
-  registry = new Registry();
-  sessions = new SessionManager(registry);
-  ipc = new IpcServer(registry, sessions);
-  const pipe = await ipc.listen(pipeNameForUser());
-  writePidFile({ pid: process.pid, startedAt: Date.now(), pipe });
+  daemon = await startDaemon(home);
 
   transport = new StdioClientTransport({
     command: process.execPath,
@@ -43,10 +34,8 @@ before(async () => {
 
 after(async () => {
   await client.close().catch(() => undefined);
-  await sessions.disposeAll();
+  await stopDaemon(daemon);
   killHomeWorkers();
-  await ipc.close();
-  registry.close();
 });
 
 test("MCP advertises the M1 tools and inspect-first instructions", async () => {

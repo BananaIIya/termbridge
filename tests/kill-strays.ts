@@ -1,4 +1,4 @@
-import { execFileHidden } from "../packages/security/index.js";
+import { execFileHidden } from "../packages/platform/index.js";
 import { killHomeWorkers, removeTemporaryTestHome } from "./helpers/cleanup.js";
 
 if (process.env.TERMBRIDGE_HOME) {
@@ -28,7 +28,7 @@ Get-CimInstance Win32_Process |
     const out = execFileHidden("ps", args);
     const killed: string[] = [];
     for (const line of out.split("\n")) {
-      if (!/apps[/\\]worker[/\\]main\.(ts|js)/.test(line)) continue;
+      if (!/apps[/\\]worker[/\\]main\.(ts|js)|termbridge-worker(\s|$)/.test(line)) continue;
       if (home && !line.includes(home)) continue;
       const pid = Number(line.trim().split(/\s+/)[0]);
       if (!Number.isInteger(pid) || pid <= 1 || pid === process.pid) continue;

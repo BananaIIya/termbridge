@@ -10,7 +10,7 @@ after(() => {
 });
 
 const { OutputStore } = await import("../../packages/output-store/index.js");
-const { logsRoot } = await import("../../packages/security/index.js");
+const { logsRoot } = await import("../../packages/state-paths/index.js");
 
 test("disk pagination preserves every byte with bounded read amplification, including legacy indexes", async () => {
   const store = new OutputStore({ terminalId: "indexed-pages", generation: 1, maxMemoryBytes: 1, maxSegmentBytes: 2 ** 21 });

@@ -8,26 +8,10 @@ import { test } from "node:test";
 import { launchAgentPlist } from "../../apps/cli/launch-agent.js";
 import { writeBinWrappers } from "../../apps/cli/install.js";
 import { quotePosixArg } from "../../packages/platform/index.js";
-import {
-  holdIdleSleepAssertion,
-  processMatchesStartStrict,
-  processStartTime,
-  refreshStartTimes,
-  releaseIdleSleepAssertion
-} from "../../packages/process-control/index.js";
-import {
-  defaultStateRoot,
-  excludeVolatileStateFromBackups,
-  includeVolatileStateInBackups,
-  isPathAllowed,
-  launchAgentLabel,
-  launchAgentPlistPath,
-  normalizePath,
-  pipeNameForUser,
-  prepareSocketDirectory,
-  processExists,
-  workerPipeName
-} from "../../packages/security/index.js";
+import { holdIdleSleepAssertion, killProcessTreeAsync, processMatchesStartAsync, processMatchesStartStrict, processMatchesStartStrictAsync, processStartTime, processStartTimeAsync, refreshStartTimes, refreshStartTimesAsync, releaseIdleSleepAssertion, processExists } from "../../packages/process-control/index.js";
+import { defaultStateRoot, launchAgentLabel, launchAgentPlistPath, pipeNameForUser, prepareSocketDirectory, workerPipeName } from "../../packages/state-paths/index.js";
+import { excludeVolatileStateFromBackups, includeVolatileStateInBackups } from "../../packages/fs-safe/index.js";
+import { isPathAllowed, normalizePath } from "../../packages/project-scope/index.js";
 import { resolveShell } from "../../packages/terminal-core/index.js";
 
 const mac = { skip: process.platform !== "darwin" };
@@ -122,6 +106,35 @@ test("installed Unix wrapper runs from another directory with spaces in state pa
   }
 });
 
+test("install copies the native daemon into libexec by default", { skip: process.platform !== "darwin" || !fs.existsSync("native/target/release/termbridged") }, () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "tb-native-wrapper-"));
+  const saved = {
+    home: process.env.TERMBRIDGE_HOME,
+    bin: process.env.TERMBRIDGE_DAEMON_BIN,
+    impl: process.env.TERMBRIDGE_DAEMON_IMPL
+  };
+  process.env.TERMBRIDGE_HOME = path.join(root, "state dir");
+  delete process.env.TERMBRIDGE_DAEMON_BIN;
+  delete process.env.TERMBRIDGE_DAEMON_IMPL;
+  try {
+    const bin = writeBinWrappers();
+    assert.match(execFileSync(path.join(bin, "termbridged"), ["--version"], { cwd: "/tmp", encoding: "utf8" }), /termbridged 0\.1\.0 \(rust/);
+    const libexec = path.join(process.env.TERMBRIDGE_HOME, "libexec", "termbridged");
+    assert.equal(fs.existsSync(libexec), true);
+    assert.match(fs.readFileSync(path.join(bin, "termbridged"), "utf8"), /libexec/);
+    for (const name of ["termbridge", "termbridge-mcp"]) {
+      assert.doesNotMatch(fs.readFileSync(path.join(bin, name), "utf8"), /TERMBRIDGE_DAEMON_BIN/);
+    }
+    process.env.TERMBRIDGE_DAEMON_IMPL = "typescript";
+    assert.doesNotMatch(fs.readFileSync(path.join(writeBinWrappers(), "termbridged"), "utf8"), /libexec|termbridged'? "\$@"$/);
+  } finally {
+    if (saved.home === undefined) delete process.env.TERMBRIDGE_HOME; else process.env.TERMBRIDGE_HOME = saved.home;
+    if (saved.bin === undefined) delete process.env.TERMBRIDGE_DAEMON_BIN; else process.env.TERMBRIDGE_DAEMON_BIN = saved.bin;
+    if (saved.impl === undefined) delete process.env.TERMBRIDGE_DAEMON_IMPL; else process.env.TERMBRIDGE_DAEMON_IMPL = saved.impl;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("Mac keeps the volatile state tree out of Time Machine and Spotlight, reversibly", mac, () => {
   const root = fs.mkdtempSync(path.join(os.homedir(), "Library", "Application Support", "tb-tmx-"));
   const previous = process.env.TERMBRIDGE_HOME;
@@ -196,6 +209,50 @@ test("Mac refreshStartTimes warms many pids without changing identity answers", 
   // neighbour's cached value.
   refreshStartTimes([process.pid, 999_999]);
   assert.equal(processMatchesStartStrict(999_999, started, { fresh: false }), false);
+});
+
+test("Mac asynchronous identity reads give the synchronous answers", mac, async () => {
+  const started = processStartTime(process.pid, { fresh: true });
+  assert.ok(started);
+  assert.equal(await processStartTimeAsync(process.pid, { fresh: true }), started);
+  assert.equal(await processMatchesStartStrictAsync(process.pid, started), true);
+  assert.equal(await processMatchesStartStrictAsync(process.pid, started + 1000), false);
+  assert.equal(await processMatchesStartAsync(process.pid, started + 1000), true, "tolerant check allows the lstart rounding window");
+  assert.equal(await processMatchesStartAsync(process.pid, started + 60_000), false);
+  // An out-of-range pid in the same batch must not blank out the live one.
+  assert.equal(await refreshStartTimesAsync([process.pid, 999_999]), true);
+  assert.equal(await processMatchesStartStrictAsync(process.pid, started, { fresh: false }), true);
+  assert.equal(await processMatchesStartStrictAsync(999_999, started, { fresh: false }), false);
+});
+
+test("Mac killProcessTreeAsync ends a tree that ignores SIGTERM without blocking the event loop", mac, async () => {
+  const child = spawn("/bin/sh", ["-c", 'trap "" HUP TERM; /bin/sleep 30 & echo $!; wait'], { detached: true, stdio: ["ignore", "pipe", "ignore"] });
+  const grandchild = await new Promise<number>((resolve, reject) => {
+    child.stdout!.once("data", (chunk: Buffer) => resolve(Number(String(chunk).trim())));
+    child.once("error", reject);
+  });
+  assert.ok(processExists(grandchild));
+  let ticks = 0;
+  let maxGap = 0;
+  let last = performance.now();
+  const timer = setInterval(() => {
+    const now = performance.now();
+    maxGap = Math.max(maxGap, now - last);
+    last = now;
+    ticks += 1;
+  }, 5);
+  const started = performance.now();
+  try {
+    await killProcessTreeAsync(child.pid!, { waitMs: 400, hangup: true });
+  } finally {
+    clearInterval(timer);
+  }
+  const elapsed = performance.now() - started;
+  assert.ok(elapsed >= 350, `grace period was waited out (${Math.round(elapsed)} ms)`);
+  assert.ok(ticks >= 20 && maxGap < 150, `event loop kept running: ${ticks} ticks, max gap ${Math.round(maxGap)} ms`);
+  for (let i = 0; i < 100 && (processExists(child.pid!) || processExists(grandchild)); i++) await new Promise((r) => setTimeout(r, 10));
+  assert.equal(processExists(grandchild), false, "a job ignoring SIGHUP and SIGTERM is SIGKILLed");
+  assert.equal(processExists(child.pid!), false);
 });
 
 test("isolated TERMBRIDGE_HOME must not use the production LaunchAgent plist", mac, () => {

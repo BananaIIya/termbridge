@@ -1,4 +1,4 @@
-import { normalizePath, cwdInProject } from "../security/index.js";
+import { normalizePath, cwdInProject } from "../project-scope/index.js";
 import { createHash } from "node:crypto";
 import { jsonTextPrefix } from "../protocol/text-budget.js";
 import {

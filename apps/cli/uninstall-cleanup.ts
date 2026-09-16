@@ -1,5 +1,7 @@
 import { DaemonClient } from "../../packages/ipc-client/index.js";
-import { listWorkerMetas, processExists, readPidFile } from "../../packages/security/index.js";
+import { listWorkerMetas } from "../../packages/worker-meta/index.js";
+import { processExists } from "../../packages/process-control/index.js";
+import { readPidFile } from "../../packages/fs-safe/index.js";
 
 /** Recover detached workers before removing their only management entry point. */
 export async function stopForUninstall(options: { force?: boolean } = {}): Promise<void> {

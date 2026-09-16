@@ -1,4 +1,5 @@
 import { joinedOutput } from "../helpers/shell.js";
+import { onlyWorker } from "../helpers/worker-impl.js";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -9,15 +10,20 @@ import { after, test } from "node:test";
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), "tb-posix-"));
 process.env.TERMBRIDGE_HOME = home;
+const diagnosticsSink = process.env.TERMBRIDGE_DIAGNOSTICS_FILE
+  || path.resolve("review-artifacts/isolated-diagnostics.jsonl");
+fs.mkdirSync(path.dirname(diagnosticsSink), { recursive: true });
+process.env.TERMBRIDGE_DIAGNOSTICS_FILE = diagnosticsSink;
 const { spawnWorkerProcess, waitForWorker } = await import("../../apps/daemon/worker-spawn.js");
 const { WorkerClient } = await import("../../apps/daemon/worker-client.js");
-const { processExists } = await import("../../packages/security/index.js");
+const { processExists } = await import("../../packages/process-control/index.js");
 const { quotePosixArg } = await import("../../packages/platform/index.js");
 const { sendCtrlC, spawnManagedPty } = await import("../../packages/terminal-core/index.js");
 const { stripAnsi } = await import("../../packages/protocol/index.js");
 const { interruptForegroundGroup, processStartTime, terminalProcessGroups } =
   await import("../../packages/process-control/index.js");
 const { killHomeWorkers } = await import("../helpers/cleanup.js");
+const { readTerminalExit } = await import("../../packages/output-store/exit.js");
 
 // recent_output only reflects output that already reached the disk segment, so
 // every wait here is bounded by the worker's write chain, not by the shell. Under
@@ -373,6 +379,7 @@ test("a soft stop still interrupts a job that takes the terminal after the byte 
     assert.ok(groups, "the shell's process groups are readable");
     assert.equal(groups.foreground, groups.own, "the job must not have taken the terminal yet");
 
+    const diagOffset = fs.existsSync(diagnosticsSink) ? fs.statSync(diagnosticsSink).size : 0;
     const pending = sendCtrlC(pty, startedAt);
     assert.ok(pending, "a declined foreground gate must leave a deferred interrupt");
     try { process.kill(-pty.pid, "SIGCONT"); } catch { /* already gone */ }
@@ -381,7 +388,139 @@ test("a soft stop still interrupts a job that takes the terminal after the byte 
     const alive = execFileSync("/bin/ps", ["-axo", "pid=,ppid=,command="], { encoding: "utf8" })
       .split("\n").filter((line) => line.trim().split(/\s+/)[1] === String(pty.pid) && line.includes("sleep 45"));
     assert.equal(alive.length, 0, "the job outlived the soft stop");
+    const added = fs.existsSync(diagnosticsSink)
+      ? fs.readFileSync(diagnosticsSink, "utf8").slice(diagOffset)
+      : "";
+    const diagRows = added.trim().split("\n").filter(Boolean).map((line) => JSON.parse(line) as { outcome?: string });
+    assert.ok(
+      diagRows.some((row) => row.outcome === "deferred_fired"),
+      `deferred interrupt must record deferred_fired, last=${JSON.stringify(diagRows.slice(-5))}`
+    );
   } finally {
     try { process.kill(-pty.pid, "SIGKILL"); } catch { /* already gone */ }
   }
 });
+
+async function startManagedShell(shell: string) {
+  process.env.TERMBRIDGE_SHELL = shell;
+  const dir = fs.mkdtempSync(path.join(home, "jobs-"));
+  const id = randomUUID();
+  spawnWorkerProcess({ id, generation: 1, cwd: home, cols: 100, rows: 24, command: "export PS1='tb-test> '" });
+  const meta = await waitForWorker(id, 10000, 1);
+  const client = new WorkerClient(meta.pipe);
+  await client.connect();
+  await until(async () => (await client.request<{ recent_output: string }>("inspect")).recent_output.includes("tb-test> "), "shell never reached its prompt");
+  const file = (name: string) => path.join(dir, name);
+  const pidOf = (name: string) => (fs.existsSync(file(name)) ? Number(fs.readFileSync(file(name), "utf8")) : 0);
+  const quoted = (name: string) => quotePosixArg(file(name));
+  return { id, meta, client, pidOf, quoted };
+}
+
+const parentOf = (pid: number) => {
+  try {
+    return Number(execFileSync("/bin/ps", ["-o", "ppid=", "-p", String(pid)], { encoding: "utf8" }).trim());
+  } catch {
+    return 0;
+  }
+};
+
+// Ending a terminal takes everything it started with it: a job still under the
+// shell, a nohup'd one, and one that already left the shell's process tree. The
+// shell is hung up (it ignores SIGTERM) rather than waited out and SIGKILLed.
+for (const shell of ["/bin/zsh", "/bin/bash"]) {
+  test(`${shell}: force stop ends every job the terminal started and hangs the shell up instead of SIGKILLing it`, {
+    skip: process.platform !== "darwin", timeout: 60000
+  }, async () => {
+    const { id, meta, client, pidOf, quoted } = await startManagedShell(shell);
+    let jobs: number[] = [];
+    try {
+      await client.request("send", {
+        text: `sleep 91 & echo $! > ${quoted("bg")}; nohup sleep 92 >/dev/null 2>&1 & echo $! > ${quoted("nohup")}; (sleep 93 & echo $! > ${quoted("detached")})`,
+        submit: true
+      });
+      await until(async () => ["bg", "nohup", "detached"].every((name) => pidOf(name) > 0), "jobs never started");
+      jobs = ["bg", "nohup", "detached"].map(pidOf);
+      // Precondition: the subshell's job has been reparented away from the shell.
+      await until(async () => parentOf(jobs[2]!) === 1, "the detached job never left the shell's process tree");
+      assert.ok(jobs.every((pid) => processExists(pid)));
+      await client.request("stop", { force: true }, 10000);
+      await until(
+        async () => jobs.every((pid) => !processExists(pid)) && !processExists(meta.ptyPid!),
+        () => `left running after force stop: ${jobs.filter((pid) => processExists(pid)).join(",") || "shell"}`
+      );
+      await until(async () => readTerminalExit(id, 1) !== null, "force stop never wrote its exit record");
+      const exit = readTerminalExit(id, 1)!;
+      assert.equal(exit.termination_reason, "force_stop");
+      assert.notEqual(exit.exit_signal, 9, `the shell was SIGKILLed after the grace period instead of hanging up: ${JSON.stringify(exit)}`);
+    } finally {
+      jobs.forEach((pid) => { try { process.kill(pid, "SIGKILL"); } catch { /* gone */ } });
+      try { await client.request("shutdown"); } catch { /* already exited */ }
+      client.close();
+      killHomeWorkers();
+    }
+  });
+}
+
+// A job that ignores SIGHUP and SIGTERM only ends with the SIGKILL that follows
+// the grace period. The hung-up shell exits within milliseconds, well inside
+// that period, and the worker used to exit along with it: the SIGKILL never went
+// out and the job kept running under launchd, where the daemon cannot find it.
+for (const request of ["stop", "shutdown"] as const) {
+  test(`${request} still SIGKILLs a job that ignores SIGHUP and SIGTERM after the shell has exited`, {
+    skip: process.platform !== "darwin", timeout: 60000
+  }, async () => {
+    const { meta, client, pidOf, quoted } = await startManagedShell("/bin/bash");
+    let job = 0;
+    try {
+      await client.request("send", {
+        text: `bash -c 'trap "" HUP TERM; echo $$ > "$1"; while :; do sleep 0.2; done' job ${quoted("job")}`,
+        submit: true
+      });
+      await until(async () => pidOf("job") > 0, "the job never started");
+      job = pidOf("job");
+      assert.ok(processExists(job));
+      await client.request(request, request === "stop" ? { force: true } : {}, 10000);
+      await until(async () => !processExists(meta.pid), "the worker did not exit");
+      await until(async () => !processExists(job), () => `job ${job} outlived its terminal (parent now ${parentOf(job)})`, 5000);
+    } finally {
+      if (job) { try { process.kill(job, "SIGKILL"); } catch { /* gone */ } }
+      client.close();
+      killHomeWorkers();
+    }
+  });
+}
+
+// A shell that exits on its own is a closed terminal: what it left in its
+// session is hung up, and a job started with nohup keeps running. Only the
+// native worker can find those jobs: once the shell exits the kernel detaches
+// them from the tty, and only their session id still ties them to it.
+for (const shell of ["/bin/zsh", "/bin/bash"]) {
+  test(`${shell}: a shell that exits on its own hangs up the jobs it leaves behind, but not nohup'd ones`, {
+    skip: process.platform !== "darwin"
+      ? "macOS only"
+      : onlyWorker("rust", "the TypeScript worker cannot read another process's session id"),
+    timeout: 60000
+  }, async () => {
+    const { meta, client, pidOf, quoted } = await startManagedShell(shell);
+    // zsh refuses to exit while it still owns running jobs, so disown them there.
+    const background = shell.endsWith("zsh") ? "&!" : "&";
+    let jobs: number[] = [];
+    try {
+      await client.request("send", {
+        // The pause stands in for a person: nohup needs a moment to ignore SIGHUP
+        // before anything can hang it up, in a real terminal as much as here.
+        text: `sleep 94 ${background} echo $! > ${quoted("bg")}; nohup sleep 95 >/dev/null 2>&1 ${background} echo $! > ${quoted("nohup")}; sleep 0.2; exit`,
+        submit: true
+      });
+      await until(async () => !processExists(meta.pid), "worker did not exit after the shell did");
+      jobs = ["bg", "nohup"].map(pidOf);
+      assert.ok(jobs.every((pid) => pid > 0), "jobs never started");
+      await until(async () => !processExists(jobs[0]!), "the background job survived its terminal closing");
+      assert.equal(processExists(jobs[1]!), true, "a nohup'd job must survive its terminal closing");
+    } finally {
+      jobs.forEach((pid) => { try { process.kill(pid, "SIGKILL"); } catch { /* gone */ } });
+      client.close();
+      killHomeWorkers();
+    }
+  });
+}

@@ -4,11 +4,13 @@ import path from "node:path";
 
 import pty, { type IPty } from "node-pty";
 
-import { execFileHidden, loadConfig } from "../security/index.js";
+import { execFileHidden } from "../platform/index.js";
+import { loadConfig } from "../config/index.js";
 import {
   interruptForegroundGroup,
   processStartTime,
   watchForForegroundHandoff,
+  type InterruptContext,
   type PendingInterrupt
 } from "../process-control/index.js";
 
@@ -29,6 +31,8 @@ export type SpawnTerminalOptions = {
   rows: number;
   env?: NodeJS.ProcessEnv;
   initialCommand?: string;
+  /** security.allowed_shells; read from config.json when omitted. */
+  allowedShells?: readonly string[];
 };
 
 type WindowsProxySettings = {
@@ -119,7 +123,9 @@ export function resolvePowerShell(): ShellLaunch {
 
 export function spawnManagedPty(options: SpawnTerminalOptions): { pty: IPty; launch: ShellLaunch; initialCommandReady: Promise<void> } {
   const launch = resolveShell(options.env ? { ...process.env, ...options.env } : process.env);
-  if (!loadConfig().security.allowed_shells.includes(launch.kind)) throw new Error(`Shell ${launch.kind} is not in security.allowed_shells`);
+  // A worker passes the allowlist from its boot file; only direct callers read config.json.
+  const allowedShells = options.allowedShells ?? loadConfig().security.allowed_shells;
+  if (!allowedShells.includes(launch.kind)) throw new Error(`Shell ${launch.kind} is not in security.allowed_shells`);
   const inheritedEnv = resolveManagedProxyEnvironment({
     ...process.env,
     ...options.env
@@ -135,6 +141,8 @@ export function spawnManagedPty(options: SpawnTerminalOptions): { pty: IPty; lau
   };
   delete env.TERMBRIDGE_COMMAND;
   delete env.TERMBRIDGE_EXTRA_ENV;
+  // Spawn plumbing for the worker only; nothing the shell should inherit.
+  delete env.TERMBRIDGE_WORKER_BOOT;
   if (process.platform !== "win32") {
     env.SHELL = launch.executable;
     // A launch agent may have no locale. Keep valid user UTF-8 locales intact.
@@ -195,7 +203,10 @@ function queueInitialCommand(instance: IPty): Promise<void> {
     const disposable = instance.onData(() => {
       disposable.dispose();
       clearTimeout(timer);
-      setTimeout(write, 50).unref();
+      // The shell's first output is its prompt being drawn; neither zsh nor bash
+      // discards input queued before its line editor starts. A short beat keeps
+      // the typed line from echoing ahead of that first prompt.
+      setTimeout(write, 5).unref();
     });
   });
 }
@@ -291,7 +302,8 @@ function normalizeProxyUrl(value: string, scheme: "http" | "socks5"): string {
 export function sendCtrlC(
   instance: IPty,
   startedAt?: number | null,
-  onSignalled?: () => void
+  onSignalled?: () => void,
+  context?: InterruptContext
 ): PendingInterrupt | null {
   if (process.platform === "win32") {
     instance.write("\u0003");
@@ -310,7 +322,7 @@ export function sendCtrlC(
   // forked yet, where this character interrupts the shell instead of the job.
   // The two are indistinguishable from here, so write it and watch for a handoff.
   instance.write("\u0003");
-  return watchForForegroundHandoff(instance.pid, startedAt, onSignalled);
+  return watchForForegroundHandoff(instance.pid, startedAt, onSignalled, context);
 }
 
 export function sendSubmit(instance: IPty, text: string): void {

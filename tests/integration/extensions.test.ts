@@ -15,7 +15,10 @@ const { Registry } = await import("../../apps/daemon/registry.js");
 const { SessionManager } = await import("../../apps/daemon/sessions.js");
 const { IpcServer } = await import("../../apps/daemon/ipc.js");
 const { DaemonClient } = await import("../../packages/ipc-client/index.js");
-const { normalizePath, pipeNameForUser, writePidFile, readWorkerMeta } = await import("../../packages/security/index.js");
+const { normalizePath } = await import("../../packages/project-scope/index.js");
+const { pipeNameForUser } = await import("../../packages/state-paths/index.js");
+const { writePidFile } = await import("../../packages/fs-safe/index.js");
+const { readWorkerMeta } = await import("../../packages/worker-meta/index.js");
 const { processStartTime } = await import("../../packages/process-control/index.js");
 const { quotePosixArg } = await import("../../packages/platform/index.js");
 const cleanups: Array<() => Promise<void>> = [];
@@ -39,7 +42,7 @@ async function setup() {
   return {
     project, call, create, run, finished, get registry() { return registry; }, get sessions() { return sessions; }, get features() { return ipc.features; },
     async restart() {
-      client.close(); await ipc.close(); sessions.disconnectAll(); clearInterval((sessions as any).heartbeat); registry.close();
+      client.close(); await ipc.close(); sessions.disconnectAll(); clearInterval(sessions.workers.heartbeat); registry.close();
       registry = new Registry(db); sessions = new SessionManager(registry); ipc = new IpcServer(registry, sessions); client = new DaemonClient();
       await listen(); await sessions.recover();
     }
@@ -95,7 +98,27 @@ test("running commands and event cursors survive daemon reconstruction", async (
   const completed = events.events.filter((event: any) => event.kind === "run.completed" && event.data.run_id === accepted.run.run_id);
   assert.equal(completed.length, 1);
   const rest = await h.call("terminal.events", { cursor: events.next_cursor });
-  assert.equal((rest.events ?? []).length, 0, JSON.stringify(rest.events));
+  // next_cursor is the last event_id of this page (activity-store: event_id > after).
+  // It does not freeze the log: FEATURES.md lists throttled output.ready as a
+  // first-class event, and recover() resets the 1s noteOutput clock so a seq
+  // notify can land after wait_run returns. Reconstruction TAP (suites 21, 32
+  // and 35) each showed exactly one new output.ready (event_id 5, latest_seq 4).
+  const seen = new Set((events.events ?? []).map((event: { event_id?: number }) => event.event_id));
+  const extra = rest.events ?? [];
+  for (const event of extra) {
+    assert.equal(seen.has(event.event_id), false, `next_cursor replayed event_id ${event.event_id}: ${JSON.stringify(extra)}`);
+    assert.equal(event.kind, "output.ready", JSON.stringify(extra));
+  }
+  const ready = extra.filter((event: { kind?: string }) => event.kind === "output.ready");
+  // noteOutput writes at most one output.ready per terminal per 1000ms. This
+  // page is read immediately after wait_run, so a second ready would mean the
+  // throttle is broken, not a legitimate follow-up.
+  assert.ok(ready.length <= 1, `output.ready flood (${ready.length}): ${JSON.stringify(extra)}`);
+  assert.equal(
+    extra.filter((event: { kind?: string; data?: { run_id?: string } }) => event.kind === "run.completed" && event.data?.run_id === accepted.run.run_id).length,
+    0,
+    JSON.stringify(extra)
+  );
 });
 
 test("runs, events, historical logs and diagnostic bundles stay project scoped", async () => {

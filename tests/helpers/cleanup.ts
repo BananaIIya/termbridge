@@ -4,7 +4,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { execFileHidden, processExists, workersDir } from "../../packages/security/index.js";
+import { execFileHidden } from "../../packages/platform/index.js";
+import { processExists } from "../../packages/process-control/index.js";
+import { workersDir } from "../../packages/state-paths/index.js";
 import { killProcessTree } from "../../packages/windows-process/index.js";
 
 export function killHomeWorkers(): void {
@@ -35,7 +37,7 @@ export function killHomeWorkers(): void {
       : ["-axww", "-o", "pid=,args="];
     const out = execFileHidden("ps", args);
     for (const line of out.split("\n")) {
-      if (!/apps[/\\]worker[/\\]main\.(ts|js)/.test(line)) continue;
+      if (!/apps[/\\]worker[/\\]main\.(ts|js)|termbridge-worker(\s|$)/.test(line)) continue;
       if (!line.includes(home)) continue;
       const pid = Number(line.trim().split(/\s+/)[0]);
       if (!Number.isInteger(pid) || pid <= 1) continue;

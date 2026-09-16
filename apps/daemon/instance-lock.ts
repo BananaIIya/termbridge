@@ -3,7 +3,8 @@ import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
 
-import { ensurePrivateDir, restrictSqlite, stateRoot } from "../../packages/security/index.js";
+import { ensurePrivateDir, restrictSqlite } from "../../packages/fs-safe/index.js";
+import { stateRoot } from "../../packages/state-paths/index.js";
 
 /** A dedicated SQLite write transaction holds an OS file lock for the
  * daemon's lifetime, including while its event loop is stalled. The kernel

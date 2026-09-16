@@ -1,14 +1,26 @@
 import net from "node:net";
 
+import { recordThrottled } from "../../packages/diagnostics/index.js";
 import { encodeFrame, FrameParser, rpcTrace, type JsonRpcNotification, type JsonRpcRequest, type JsonRpcResponse } from "../../packages/protocol/index.js";
-import { currentAuthToken } from "../../packages/security/index.js";
+import { currentAuthToken } from "../../packages/auth/index.js";
+import {
+  describeIssues,
+  isWorkerNotificationMethod,
+  WorkerProtocolError,
+  WorkerSchemas,
+  type WorkerMethod,
+  type WorkerNotification,
+  type WorkerParams,
+  type WorkerResult
+} from "../../packages/worker-protocol/index.js";
 
 export class WorkerClient {
   private socket: net.Socket | null = null;
   private connecting: { socket: net.Socket; promise: Promise<void> } | null = null;
   private pending = new Map<number, { socket: net.Socket; resolve: (value: JsonRpcResponse) => void }>();
   private nextId = 1;
-  onNotification: ((note: JsonRpcNotification) => void) | null = null;
+  /** Receives only notifications that match packages/worker-protocol. */
+  onNotification: ((note: WorkerNotification) => void) | null = null;
   onClose: (() => void) | null = null;
 
   constructor(
@@ -65,7 +77,7 @@ export class WorkerClient {
             pending.resolve(rec);
             this.pending.delete(responseId!);
           } else if ("method" in rec && rec.method) {
-            this.onNotification?.(rec);
+            this.dispatchNotification(rec);
           }
         }
       });
@@ -101,6 +113,23 @@ export class WorkerClient {
     }
   }
 
+  /**
+   * A contract method: params are checked before they are sent and the result
+   * is checked before it is returned, so a worker that drifted from
+   * packages/worker-protocol fails here with the offending fields named instead
+   * of surfacing later as an undefined somewhere in the daemon.
+   */
+  async call<M extends WorkerMethod>(method: M, params: WorkerParams<M>, timeoutMs?: number): Promise<WorkerResult<M>> {
+    const schema = WorkerSchemas.methods[method];
+    const outgoing = schema.params.safeParse(params);
+    if (!outgoing.success) throw this.violation(method, "params", describeIssues(outgoing.error));
+    const raw = await this.request(method, outgoing.data as Record<string, unknown>, timeoutMs);
+    const incoming = schema.result.safeParse(raw);
+    if (!incoming.success) throw this.violation(method, "result", describeIssues(incoming.error));
+    return incoming.data as WorkerResult<M>;
+  }
+
+  /** Untyped escape hatch for tests that probe the wire directly. Daemon code uses call(). */
   async request<T = Record<string, unknown>>(method: string, params: Record<string, unknown> = {}, timeoutMs = 20000): Promise<T> {
     if (!this.socket || this.socket.destroyed) await this.connect();
     const socket = this.socket;
@@ -145,9 +174,37 @@ export class WorkerClient {
     return raw.result as T;
   }
 
-  notify(method: string, params: Record<string, unknown> = {}): void {
+  /** Fire-and-forget: `send` (input) and `unsubscribe` are the methods a worker accepts without an id. */
+  notify<M extends "send" | "unsubscribe">(method: M, params: WorkerParams<M>): void {
     if (!this.socket || this.socket.destroyed) return;
-    this.socket.write(encodeFrame({ jsonrpc: "2.0", method, params, auth: this.auth() }));
+    const outgoing = WorkerSchemas.methods[method].params.safeParse(params);
+    if (!outgoing.success) throw this.violation(method, "params", describeIssues(outgoing.error));
+    this.socket.write(encodeFrame({ jsonrpc: "2.0", method, params: outgoing.data, auth: this.auth() }));
+  }
+
+  private dispatchNotification(note: JsonRpcNotification): void {
+    if (!this.onNotification) return;
+    if (!isWorkerNotificationMethod(note.method)) {
+      this.violation(note.method, "notification", "unknown notification method");
+      return;
+    }
+    const checked = WorkerSchemas.notifications[note.method].safeParse(note.params);
+    if (!checked.success) {
+      // Dropping is safe for every notification: output and seq are re-read on
+      // the next read or ping, runs are persisted by the worker, and an exit the
+      // daemon never hears about is recovered from the exit file once the worker
+      // process is gone.
+      this.violation(note.method, "notification", describeIssues(checked.error));
+      return;
+    }
+    this.onNotification({ method: note.method, params: checked.data } as WorkerNotification);
+  }
+
+  private violation(method: string, direction: "params" | "result" | "notification", issues: string): WorkerProtocolError {
+    const error = new WorkerProtocolError(method, direction, issues);
+    // Field paths and schema messages only; never the offending values.
+    recordThrottled(`worker_protocol:${method}:${direction}`, 30_000, "worker_protocol", { method, direction, issues });
+    return error;
   }
 
   close(): void {

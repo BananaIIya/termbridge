@@ -13,7 +13,8 @@ export function parseEventCursor(project: string, cursor: string | undefined): n
 }
 
 export class ActivityStore {
-  constructor(private readonly db: DatabaseSync) {
+  /** Creates the activity tables when missing; the registry migration calls this too. */
+  static ensureSchema(db: DatabaseSync): void {
     db.exec(`
       CREATE TABLE IF NOT EXISTS command_runs (
         run_id TEXT PRIMARY KEY, project_key TEXT NOT NULL, operation_id TEXT NOT NULL,
@@ -34,6 +35,10 @@ export class ActivityStore {
         created_at INTEGER NOT NULL, record TEXT NOT NULL, UNIQUE(project_key, operation_id)
       );
     `);
+  }
+
+  constructor(private readonly db: DatabaseSync) {
+    ActivityStore.ensureSchema(db);
   }
 
   reserveRun(project: string, run: CommandRun): CommandRun {

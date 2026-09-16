@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { normalizePath, cwdInProject } from "../security/index.js";
+import { normalizePath, cwdInProject } from "../project-scope/index.js";
 
 export const TRANSCRIPT_MAX_TURNS = 40;
 export const TRANSCRIPT_MAX_CHARS = 32 * 1024;

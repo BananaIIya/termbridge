@@ -1,66 +1,33 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { parse as parseToml, stringify as stringifyToml } from "smol-toml";
 import { installFiles, uninstallFiles } from "./install-files.js";
 
 import { quoteWindowsArg } from "../../packages/process-control/index.js";
-import { quotePosixArg } from "../../packages/platform/index.js";
+import { quotePosixArg, DAEMON_TASK_NAME, execFileHidden } from "../../packages/platform/index.js";
 import { installLaunchAgent, uninstallLaunchAgent, unloadLaunchAgent, launchAgentPath, launchAgentRollback } from "./launch-agent.js";
 import { resolveStableNodePath, unixNodeResolverPreamble } from "./node-path.js";
 
 import { MCP_INSTRUCTIONS } from "../../packages/protocol/index.js";
-import { daemonEntry } from "../../packages/ipc-client/index.js";
-import {
-  DAEMON_TASK_NAME,
-  ensureStateDirs,
-  excludeVolatileStateFromBackups,
-  execFileHidden,
-  includeVolatileStateInBackups,
-  DEFAULT_CONFIG,
-  loadConfig,
-  lockDownStateTree,
-  saveConfig,
-  shouldInstallUserIntegrations,
-  pipeNameForUser,
-  stateRoot,
-  atomicWriteFileSync,
-  type TermBridgeConfig
-} from "../../packages/security/index.js";
+import { appEntry, launchArgs, nativeDaemonSource, repoRootFromHere } from "../../packages/entrypoints/index.js";
+import { ensureStateDirs, excludeVolatileStateFromBackups, includeVolatileStateInBackups, lockDownStateTree, atomicWriteFileSync } from "../../packages/fs-safe/index.js";
+import { DEFAULT_CONFIG, loadConfig, saveConfig, type TermBridgeConfig } from "../../packages/config/index.js";
+import { shouldInstallUserIntegrations, pipeNameForUser, stateRoot } from "../../packages/state-paths/index.js";
 
 export const TASK_NAME = DAEMON_TASK_NAME;
 
-export function repoRoot(): string {
-  let dir = path.dirname(fileURLToPath(import.meta.url));
-  for (let i = 0; i < 6; i += 1) {
-    if (fs.existsSync(path.join(dir, "package.json")) && fs.existsSync(path.join(dir, "apps", "daemon"))) {
-      return dir;
-    }
-    const parent = path.dirname(dir);
-    if (parent === dir) break;
-    dir = parent;
-  }
-  return path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
-}
+export const repoRoot = repoRootFromHere;
 
 export function mcpEntry(): string {
-  const compiled = path.join(repoRoot(), "dist", "apps", "mcp-server", "main.js");
-  if (fs.existsSync(compiled)) return compiled;
-  return path.join(repoRoot(), "apps", "mcp-server", "main.ts");
-}
-
-export function nodeArgsFor(entry: string): string[] {
-  if (entry.endsWith(".js")) return [entry];
-  return ["--import", import.meta.resolve("tsx"), entry];
+  return appEntry("mcp-server", "compiled");
 }
 
 /** Prefer compiled daemon for installed shims/tasks so Task Scheduler does not need tsx on PATH. */
 export function installedDaemonEntry(): string {
-  const compiled = path.join(repoRoot(), "dist", "apps", "daemon", "main.js");
-  if (fs.existsSync(compiled)) return compiled;
-  return daemonEntry();
+  return appEntry("daemon", "compiled");
 }
 
 export function daemonTaskLaunch(): { execute: string; argument: string; workingDirectory: string } {
@@ -72,7 +39,7 @@ export function daemonTaskLaunch(): { execute: string; argument: string; working
 }
 
 export function windowsDaemonArgs(entry: string, home: string): string[] {
-  const args = nodeArgsFor(entry);
+  const args = launchArgs(entry);
   const bootstrap = `process.env.TERMBRIDGE_HOME=${JSON.stringify(home)};import(${JSON.stringify(pathToFileURL(entry).href)});`;
   return [...args.slice(0, -1), "--input-type=module", "-e", bootstrap];
 }
@@ -81,14 +48,12 @@ export function writeBinWrappers(): string {
   ensureStateDirs();
   const binDir = path.join(stateRoot(), "bin");
   const node = resolveStableNodePath();
-  const cliJs = path.join(repoRoot(), "dist", "apps", "cli", "main.js");
-  const cliTs = path.join(repoRoot(), "apps", "cli", "main.ts");
-  const cliEntry = fs.existsSync(cliJs) ? cliJs : cliTs;
-  const cliArgs = nodeArgsFor(cliEntry).map((part) => `"${part}"`).join(" ");
+  const cliEntry = appEntry("cli", "compiled");
+  const cliArgs = launchArgs(cliEntry).map((part) => `"${part}"`).join(" ");
   const mcp = mcpEntry();
-  const mcpArgs = nodeArgsFor(mcp).map((part) => `"${part}"`).join(" ");
+  const mcpArgs = launchArgs(mcp).map((part) => `"${part}"`).join(" ");
   const daemon = installedDaemonEntry();
-  const daemonArgs = nodeArgsFor(daemon).map((part) => `"${part}"`).join(" ");
+  const daemonArgs = launchArgs(daemon).map((part) => `"${part}"`).join(" ");
 
   if (process.platform === "win32") {
     const home = stateRoot();
@@ -96,17 +61,45 @@ export function writeBinWrappers(): string {
     fs.writeFileSync(path.join(binDir, "termbridge-mcp.cmd"), windowsCmdWrapper(node, mcpArgs, home));
     fs.writeFileSync(path.join(binDir, "termbridged.cmd"), windowsCmdWrapper(node, daemonArgs, home));
   } else {
+    // Default install copies the native daemon next to its worker under
+    // libexec/. TERMBRIDGE_DAEMON_IMPL=typescript keeps the Node daemon.
+    // CLI / MCP wrappers no longer export TERMBRIDGE_DAEMON_BIN: daemonLaunch
+    // finds libexec/termbridged (or dist/native) on its own.
+    const native = nativeDaemonSource();
+    const installedNative = native ? installLibexec(native) : null;
     const wrapper = (entry: string) => `#!/bin/sh
 export TERMBRIDGE_HOME=${quotePosixArg(stateRoot())}
-${unixNodeResolverPreamble()}exec "$NODE" ${nodeArgsFor(entry).map(quotePosixArg).join(" ")} "$@"
+${unixNodeResolverPreamble()}exec "$NODE" ${launchArgs(entry).map(quotePosixArg).join(" ")} "$@"
+`;
+    const nativeWrapper = (binary: string) => `#!/bin/sh
+export TERMBRIDGE_HOME=${quotePosixArg(stateRoot())}
+exec ${quotePosixArg(binary)} "$@"
 `;
     for (const [name, entry] of [["termbridge", cliEntry], ["termbridge-mcp", mcp], ["termbridged", daemon]]) {
       const file = path.join(binDir, name!);
-      fs.writeFileSync(file, wrapper(entry!), { mode: 0o755 });
+      fs.writeFileSync(file, name === "termbridged" && installedNative ? nativeWrapper(installedNative) : wrapper(entry!), { mode: 0o755 });
       fs.chmodSync(file, 0o755);
     }
   }
   return binDir;
+}
+
+/** Copy termbridged + termbridge-worker into the state tree so LaunchAgent
+ *  keeps working if the repo moves. They sit in the same directory so the
+ *  daemon finds the worker as its sibling. */
+export function installLibexec(daemonSrc: string): string {
+  const destDir = path.join(stateRoot(), "libexec");
+  fs.mkdirSync(destDir, { recursive: true, mode: 0o700 });
+  const destDaemon = path.join(destDir, "termbridged");
+  fs.copyFileSync(daemonSrc, destDaemon);
+  fs.chmodSync(destDaemon, 0o755);
+  const workerSrc = path.join(path.dirname(daemonSrc), "termbridge-worker");
+  if (fs.existsSync(workerSrc)) {
+    const destWorker = path.join(destDir, "termbridge-worker");
+    fs.copyFileSync(workerSrc, destWorker);
+    fs.chmodSync(destWorker, 0o755);
+  }
+  return destDaemon;
 }
 
 /** `set "VAR=value"` keeps spaces inside the value; quoting the value would
@@ -522,6 +515,8 @@ export function runInstall(): Record<string, string> {
   const files = [
     path.join(state, "config.json"),
     ...["termbridge", "termbridge-mcp", "termbridged"].map(name => path.join(state, "bin", name + (process.platform === "win32" ? ".cmd" : ""))),
+    path.join(state, "libexec", "termbridged"),
+    path.join(state, "libexec", "termbridge-worker"),
     ...(userIntegrations
       ? [
           ...[".codex", ".grok"].flatMap(name => [path.join(user, name, "config.toml"), path.join(user, name, "config.toml.bak"), path.join(user, name, "skills", "termbridge", "SKILL.md")]),

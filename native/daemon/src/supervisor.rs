@@ -1,0 +1,612 @@
+//! Worker processes and the daemon's connections to them
+//! (apps/daemon/worker-supervisor.ts).
+
+use std::path::Path;
+use std::rc::{Rc, Weak};
+use std::time::Duration;
+
+use serde_json::{json, Value};
+use termbridge_common::diag;
+
+use crate::daemon::{ConnectionStats, Daemon, Flight, LiveWorker};
+use crate::disk::{self, WorkerMeta};
+use crate::procs::{self, kill_tree_if_started, matches_start};
+use crate::registry::{Col, TerminalRow};
+use crate::spawn::{self, check_protocol, PingReply, SpawnInput};
+use crate::state::{self, ExitDetails};
+use crate::worker_client::WorkerClient;
+
+const HEARTBEAT_MS: u64 = 3000;
+const HEARTBEAT_CONCURRENCY: usize = 4;
+const READOPT_BATCH: usize = 8;
+const HEARTBEAT_MISS_LIMIT: u32 = 3;
+
+pub enum StartOutcome {
+    Started(WorkerMeta),
+    Failed(String),
+}
+
+fn classify_error(message: &str) -> Value {
+    // The error class, never its text beyond a code-like token.
+    let lower = message.to_lowercase();
+    let kind = if lower.contains("timeout") || lower.contains("timed out") {
+        "timeout"
+    } else if lower.contains("exited") {
+        "exited"
+    } else if lower.contains("protocol") {
+        "protocol"
+    } else {
+        "error"
+    };
+    json!({ "name": "Error", "code": kind })
+}
+
+impl Daemon {
+    pub fn start_heartbeat(self: &Rc<Self>) {
+        let weak = Rc::downgrade(self);
+        tokio::task::spawn_local(async move {
+            let mut interval = tokio::time::interval(Duration::from_millis(HEARTBEAT_MS));
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                let Some(daemon) = weak.upgrade() else { return };
+                if daemon.disposing.get() {
+                    return;
+                }
+                daemon.beat().await;
+            }
+        });
+    }
+
+    pub fn connection_diagnostics(&self, id: &str) -> ConnectionStats {
+        self.reconnect_stats.borrow().get(id).cloned().unwrap_or_default()
+    }
+
+    pub async fn recover(self: &Rc<Self>) -> usize {
+        disk::sweep_stale_worker_boots(5 * 60_000);
+        self.sweep_orphans().await;
+        let mut recovered = 0;
+        for row in self.registry.list_active() {
+            if self.reconnect(&row).await {
+                recovered += 1;
+                continue;
+            }
+            let id = row.id.clone();
+            self.states
+                .synchronized(&id, async {
+                    if self.has_live(&id) {
+                        return;
+                    }
+                    if self.worker_alive(&id, None) {
+                        self.states.mark_connection_lost(&id);
+                    } else {
+                        self.reap_gone_worker(&id, true).await;
+                    }
+                })
+                .await;
+        }
+        recovered
+    }
+
+    /// Spawn and handshake. Err propagates a spawn that could not happen at all.
+    pub async fn start_worker(self: &Rc<Self>, input: SpawnInput) -> Result<StartOutcome, String> {
+        self.spawning.borrow_mut().insert(input.id.clone());
+        let config = self.config();
+        let outcome = async {
+            let spawned = spawn::spawn_worker(&input, &config)?;
+            match spawn::wait_for_worker(&input.id, 20_000, input.generation, &spawned).await {
+                Ok(meta) => Ok(StartOutcome::Started(meta)),
+                Err(error) => {
+                    let _ = self.shutdown_worker(&input.id, None).await;
+                    let started = disk::read_worker_meta(&input.id).and_then(|m| m.started_at).map(|s| s as i64);
+                    kill_tree_if_started(spawned.pid.map(i64::from), started, false).await;
+                    disk::discard_worker_boot(&input.id);
+                    diag::record("worker_spawn", json!({ "id": input.id, "generation": input.generation, "outcome": "failed", "reason": classify_error(&error) }));
+                    Ok(StartOutcome::Failed(error))
+                }
+            }
+        }
+        .await;
+        self.spawning.borrow_mut().remove(&input.id);
+        outcome
+    }
+
+    /// Pid and start time: a pid reused by another process does not count.
+    pub fn worker_alive(&self, id: &str, generation: Option<u64>) -> bool {
+        if let Some(live) = self.live(id).filter(|l| generation.is_none_or(|g| l.generation == g)) {
+            return matches_start(live.worker_pid, live.worker_started_at);
+        }
+        if let Some(meta) = disk::read_worker_meta(id).filter(|m| generation.is_none_or(|g| m.generation == g)) {
+            if matches_start(meta.pid as i64, meta.started_at.map(|s| s as i64)) {
+                return true;
+            }
+        }
+        match self.registry.get(id) {
+            Some(row) if generation.is_none_or(|g| row.generation == g) => row.worker_pid.is_some_and(|pid| matches_start(pid, row.worker_started_at)),
+            _ => false,
+        }
+    }
+
+    pub fn worker_health(&self) -> Vec<Value> {
+        self.live
+            .borrow()
+            .values()
+            .map(|live| json!({ "id": live.id, "worker_pid": live.worker_pid, "ok": matches_start(live.worker_pid, live.worker_started_at) }))
+            .collect()
+    }
+
+    /// Log directories a live worker owns.
+    pub fn owned_log_dirs(&self) -> std::collections::HashSet<std::path::PathBuf> {
+        disk::list_worker_metas()
+            .into_iter()
+            .filter(|meta| matches_start(meta.pid as i64, meta.started_at.map(|s| s as i64)))
+            .map(|meta| crate::layout::log_dir_for(&meta.id, meta.generation))
+            .collect()
+    }
+
+    pub async fn reconnect(self: &Rc<Self>, row: &TerminalRow) -> bool {
+        let existing = self.reconnect_in_flight.borrow().get(&row.id).cloned();
+        if let Some(flight) = existing {
+            return flight.wait().await;
+        }
+        let flight = Flight::new();
+        self.reconnect_in_flight.borrow_mut().insert(row.id.clone(), flight.clone());
+        let result = self.reconnect_worker(row).await;
+        let current = self.reconnect_in_flight.borrow().get(&row.id).is_some_and(|f| Rc::ptr_eq(f, &flight));
+        if current {
+            self.reconnect_in_flight.borrow_mut().remove(&row.id);
+        }
+        flight.finish(result);
+        result
+    }
+
+    fn refuse(&self, row: &TerminalRow, reason: &str, attempts: u64) -> bool {
+        diag::record_throttled(&format!("reconnect:{}:{reason}", row.id), 30_000, "reconnect", json!({ "id": row.id, "generation": row.generation, "outcome": "refused", "reason": reason, "attempts": attempts }));
+        false
+    }
+
+    async fn reconnect_worker(self: &Rc<Self>, row: &TerminalRow) -> bool {
+        let attempts = {
+            let mut stats = self.reconnect_stats.borrow_mut();
+            let entry = stats.entry(row.id.clone()).or_default();
+            entry.attempts += 1;
+            entry.attempts
+        };
+        let Some(meta) = disk::read_worker_meta(&row.id) else { return self.refuse(row, "no_meta", attempts) };
+        if meta.generation != row.generation {
+            return self.refuse(row, "generation_mismatch", attempts);
+        }
+        if crate::layout::worker_pipe_name(&row.id, row.generation).ok().map(|p| p.display().to_string()) != Some(meta.pipe.clone()) {
+            return self.refuse(row, "pipe_mismatch", attempts);
+        }
+        if !procs::exists(meta.pid as i64) {
+            return self.refuse(row, "pid_gone", attempts);
+        }
+        if !matches_start(meta.pid as i64, meta.started_at.map(|s| s as i64)) {
+            return self.refuse(row, "identity_mismatch", attempts);
+        }
+        match self.adopt(row.id.clone(), row.generation, &meta).await {
+            Ok(()) => {
+                self.states.mark_readopted(&row.id, &[Col::Int("worker_pid", Some(meta.pid as i64)), Col::Int("worker_started_at", meta.started_at.map(|s| s as i64)), Col::Int("pid", meta.pty_pid.map(|p| p as i64))]);
+                if let Some(stats) = self.reconnect_stats.borrow_mut().get_mut(&row.id) {
+                    stats.last_connected_at = Some(termbridge_common::util::now_ms());
+                }
+                diag::record("reconnect", json!({ "id": row.id, "generation": row.generation, "outcome": "readopted", "attempts": attempts }));
+                true
+            }
+            Err(error) => {
+                if let Some(stats) = self.reconnect_stats.borrow_mut().get_mut(&row.id) {
+                    stats.last_error = Some(error.clone());
+                    stats.last_error_at = Some(termbridge_common::util::now_ms());
+                }
+                diag::record_throttled(&format!("reconnect:{}:failed", row.id), 30_000, "reconnect", json!({ "id": row.id, "generation": row.generation, "outcome": "failed", "reason": classify_error(&error), "attempts": attempts }));
+                false
+            }
+        }
+    }
+
+    /// Connect, authenticate and handshake, then publish the worker as live.
+    pub async fn adopt(self: &Rc<Self>, id: String, generation: u64, meta: &WorkerMeta) -> Result<(), String> {
+        let client = WorkerClient::new(Path::new(&meta.pipe));
+        let result = self.adopt_inner(&id, generation, meta, &client).await;
+        if result.is_err() {
+            let published = self.live(&id).is_some_and(|live| Rc::ptr_eq(&live.client, &client));
+            if published {
+                self.forget_live(&id);
+            } else {
+                client.close();
+            }
+        }
+        result
+    }
+
+    async fn adopt_inner(self: &Rc<Self>, id: &str, generation: u64, meta: &WorkerMeta, client: &Rc<WorkerClient>) -> Result<(), String> {
+        // Register before connect: a drop between connect and this assignment
+        // used to miss handle_connection_lost, leaving a dead client published.
+        // Both handlers no-op until `live` contains this client.
+        let weak: Weak<Daemon> = Rc::downgrade(self);
+        let client_weak = Rc::downgrade(client);
+        let note_id = id.to_string();
+        *client.on_notification.borrow_mut() = Some(Rc::new(move |method: &str, params: Value| {
+            let (Some(daemon), Some(client)) = (weak.upgrade(), client_weak.upgrade()) else { return };
+            daemon.on_worker_notification(&note_id, &client, method, params);
+        }));
+        let weak: Weak<Daemon> = Rc::downgrade(self);
+        let client_weak = Rc::downgrade(client);
+        let close_id = id.to_string();
+        *client.on_close.borrow_mut() = Some(Rc::new(move || {
+            let (Some(daemon), Some(client)) = (weak.upgrade(), client_weak.upgrade()) else { return };
+            if daemon.live(&close_id).is_some_and(|live| Rc::ptr_eq(&live.client, &client)) {
+                let daemon = daemon.clone();
+                let id = close_id.clone();
+                tokio::task::spawn_local(async move { daemon.handle_connection_lost(&id).await });
+            }
+        }));
+        client.connect(3000).await?;
+        let identity: PingReply = client.call("ping", json!({}), 2500).await?;
+        if identity.generation != generation {
+            return Err(format!("worker generation mismatch: expected {generation}, found {}", identity.generation));
+        }
+        if identity.pid != meta.pid {
+            return Err("worker pid mismatch during handshake".into());
+        }
+        let protocol = check_protocol(&identity)?;
+        if let Some(previous) = self.live(id) {
+            previous.client.close();
+        }
+        self.live.borrow_mut().insert(
+            id.to_string(),
+            Rc::new(LiveWorker {
+                id: id.to_string(),
+                generation,
+                client: client.clone(),
+                worker_pid: meta.pid as i64,
+                worker_started_at: meta.started_at.map(|s| s as i64),
+                encoding: meta.encoding.clone(),
+                shell_kind: meta.shell_kind.clone(),
+                heartbeat_misses: std::cell::Cell::new(0),
+                body_subscribed: std::cell::Cell::new(false),
+                protocol_version: protocol.version,
+                capabilities: protocol.capabilities,
+                worker_build_id: protocol.build_id,
+                config_pushed: std::cell::RefCell::new(None),
+            }),
+        );
+        if self.listener_count(id) > 0 {
+            let daemon = self.clone();
+            let sub_id = id.to_string();
+            tokio::task::spawn_local(async move { daemon.ensure_body_subscribed(&sub_id).await });
+        }
+        let watermark: PingReply = client.call("ping", json!({}), 2500).await?;
+        if let Some(seq) = watermark.durable_seq.filter(|s| *s > 0) {
+            self.note_output(id, seq as i64);
+        }
+        let daemon = self.clone();
+        let push_id = id.to_string();
+        tokio::task::spawn_local(async move { daemon.push_worker_config(&push_id).await });
+        Ok(())
+    }
+
+    fn on_worker_notification(self: &Rc<Self>, id: &str, client: &Rc<WorkerClient>, method: &str, params: Value) {
+        let Some(live) = self.live(id).filter(|live| Rc::ptr_eq(&live.client, client)) else { return };
+        if params["generation"].as_u64() != Some(live.generation) {
+            return;
+        }
+        match method {
+            "terminal.output" => {
+                let seq = params["seq"].as_u64().unwrap_or(0);
+                let data = params["data"].as_str().unwrap_or("").to_string();
+                self.emit_attach(id, crate::daemon::AttachEvent::Output { data, seq });
+                self.note_output(id, seq as i64);
+            }
+            "terminal.seq" => self.note_output(id, params["seq"].as_i64().unwrap_or(0)),
+            "terminal.run" => {
+                let run = &params["run"];
+                if run["terminal_id"].as_str() == Some(id) && run["generation"].as_u64() == Some(live.generation) {
+                    self.registry.activity().update_run(run);
+                    self.wake_run_waiters(run["run_id"].as_str().unwrap_or(""));
+                }
+            }
+            "terminal.exit" => {
+                self.flush_seq(id);
+                let exit_code = params["exit_code"].as_i64();
+                let details = ExitDetails {
+                    exit_signal: params["exit_signal"].as_i64(),
+                    termination_reason: params["termination_reason"].as_str().map(str::to_string),
+                    output_complete: params["output_complete"].as_bool(),
+                    unpersisted_bytes: params["unpersisted_bytes"].as_i64(),
+                };
+                self.states.mark_exited(id, live.generation, exit_code, "worker_exit", Some(&details));
+                self.emit_attach(id, crate::daemon::AttachEvent::Exit { exit_code, details: Some(details) });
+                self.forget_live(id);
+            }
+            _ => {}
+        }
+    }
+
+    pub async fn handle_connection_lost(self: &Rc<Self>, id: &str) {
+        self.states
+            .synchronized(id, async {
+                self.forget_live(id);
+                let Some(row) = self.registry.get(id) else { return };
+                if row.status == state::EXITED || row.status == state::DELETED {
+                    return;
+                }
+                if self.worker_alive(id, None) {
+                    if self.reconnect(&row).await {
+                        return;
+                    }
+                    self.states.mark_connection_lost(id);
+                    return;
+                }
+                self.reap_gone_worker(id, true).await;
+            })
+            .await;
+    }
+
+    pub async fn handle_worker_gone(self: &Rc<Self>, id: &str, lost: bool) {
+        self.states.synchronized(id, self.reap_gone_worker(id, lost)).await;
+    }
+
+    /// Caller holds the terminal's lock.
+    pub async fn reap_gone_worker(self: &Rc<Self>, id: &str, lost: bool) {
+        let row = self.registry.get(id);
+        let meta = disk::read_worker_meta(id);
+        self.forget_live(id);
+        if let Some(row) = &row {
+            kill_tree_if_started(row.pid, row.pid_started_at, true).await;
+        }
+        if let Some(meta) = &meta {
+            kill_tree_if_started(Some(meta.pid as i64), meta.started_at.map(|s| s as i64), false).await;
+            kill_tree_if_started(meta.pty_pid.map(|p| p as i64), meta.pty_started_at.map(|s| s as i64), true).await;
+        }
+        disk::remove_worker_meta(id);
+        let Some(row) = row else { return };
+        if !lost || row.status == state::EXITED || row.status == state::DELETED {
+            return;
+        }
+        let completion = disk::read_terminal_exit(id, row.generation);
+        match &completion {
+            Some(exit) => {
+                self.states.mark_exited(id, row.generation, exit.exit_code, "worker_exit", Some(&exit.details()));
+            }
+            None => {
+                self.states.mark_lost(id);
+            }
+        }
+        diag::record(
+            "worker_lost",
+            json!({
+                "id": id,
+                "generation": row.generation,
+                "outcome": if completion.is_some() { "exited_late" } else { "lost" },
+                "status_before": row.status,
+                "had_meta": meta.is_some(),
+                "exit_code": completion.as_ref().and_then(|c| c.exit_code),
+                "termination_reason": completion.as_ref().map(|c| c.termination_reason.clone()),
+                "output_complete": completion.as_ref().map(|c| c.output_complete)
+            }),
+        );
+    }
+
+    pub async fn shutdown_worker(self: &Rc<Self>, id: &str, expected_generation: Option<u64>) -> Result<Value, String> {
+        let live = self.live(id);
+        let meta = disk::read_worker_meta(id);
+        let row = self.registry.get(id);
+        if let Some(expected) = expected_generation {
+            if row.as_ref().map(|r| r.generation) != Some(expected) {
+                return Err("Shutdown targeted an old generation".into());
+            }
+        }
+        if let Some(live) = &live {
+            let _ = live.client.request("shutdown", json!({}), 2000).await;
+        }
+        let pid = live.as_ref().map(|l| l.worker_pid).or(meta.as_ref().map(|m| m.pid as i64));
+        let started_at = live.as_ref().and_then(|l| l.worker_started_at).or(meta.as_ref().and_then(|m| m.started_at.map(|s| s as i64)));
+        let still_owned = |candidate: Option<i64>, identity: Option<i64>| -> bool {
+            let Some(candidate) = candidate else { return false };
+            if !procs::exists(candidate) {
+                return false;
+            }
+            match (identity, procs::start_time(candidate)) {
+                (Some(expected), Some(actual)) => expected == actual,
+                _ => true,
+            }
+        };
+        if let (Some(_), Some(pid)) = (&live, pid) {
+            let deadline = std::time::Instant::now() + Duration::from_millis(3500);
+            while procs::exists(pid) && std::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+        let forced = still_owned(pid, started_at);
+        kill_tree_if_started(pid, started_at, false).await;
+        if let Some(row) = &row {
+            kill_tree_if_started(row.pid, row.pid_started_at, true).await;
+        }
+        if let Some(meta) = &meta {
+            kill_tree_if_started(meta.pty_pid.map(|p| p as i64), meta.pty_started_at.map(|s| s as i64), true).await;
+        }
+        let targets = [
+            (pid, started_at),
+            (row.as_ref().and_then(|r| r.pid), row.as_ref().and_then(|r| r.pid_started_at)),
+            (meta.as_ref().and_then(|m| m.pty_pid.map(|p| p as i64)), meta.as_ref().and_then(|m| m.pty_started_at.map(|s| s as i64))),
+        ];
+        let any_owned = || targets.iter().any(|(p, t)| still_owned(*p, *t));
+        let deadline = std::time::Instant::now() + Duration::from_millis(1500);
+        while std::time::Instant::now() < deadline && any_owned() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        if any_owned() {
+            return Err("Shutdown could not confirm process exit; terminal metadata and logs were preserved".into());
+        }
+        let completion = row.as_ref().and_then(|r| disk::read_terminal_exit(id, r.generation));
+        let output_complete = if forced { Value::Null } else { completion.map(|c| Value::Bool(c.output_complete)).unwrap_or(Value::Null) };
+        diag::record("worker_shutdown", json!({ "id": id, "generation": row.as_ref().map(|r| r.generation), "forced": forced, "output_complete": output_complete }));
+        self.forget_live(id);
+        disk::remove_worker_meta(id);
+        Ok(json!({ "shutdown_forced": forced, "output_complete": output_complete }))
+    }
+
+    pub async fn ensure_body_subscribed(self: &Rc<Self>, id: &str) {
+        let Some(live) = self.live(id) else { return };
+        if live.body_subscribed.get() || !self.subscribe_in_flight.borrow_mut().insert(id.to_string()) {
+            return;
+        }
+        let result = live.client.request("subscribe", json!({}), 20_000).await;
+        self.subscribe_in_flight.borrow_mut().remove(id);
+        let current = self.live(id).is_some_and(|l| Rc::ptr_eq(&l, &live));
+        match result {
+            Ok(_) if current => {
+                if self.listener_count(id) > 0 {
+                    live.body_subscribed.set(true);
+                } else {
+                    live.body_subscribed.set(false);
+                    live.client.notify("unsubscribe", json!({}));
+                }
+            }
+            Err(_) if current => live.body_subscribed.set(false),
+            _ => {}
+        }
+    }
+
+    pub fn maybe_unsubscribe_body(&self, id: &str) {
+        let Some(live) = self.live(id) else { return };
+        if !live.body_subscribed.get() || self.listener_count(id) > 0 {
+            return;
+        }
+        live.body_subscribed.set(false);
+        live.client.notify("unsubscribe", json!({}));
+    }
+
+    /// Drop the connection (not the worker).
+    pub fn forget_live(&self, id: &str) {
+        self.wake_output_waiters(id);
+        if let Some(live) = self.live.borrow_mut().remove(id) {
+            live.client.close();
+        }
+        self.subscribe_in_flight.borrow_mut().remove(id);
+        self.flush_seq(id);
+    }
+
+    pub fn disconnect_all(&self) {
+        self.flush_seq_updates();
+        for id in self.live_ids() {
+            self.forget_live(&id);
+        }
+    }
+
+    pub async fn kill_all_workers(self: &Rc<Self>) {
+        for id in self.live_ids() {
+            let _ = self.shutdown_worker(&id, None).await;
+        }
+        for row in self.registry.list_active() {
+            let _ = self.shutdown_worker(&row.id, None).await;
+        }
+    }
+
+    pub async fn read_worker_details(self: &Rc<Self>, id: &str, timeout_ms: u64) -> Option<Value> {
+        let live = self.live(id)?;
+        live.client.request("diagnostics", json!({}), timeout_ms).await.ok()
+    }
+
+    pub async fn beat(self: &Rc<Self>) {
+        if self.beating.get() || self.disposing.get() {
+            return;
+        }
+        self.beating.set(true);
+        let lives: Vec<Rc<LiveWorker>> = self.live.borrow().values().cloned().collect();
+        for chunk in lives.chunks(HEARTBEAT_CONCURRENCY) {
+            if self.disposing.get() {
+                break;
+            }
+            // Promise.all over the chunk: one slow worker does not delay the others.
+            let beats: Vec<_> = chunk
+                .iter()
+                .map(|live| {
+                    let daemon = self.clone();
+                    let live = live.clone();
+                    tokio::task::spawn_local(async move { daemon.beat_one(live).await })
+                })
+                .collect();
+            for beat in beats {
+                let _ = beat.await;
+            }
+        }
+        if !self.disposing.get() {
+            self.readopt_pending().await;
+        }
+        self.beating.set(false);
+    }
+
+    async fn beat_one(self: &Rc<Self>, live: Rc<LiveWorker>) {
+        if !matches_start(live.worker_pid, live.worker_started_at) {
+            self.handle_worker_gone(&live.id, true).await;
+            return;
+        }
+        match live.client.request("ping", json!({}), 1500).await {
+            Ok(_) => live.heartbeat_misses.set(0),
+            Err(_) => {
+                let misses = live.heartbeat_misses.get() + 1;
+                live.heartbeat_misses.set(misses);
+                if misses >= HEARTBEAT_MISS_LIMIT {
+                    self.handle_connection_lost(&live.id).await;
+                }
+                return;
+            }
+        }
+        self.push_worker_config(&live.id).await;
+    }
+
+    pub async fn push_worker_config(self: &Rc<Self>, id: &str) {
+        let Some(live) = self.live(id) else { return };
+        if !live.capabilities.iter().any(|c| c == "config.update") {
+            return;
+        }
+        let config = self.config().worker_config();
+        let Ok(serialized) = serde_json::to_string(&config) else { return };
+        if live.config_pushed.borrow().as_deref() == Some(serialized.as_str()) {
+            return;
+        }
+        if live.client.request("config.update", json!({ "config": config }), 1500).await.is_ok() && self.live(id).is_some_and(|l| Rc::ptr_eq(&l, &live)) {
+            *live.config_pushed.borrow_mut() = Some(serialized);
+        }
+    }
+
+    async fn readopt_pending(self: &Rc<Self>) {
+        let candidates: Vec<TerminalRow> = self
+            .registry
+            .list_active()
+            .into_iter()
+            .filter(|row| !self.has_live(&row.id) && !self.spawning.borrow().contains(&row.id))
+            .take(READOPT_BATCH)
+            .collect();
+        for row in candidates {
+            if self.has_live(&row.id) {
+                continue;
+            }
+            if !self.worker_alive(&row.id, None) {
+                self.handle_worker_gone(&row.id, true).await;
+                continue;
+            }
+            self.reconnect(&row).await;
+        }
+    }
+
+    async fn sweep_orphans(self: &Rc<Self>) {
+        let known: std::collections::HashSet<String> = self.registry.list_active().into_iter().map(|row| row.id).collect();
+        for meta in disk::list_worker_metas() {
+            if known.contains(&meta.id) {
+                continue;
+            }
+            // An empty registry after a reset/corruption must not massacre live
+            // workers. Dead leftover metadata can still be removed.
+            if known.is_empty() && matches_start(meta.pid as i64, meta.started_at.map(|s| s as i64)) {
+                continue;
+            }
+            kill_tree_if_started(Some(meta.pid as i64), meta.started_at.map(|s| s as i64), false).await;
+            kill_tree_if_started(meta.pty_pid.map(|p| p as i64), meta.pty_started_at.map(|s| s as i64), true).await;
+            disk::remove_worker_meta(&meta.id);
+        }
+    }
+}

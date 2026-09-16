@@ -3,10 +3,12 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 
-import { DaemonClient, daemonEntry, startDaemonDetached } from "../../packages/ipc-client/index.js";
+import { DaemonClient, startDaemonDetached } from "../../packages/ipc-client/index.js";
+import { daemonLaunch } from "../../packages/entrypoints/index.js";
 import { PRODUCT_VERSION } from "../../packages/protocol/index.js";
-import { pidPath, processExists, readPidFile } from "../../packages/security/index.js";
-import { processMatchesStartStrict } from "../../packages/process-control/index.js";
+import { pidPath } from "../../packages/state-paths/index.js";
+import { processExists, processMatchesStartStrict } from "../../packages/process-control/index.js";
+import { readPidFile } from "../../packages/fs-safe/index.js";
 import { runAttach } from "./attach.js";
 import { CODEX_CLI_HELP, runCodexCommand } from "./codex.js";
 import { agentsSnippet, runInstall, runUninstall, validatePluginLayout } from "./install.js";
@@ -94,8 +96,8 @@ async function main(): Promise<void> {
   }
   if (cmd === "daemon" && sub === "start") {
     if (has("--foreground")) {
-      const entry = daemonEntry();
-      const child = spawn(process.execPath, nodeLaunchArgs(entry), { stdio: "inherit" });
+      const { executable, args } = daemonLaunch();
+      const child = spawn(executable, args, { stdio: "inherit" });
       process.exitCode = await new Promise((resolve) => child.on("exit", (code) => resolve(code ?? 1)));
       return;
     }
@@ -365,10 +367,6 @@ async function runClientCommand(client: DaemonClient, cmd: string, sub?: string)
     return;
   }
   throw new Error(`Unknown command: ${cmd}`);
-}
-
-function nodeLaunchArgs(entry: string): string[] {
-  return entry.endsWith(".js") ? [entry] : ["--import", import.meta.resolve("tsx"), entry];
 }
 
 function printHelp(): void {

@@ -17,7 +17,7 @@ import {
   validatePluginLayout,
   windowsCmdWrapper
 } from "../../apps/cli/install.js";
-import { DEFAULT_CONFIG } from "../../packages/security/index.js";
+import { DEFAULT_CONFIG } from "../../packages/config/index.js";
 
 test("stripTomlPrefix removes spaced tables and inline TermBridge blocks", () => {
   const source = `

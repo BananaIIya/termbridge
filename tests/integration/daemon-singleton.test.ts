@@ -10,13 +10,15 @@ process.env.TERMBRIDGE_HOME = home;
 process.env.TERMBRIDGE_DISABLE_NATIVE = "1";
 delete process.env.TERMBRIDGE_LAUNCHD;
 const { DaemonClient } = await import("../../packages/ipc-client/index.js");
-const { pipeNameForUser } = await import("../../packages/security/index.js");
+const { daemonLaunch } = await import("../../packages/entrypoints/index.js");
+const { pipeNameForUser } = await import("../../packages/state-paths/index.js");
 const children: ChildProcess[] = [];
 const clients: InstanceType<typeof DaemonClient>[] = [];
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
 function launch(extraEnv: Record<string, string> = {}) {
-  const child = spawn(process.execPath, ["--import", import.meta.resolve("tsx"), path.resolve("apps/daemon/main.ts")], { env: { ...process.env, ...extraEnv }, stdio: ["ignore", "pipe", "pipe"] });
+  const { executable, args } = daemonLaunch();
+  const child = spawn(executable, args, { env: { ...process.env, ...extraEnv }, stdio: ["ignore", "pipe", "pipe"] });
   children.push(child);
   let out = "", err = "";
   const ended = new Promise<void>(resolve => child.once("exit", () => resolve()));

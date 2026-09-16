@@ -2,9 +2,13 @@ import { createRequire } from "node:module";
 
 import type { ScreenSnapshot } from "../protocol/index.js";
 import { cacheHit, cacheMiss } from "../protocol/cache-stats.js";
+import { MAX_SCREEN_HISTORY_LINES, SNAPSHOT_SCROLLBACK_LINES } from "../protocol/constants.js";
 
+export { SNAPSHOT_SCROLLBACK_LINES };
 export const XTERM_SCROLLBACK = 1000;
-export const SNAPSHOT_SCROLLBACK_LINES = 500;
+
+/** A snapshot as sampled, before the model stamps its dropped_bytes onto it. */
+type RawSnapshot = Omit<ScreenSnapshot, "dropped_bytes">;
 // Hard cap on PTY data waiting for the (single-threaded) xterm parser. The durable log
 // is the source of truth; the screen model drops oldest chunks beyond this bound
 // instead of growing an unbounded promise chain. Count UTF-8 bytes, not JS string
@@ -204,7 +208,7 @@ export class ScreenModel {
     return this.trustedVersion ?? this.parsedVersion;
   }
 
-  private stamp(snapshot: ScreenSnapshot): ScreenSnapshot {
+  private stamp(snapshot: RawSnapshot): ScreenSnapshot {
     return Object.assign(snapshot, { dropped_bytes: this.droppedBytes });
   }
 
@@ -233,7 +237,7 @@ export class ScreenModel {
       if (
         this.cached &&
         this.cached.version === version &&
-        Number((this.cached as { dropped_bytes?: number }).dropped_bytes ?? 0) === this.droppedBytes
+        this.cached.dropped_bytes === this.droppedBytes
       ) {
         cacheHit("screen.snapshot");
         return this.cached;
@@ -275,7 +279,7 @@ function createHeadless(cols: number, rows: number, scrollback: number): Headles
       cols,
       rows,
       allowProposedApi: true,
-      scrollback: Math.max(SNAPSHOT_SCROLLBACK_LINES, Math.min(20000, scrollback)),
+      scrollback: Math.max(SNAPSHOT_SCROLLBACK_LINES, Math.min(MAX_SCREEN_HISTORY_LINES, scrollback)),
       disableStdin: true
     }) as unknown as HeadlessTerminal;
   } catch {
@@ -287,7 +291,7 @@ function loadXterm(): { Terminal: new (options: Record<string, unknown>) => unkn
   return require("@xterm/headless") as { Terminal: new (options: Record<string, unknown>) => unknown };
 }
 
-function snapshotHeadless(term: HeadlessTerminal, version: number): ScreenSnapshot {
+function snapshotHeadless(term: HeadlessTerminal, version: number): RawSnapshot {
   const buf = term.buffer.active;
   const visible: string[] = [];
   for (let i = 0; i < term.rows; i += 1) {

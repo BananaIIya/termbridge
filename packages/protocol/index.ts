@@ -10,18 +10,32 @@ export {
   cacheStatsReset,
   cacheEnabled
 } from "./cache-stats.js";
-export const PROTOCOL_VERSION = 1;
+import {
+  MAX_FRAME_BYTES,
+  MAX_INPUT_BYTES,
+  MAX_READ_BYTES,
+  MAX_READ_LINES,
+  MAX_REGEX_SOURCE,
+  MAX_SEARCH_HITS
+} from "./constants.js";
+import type { TerminationReason } from "../worker-protocol/index.js";
+export {
+  IPC_PROTOCOL_VERSION as PROTOCOL_VERSION,
+  MAX_FRAME_BYTES,
+  MAX_INPUT_BYTES,
+  MAX_READ_BYTES,
+  MAX_READ_LINES,
+  MAX_REGEX_SOURCE,
+  MAX_SEARCH_HITS,
+  PRODUCT_VERSION
+} from "./constants.js";
+export type { CommandRun, RunStatus, ScreenSnapshot, TerminalExit, TerminationReason } from "../worker-protocol/index.js";
 /** Inspect/MCP default off-screen tail. Full history is terminal.read. */
 export const INSPECT_SCROLLBACK_LINES = 50;
 export const CURSOR_PREFIX = "tb1";
-export const PRODUCT_VERSION = "0.1.0";
 
 export const DEFAULT_READ_BYTES = 32 * 1024;
 export const DEFAULT_READ_LINES = 200;
-export const MAX_READ_BYTES = 1024 * 1024;
-export const MAX_READ_LINES = 5000;
-export const MAX_SEARCH_HITS = 100;
-export const MAX_INPUT_BYTES = 65536;
 export const HEARTBEAT_MISS_LIMIT = 3;
 
 /** Returns an error message when `text` is not legal PTY input. */
@@ -111,8 +125,14 @@ export const ReasonCode = {
 
 export type ReasonCode = (typeof ReasonCode)[keyof typeof ReasonCode];
 
+const REASON_CODES = new Set<string>(Object.values(ReasonCode));
+
+/** A code from a peer (a worker's result, say) as a ReasonCode, or `fallback` when it is not one. */
+export function reasonCodeOr(value: unknown, fallback: ReasonCode): ReasonCode {
+  return typeof value === "string" && REASON_CODES.has(value) ? (value as ReasonCode) : fallback;
+}
+
 export const TerminalStatus = {
-  CREATING: "CREATING",
   RUNNING: "RUNNING",
   DETACHED: "DETACHED",
   EXITED: "EXITED",
@@ -227,6 +247,7 @@ export const RpcErrorCode = {
   PARSE: -32700,
   INVALID_REQUEST: -32600,
   METHOD_NOT_FOUND: -32601,
+  INVALID_PARAMS: -32602,
   INTERNAL: -32603,
   AUTH: -32001
 } as const;
@@ -260,12 +281,17 @@ export type OutputGapRange = {
  * Attach / live-output writer. Frames that arrive while the socket is paused
  * are skipped (not buffered) and recorded as a seq gap. On drain the caller
  * should emit `terminal.gap` so the client can catch up via cursor read.
+ *
+ * A seq that jumps ahead is a gap too: the worker skips output notifications
+ * while the daemon is behind, and those batches never reach this writer. The
+ * missing range is reported at once, or folded into the pending gap while paused.
  */
 export class SequencedOutputWriter {
   private paused = false;
   private skipped = 0;
   private gapFrom: number | null = null;
   private gapTo: number | null = null;
+  private lastSeq: number | null = null;
   onGap: ((gap: OutputGapRange) => void) | null = null;
 
   constructor(
@@ -280,6 +306,16 @@ export class SequencedOutputWriter {
     if (this.socket.writableLength > maxBuffered) {
       this.socket.destroy();
       return "closed";
+    }
+    if (seq != null) {
+      const missing = this.lastSeq != null && seq > this.lastSeq + 1 ? { fromSeq: this.lastSeq + 1, toSeq: seq - 1 } : null;
+      this.lastSeq = Math.max(this.lastSeq ?? seq, seq);
+      if (missing && this.paused) {
+        this.gapFrom = Math.min(this.gapFrom ?? missing.fromSeq, missing.fromSeq);
+        this.gapTo = Math.max(this.gapTo ?? missing.toSeq, missing.toSeq);
+      } else if (missing) {
+        this.onGap?.(missing);
+      }
     }
     if (this.paused && seq != null) {
       this.skipped += 1;
@@ -358,7 +394,7 @@ export class FrameParser {
     let offset = 0;
     while (this.length - offset >= 4) {
       const size = this.buf.readUInt32BE(offset);
-      if (size > 16 * 1024 * 1024) {
+      if (size > MAX_FRAME_BYTES) {
         throw new Error("IPC frame too large");
       }
       if (this.length - offset < 4 + size) break;
@@ -390,8 +426,6 @@ export class FrameParser {
 export function stripAnsi(input: string): string {
   return input.replace(/\u001b\[[0-9;?]*[ -/]*[@-~]|\u001b[@-Z\\-_]/g, "");
 }
-
-export const MAX_REGEX_SOURCE = 200;
 
 export function isUnsafeRegex(source: string): boolean {
   if (source.length > MAX_REGEX_SOURCE) return true;
@@ -433,9 +467,11 @@ export function assertInstructionsBudget(text = MCP_INSTRUCTIONS): void {
   }
 }
 
+/** How a generation ended, as the registry keeps it: a worker's exit record
+ *  (packages/worker-protocol terminalExit) or nulls where none was observed. */
 export type ExitDetails = {
   exit_signal: number | null;
-  termination_reason: "exit" | "signal" | "force_stop" | "shutdown" | "worker_lost" | "unknown";
+  termination_reason: TerminationReason;
   output_complete: boolean | null;
   unpersisted_bytes: number | null;
 };
@@ -467,14 +503,4 @@ export type TerminalSummary = {
    * adopted right now). Orthogonal to the persisted lifecycle `status`.
    */
   connectivity?: "CONNECTED" | "RECONNECTING" | "UNREACHABLE";
-};
-
-export type ScreenSnapshot = {
-  cols: number;
-  rows: number;
-  cursor: { x: number; y: number };
-  alt_screen: boolean;
-  visible: string[];
-  scrollback: string[];
-  version: number;
 };

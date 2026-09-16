@@ -24,73 +24,79 @@ import {
 } from "../../packages/protocol/index.js";
 import { writeScreenCheckpoint } from "../../packages/screen-model/checkpoint.js";
 import { ScreenModel, SNAPSHOT_SCROLLBACK_LINES } from "../../packages/screen-model/index.js";
-import {
-  execFileHidden,
-  listWorkerMetas,
-  loadConfig,
-  prepareSocketDirectory,
-  processExists,
-  currentAuthToken,
-  readOrCreateToken,
-  workersDir,
-  removeWorkerMeta,
-  tokensEqual,
-  workerPipeName,
-  writeWorkerMeta
-} from "../../packages/security/index.js";
+import { execFileHidden } from "../../packages/platform/index.js";
+import { listWorkerMetas, removeWorkerMeta, writeWorkerMeta } from "../../packages/worker-meta/index.js";
+import { lockStateRoot } from "../../packages/fs-safe/index.js";
+import { pinStateRoot, prepareSocketDirectory } from "../../packages/state-paths/index.js";
+import { processExists, holdIdleSleepAssertion, killProcessTreeIfStarted, killProcessTreeIfStartedAsync, releaseIdleSleepAssertion, startKillJobHolder, terminalHasForegroundJob, terminalProcessGroups, type PendingInterrupt } from "../../packages/process-control/index.js";
+import { currentAuthToken, readOrCreateToken, tokensEqual } from "../../packages/auth/index.js";
 import { processStartTime, resolveShell, sendCtrlC, sendSubmit, spawnManagedPty } from "../../packages/terminal-core/index.js";
 import { CommandRunner } from "./command-runner.js";
-import { readSavedRun, type CommandRun } from "../../packages/command-runs/index.js";
+import { readSavedRun } from "../../packages/command-runs/index.js";
 import { RUNTIME } from "../../packages/protocol/runtime.js";
+import { classifyError, diagnosticsEnabled, pinDiagnosticsFile, recordDiagnostic, recordThrottled } from "../../packages/diagnostics/index.js";
 import {
-  holdIdleSleepAssertion,
-  killProcessTreeIfStarted,
-  releaseIdleSleepAssertion,
-  startKillJobHolder,
-  terminalProcessGroups,
-  type PendingInterrupt
-} from "../../packages/process-control/index.js";
-import { classifyError, diagnosticsEnabled, recordDiagnostic, recordThrottled } from "../../packages/diagnostics/index.js";
+  describeIssues,
+  isWorkerMethod,
+  WORKER_PROTOCOL_VERSION,
+  WorkerCapability,
+  WorkerSchemas,
+  type WorkerBoot,
+  type WorkerConfig,
+  type WorkerMethod,
+  type WorkerParams
+} from "../../packages/worker-protocol/index.js";
 import { OutputPump } from "./output-pump.js";
 
-const id = process.env.TERMBRIDGE_WORKER_ID || "";
-const generation = Number(process.env.TERMBRIDGE_GENERATION || "1");
-type WorkerBoot = {
-  command?: string;
-  cwd?: string;
-  cols?: number;
-  rows?: number;
-  keepAwake?: boolean;
-  env?: Record<string, string> | null;
-};
-const bootPath = path.join(workersDir(), `${id}.boot.json`);
-let boot: WorkerBoot = {};
-try {
-  boot = JSON.parse(fs.readFileSync(bootPath, "utf8")) as WorkerBoot;
-} catch {
-  boot = {};
+/** The boot file is the worker's only source of settings (packages/worker-protocol). */
+function readBoot(): WorkerBoot {
+  const file = process.env.TERMBRIDGE_WORKER_BOOT;
+  if (!file) {
+    process.stderr.write("TERMBRIDGE_WORKER_BOOT is required\n");
+    process.exit(2);
+  }
+  let raw: unknown;
+  let unreadable: string | null = null;
+  try {
+    raw = JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch (error) {
+    unreadable = error instanceof Error ? error.message : String(error);
+  }
+  // It carries the initial command and extra environment: gone before anything
+  // else runs, and before any exit (process.exit skips finally blocks).
+  try { fs.rmSync(file, { force: true }); } catch { /* ignore */ }
+  if (unreadable !== null) {
+    process.stderr.write(`worker boot file unreadable: ${unreadable}\n`);
+    process.exit(2);
+  }
+  const checked = WorkerSchemas.boot.safeParse(raw);
+  if (!checked.success) {
+    process.stderr.write(`worker boot file rejected (daemon from another build?): ${describeIssues(checked.error)}\n`);
+    process.exit(2);
+  }
+  return checked.data;
 }
-try {
-  fs.rmSync(bootPath, { force: true });
-} catch {
-  // ignore
-}
-const cwd = boot.cwd || process.env.TERMBRIDGE_CWD || process.cwd();
-const cols = Number(boot.cols ?? process.env.TERMBRIDGE_COLS ?? "120");
-const rows = Number(boot.rows ?? process.env.TERMBRIDGE_ROWS ?? "40");
-const initialCommand = boot.command || process.env.TERMBRIDGE_COMMAND || "";
-delete process.env.TERMBRIDGE_COMMAND;
-delete process.env.TERMBRIDGE_EXTRA_ENV;
-readOrCreateToken();
+
+const boot = readBoot();
+const { id, generation, cwd, cols, rows } = boot;
+const initialCommand = boot.command;
+/** Only the retention fields change after startup (config.update). */
+let workerConfig: WorkerConfig = boot.config;
+
+/**
+ * Every file and socket this worker touches is one the boot file names
+ * (packages/worker-protocol): the daemon owns the state-tree layout. Pinning the
+ * root and the diagnostics file makes the few helpers that still consult them
+ * (private-directory guards, the diagnostic recorder) agree with it too.
+ */
+const paths = boot.paths;
+pinStateRoot(paths.state_root);
+pinDiagnosticsFile(paths.diagnostics_file);
+
+readOrCreateToken(paths.token_file);
 if (process.platform !== "win32") process.umask(0o077);
-const config = loadConfig();
 const workerStartedAt = processStartTime(process.pid);
 let processDegraded = false;
-
-if (!id) {
-  process.stderr.write("TERMBRIDGE_WORKER_ID is required\n");
-  process.exit(2);
-}
 
 /** Default 60s: long enough for daemon restart/re-adopt, short enough that a
  *  killed test daemon cannot pin ~70MB workers forever. 0/invalid → default. */
@@ -125,7 +131,7 @@ if (process.platform === "win32" && !jobHolder) {
 }
 // caffeinate -w still self-releases when this worker exits. The pid is tracked
 // so a later set_keep_awake can drop the assertion without killing the worker.
-let sleepAssertionPid = (boot.keepAwake || process.env.TERMBRIDGE_KEEP_AWAKE === "1") ? holdIdleSleepAssertion(process.pid) : undefined;
+let sleepAssertionPid = boot.keep_awake ? holdIdleSleepAssertion(process.pid) : undefined;
 
 function keepAwakeActive(): boolean {
   if (sleepAssertionPid === undefined) return false;
@@ -149,9 +155,9 @@ function setKeepAwake(enabled: boolean): boolean {
 type Spawned = ReturnType<typeof spawnManagedPty>;
 let spawned: Spawned | undefined;
 let acceptsSend = false;
-const queuedSends: Record<string, unknown>[] = [];
+const queuedSends: WorkerParams<"send">[] = [];
 let ptyStartedAt: number | null = null;
-function stopPty(): void {
+function stopPty(options?: { waitMs?: number }): void {
   cancelPendingInterrupt();
   if (!spawned) return;
   if (process.platform === "win32") {
@@ -164,7 +170,38 @@ function stopPty(): void {
   // leave the shell running. That check exists so the *daemon* cannot signal a
   // recycled pid; this worker is the PTY's own parent and holds a real handle to
   // it, so fall back to that handle rather than giving up.
-  if (killProcessTreeIfStarted(spawned.pty.pid, ptyStartedAt)) return;
+  // Hang the shell up (it ignores SIGTERM) and take everything still on its
+  // terminal with it, not just what is still under it in the process tree.
+  if (killProcessTreeIfStarted(spawned.pty.pid, ptyStartedAt, { ...options, hangup: true, sameTerminal: true })) return;
+  try {
+    spawned.pty.kill();
+  } catch {
+    // already exited
+  }
+}
+
+/** The tree kill in progress. finalizeExit waits for it: a hung-up shell exits
+ *  well inside the grace period, and exiting with it would skip the SIGKILL that
+ *  is the only thing ending a job which ignores SIGHUP and SIGTERM. */
+let killInFlight: Promise<void> | null = null;
+
+/** stopPty with a grace period that does not block the event loop, so the PTY
+ *  keeps being read while the shell hangs up. */
+function stopPtyAsync(options?: { waitMs?: number }): Promise<void> {
+  const kill = stopPtyTree(options);
+  killInFlight = kill;
+  void kill.catch(() => {}).finally(() => { if (killInFlight === kill) killInFlight = null; });
+  return kill;
+}
+
+async function stopPtyTree(options?: { waitMs?: number }): Promise<void> {
+  cancelPendingInterrupt();
+  if (!spawned) return;
+  if (process.platform === "win32") {
+    spawned.pty.kill();
+    return;
+  }
+  if (await killProcessTreeIfStartedAsync(spawned.pty.pid, ptyStartedAt, { ...options, hangup: true, sameTerminal: true })) return;
   try {
     spawned.pty.kill();
   } catch {
@@ -172,28 +209,26 @@ function stopPty(): void {
   }
 }
 function liveLogRetention(): { maxDiskBytes: number; maxAgeMs: number } {
-  // Re-read on every prune so a hot-reloaded max_disk / max_total / max_age
-  // applies to an already-running worker. Spawn-time copies left live logs
-  // unbounded until restart; daemon sweep cannot delete live worker dirs.
+  // Read on every prune so a config.update from the daemon applies to an
+  // already-running worker; daemon sweep cannot delete live worker dirs.
   return {
     get maxDiskBytes() {
-      const latest = loadConfig();
-      const share = Math.max(1, latest.terminal.max_total);
-      return latest.retention.max_disk_mb_total * 1024 * 1024 / share;
+      return workerConfig.retention_max_disk_bytes;
     },
     get maxAgeMs() {
-      return loadConfig().retention.max_age_days * 24 * 60 * 60 * 1000;
+      return workerConfig.retention_max_age_ms;
     }
   };
 }
 const store = new OutputStore({
   terminalId: id,
   generation,
-  maxMemoryBytes: config.retention.max_memory_mb_per_terminal * 1024 * 1024,
-  maxSegmentBytes: Math.max(256, Math.min(4 * 1024 * 1024, config.retention.max_disk_mb_total * 1024 * 1024 / config.terminal.max_total / 4)),
+  logDir: paths.log_dir,
+  maxMemoryBytes: workerConfig.max_memory_bytes,
+  maxSegmentBytes: workerConfig.max_segment_bytes,
   retention: liveLogRetention()
 });
-const screen = new ScreenModel(cols, rows, config.terminal.scrollback_lines);
+const screen = new ScreenModel(cols, rows, workerConfig.scrollback_lines);
 const retentionTimer = setInterval(() => { void store.sweepRetained().catch(() => {}); }, 60000);
 retentionTimer.unref();
 // Body subscribers get full terminal.output frames; every connected daemon socket
@@ -204,8 +239,11 @@ let lastDaemonSeenAt = Date.now();
 let abandoningOrphan = false;
 let exited: { code: number | null } | null = null;
 let requestedTermination: "force_stop" | "shutdown" | undefined;
-const SEQ_NOTE_MS = 200;
-const CHECKPOINT_MIN_MS = config.terminal.checkpoint_interval_ms;
+// The daemon's wait/read paths wake on these notes, so the throttle is a floor
+// on how soon new output is seen. 25 ms still caps a flooding terminal at 40
+// notes a second; the daemon batches its registry writes on its own.
+const SEQ_NOTE_MS = 25;
+const CHECKPOINT_MIN_MS = workerConfig.checkpoint_interval_ms;
 let lastSeqNoteAt = 0;
 let seqNoteTimer: NodeJS.Timeout | null = null;
 let checkpointTimer: NodeJS.Timeout | null = null;
@@ -219,7 +257,7 @@ function runCheckpoint(): void {
   checkpointRunning = true;
   void screen
     .snapshotReady()
-    .then((snap) => writeScreenCheckpoint(id, generation, snap))
+    .then((snap) => writeScreenCheckpoint(paths.checkpoint_file, snap))
     .catch(() => {})
     .finally(() => {
       checkpointRunning = false;
@@ -320,7 +358,7 @@ const runs = new CommandRunner(id, generation, resolveShell().kind, {
     const frame = encodeFrame({ jsonrpc: "2.0", method: "terminal.run", params: { id, generation, run } });
     for (const socket of clients) if (!socket.destroyed) socket.write(frame);
   }
-});
+}, paths.run_dir);
 
 /** A soft stop can leave an interrupt waiting for a job that has not taken the
  *  terminal yet. Anything else reaching the PTY makes that interrupt stale, so
@@ -348,10 +386,11 @@ function shellChildren(shellPid: number): string[] {
  * before the interrupt goes out, or it describes the state the interrupt already
  * produced. Outcomes, not prose:
  *
- * - `interrupted`   a job held the terminal and the shell has it back
- * - `job_survived`  a job still holds the terminal, which is the fault being hunted
- * - `shell_idle`    nothing was running, so there was nothing to interrupt
- * - `shell_gone`    the shell exited during the settle window
+ * - `interrupted`            a job held the terminal and the shell has it back
+ * - `no_foreground_group`    the job is gone and Darwin reports no tty foreground group
+ * - `job_survived`           a job still holds the terminal, which is the fault being hunted
+ * - `shell_idle`             nothing was running, so there was nothing to interrupt
+ * - `shell_gone`             the shell exited during the settle window
  */
 function beginSoftStopRecord(shellPid: number): (deferred: boolean, signalled: () => boolean) => void {
   // Sampling costs two ps calls before the interrupt goes out, so the off switch
@@ -362,19 +401,22 @@ function beginSoftStopRecord(shellPid: number): (deferred: boolean, signalled: (
   // A tracked run the interrupt strands is invisible in the process state: the
   // shell looks idle either way. Its status is what tells the two apart.
   const activeRun = runs.snapshot().active_run_id;
-  const runStatusBefore = activeRun ? readSavedRun(id, generation, activeRun)?.status ?? null : null;
-  const hadJob = Boolean(before && before.foreground !== before.own) || childrenBefore > 0;
+  const runStatusBefore = activeRun ? readSavedRun(id, generation, activeRun, paths.run_dir)?.status ?? null : null;
+  const hadJob = terminalHasForegroundJob(before, childrenBefore);
   return (deferred: boolean, signalled: () => boolean) => {
     const timer = setTimeout(() => {
       const after = terminalProcessGroups(shellPid);
       const children = shellChildren(shellPid);
+      const holds = terminalHasForegroundJob(after, children.length);
       const outcome = !after
         ? "shell_gone"
         : !hadJob
           ? "shell_idle"
-          : after.foreground === after.own && children.length === 0
+          : !holds && after.foreground === after.own
             ? "interrupted"
-            : "job_survived";
+            : !holds
+              ? "no_foreground_group"
+              : "job_survived";
       recordDiagnostic("soft_stop", {
         id,
         generation,
@@ -387,10 +429,13 @@ function beginSoftStopRecord(shellPid: number): (deferred: boolean, signalled: (
         shell_pid: shellPid,
         before: before ? { own: before.own, foreground: before.foreground, children: childrenBefore } : null,
         after: { own: after?.own ?? null, foreground: after?.foreground ?? null, children: children.length },
-        // Only the ps status columns, never a command line.
-        child_states: children.map((line) => line.split(/\s+/).slice(2).join(" ")).slice(0, 8),
+        // "<pgid> <state letter>", never a command line; the native worker reports the same.
+        child_states: children.map((line) => {
+          const [, , pgid, stat] = line.split(/\s+/);
+          return `${pgid ?? 0} ${(stat ?? "?").charAt(0)}`;
+        }).slice(0, 8),
         run: activeRun
-          ? { run_id: activeRun, status_before: runStatusBefore, status_after: readSavedRun(id, generation, activeRun)?.status ?? null }
+          ? { run_id: activeRun, status_before: runStatusBefore, status_after: readSavedRun(id, generation, activeRun, paths.run_dir)?.status ?? null }
           : null
       });
     }, SOFT_STOP_SETTLE_MS);
@@ -419,9 +464,9 @@ function requireSpawned(): Spawned {
   return spawned;
 }
 
-function applySend(params: Record<string, unknown>): { ok: boolean; code?: string; message: string } {
+function applySend(params: WorkerParams<"send">): { ok: boolean; code?: string; message: string } {
   if (exited) return { ok: false, code: ReasonCode.TERMINAL_EXITED, message: "Worker shell has exited" };
-  const text = String(params.text ?? "");
+  const text = params.text;
   const invalid = invalidInputText(text, { allowEmpty: Boolean(params.submit) });
   if (invalid) return { ok: false, code: ReasonCode.INVALID_ARGUMENT, message: invalid };
   if (!acceptsSend) {
@@ -462,7 +507,11 @@ function attachPty(live: Spawned): void {
   });
   live.pty.onExit(({ exitCode, signal }) => {
     cancelPendingInterrupt();
-    finalizePromise = finalizeExit(signal ? null : exitCode ?? null, { signal });
+    // A shell that exits because we asked it to (stop, shutdown, SIGTERM, orphan
+    // exit) still announces: hung up, it can now exit before the requester's own
+    // finalize runs, and must not look like a lost worker when it does.
+    const announce = requestedTermination !== undefined || !externalTeardown;
+    finalizePromise = finalizeExit(signal ? null : exitCode ?? null, { signal, announce });
   });
 }
 
@@ -490,7 +539,7 @@ async function finalizeExit(code: number | null, options: { announce?: boolean; 
   // throttle so the daemon registry is not left behind by up to SEQ_NOTE_MS.
   flushSeqNote();
   try {
-    await writeScreenCheckpoint(id, generation, await screen.snapshotWithin(500));
+    await writeScreenCheckpoint(paths.checkpoint_file, await screen.snapshotWithin(500));
   } catch {
     // ignore
   }
@@ -523,7 +572,7 @@ async function finalizeExit(code: number | null, options: { announce?: boolean; 
   });
   // This also preserves the final result if the daemon is disconnected. If the
   // disk is unavailable, the live daemon can still save the exit notification.
-  if (announce) await Promise.race([writeTerminalExit(completion).catch(() => {}), new Promise((resolve) => setTimeout(resolve, 300))]);
+  if (announce) await Promise.race([writeTerminalExit(completion, paths.exit_file).catch(() => {}), new Promise((resolve) => setTimeout(resolve, 300))]);
   const note: JsonRpcNotification = {
     jsonrpc: "2.0",
     method: "terminal.exit",
@@ -543,14 +592,18 @@ async function finalizeExit(code: number | null, options: { announce?: boolean; 
     );
   }
   await Promise.all(pendingWrites);
-  removeWorkerMeta(id);
+  // The exit is announced; the process stays until a kill in progress is done.
+  if (killInFlight) await Promise.race([killInFlight.catch(() => {}), new Promise((resolve) => setTimeout(resolve, 2500))]);
+  removeWorkerMeta(id, paths.meta_file);
   unlinkListenPath();
   try {
     jobHolder?.stdin.end();
   } catch {
     // ignore
   }
-  setTimeout(() => process.exit(0), 20);
+  // Every exit notification above was handed to the kernel (write callbacks),
+  // and a peer can still read it after this process is gone.
+  setImmediate(() => process.exit(0));
 }
 
 /** Wait (bounded) for the exit path to flush checkpoint, seq and notifications. */
@@ -559,10 +612,22 @@ async function waitForFinalize(ms: number): Promise<void> {
   await Promise.race([finalizePromise, new Promise((resolve) => setTimeout(resolve, ms))]);
 }
 
+function rpcError(code: number, message: string): Error {
+  return Object.assign(new Error(message), { rpcCode: code });
+}
+
+/** Params checked against packages/worker-protocol; a mismatch is INVALID_PARAMS, never coerced. */
+function checkedParams<M extends WorkerMethod>(method: M, raw: unknown): WorkerParams<M> {
+  const checked = WorkerSchemas.methods[method].params.safeParse(raw ?? {});
+  if (!checked.success) throw rpcError(RpcErrorCode.INVALID_PARAMS, `invalid params for ${method}: ${describeIssues(checked.error)}`);
+  return checked.data as WorkerParams<M>;
+}
+
 async function reply(req: JsonRpcRequest): Promise<unknown> {
-  const params = req.params ?? {};
+  if (!isWorkerMethod(req.method)) throw rpcError(RpcErrorCode.METHOD_NOT_FOUND, `unknown method ${req.method}`);
   switch (req.method) {
     case "ping":
+      checkedParams("ping", req.params);
       return {
         ok: true,
         pid: process.pid,
@@ -574,16 +639,21 @@ async function reply(req: JsonRpcRequest): Promise<unknown> {
         command_runs: true,
         degraded: processDegraded,
         exited,
-        ...(cacheEnabled() ? { cache: cacheStatsSnapshot() } : {})
+        ...(cacheEnabled() ? { cache: cacheStatsSnapshot() } : {}),
+        protocol_version: WORKER_PROTOCOL_VERSION,
+        worker_impl: "node",
+        worker_build_id: RUNTIME.build_id,
+        capabilities: [WorkerCapability.CONFIG_UPDATE]
       };
     case "inspect": {
+      const params = checkedParams("inspect", req.params);
       await pump.flushWithin(5);
       const snapshot = params.wait_for_screen ? await screen.snapshotReady() : await screen.snapshotWithin(5);
       const droppedBytes = screen.stats().droppedBytes;
       const recent = store.recentText(8 * 1024);
       const scrollLimit = params.scrollback_lines === undefined || params.scrollback_lines === null
         ? snapshot.scrollback.length
-        : Math.max(0, Math.min(SNAPSHOT_SCROLLBACK_LINES, Math.floor(Number(params.scrollback_lines))));
+        : Math.min(SNAPSHOT_SCROLLBACK_LINES, params.scrollback_lines);
       const screenOut = !Number.isFinite(scrollLimit) || scrollLimit >= snapshot.scrollback.length
         ? snapshot
         : { ...snapshot, scrollback: scrollLimit === 0 ? [] : snapshot.scrollback.slice(-scrollLimit) };
@@ -616,44 +686,61 @@ async function reply(req: JsonRpcRequest): Promise<unknown> {
       };
     }
     case "run": {
-      const run = params.run as CommandRun | undefined;
-      if (!run || !/^[a-zA-Z0-9-]{1,80}$/.test(run.run_id) || run.terminal_id !== id || run.generation !== generation || typeof run.command !== "string" || Buffer.byteLength(run.command) > 65536) return { ok: false, code: ReasonCode.INVALID_ARGUMENT, message: "Invalid command run" };
+      const { run } = checkedParams("run", req.params);
+      if (!/^[a-zA-Z0-9-]{1,80}$/.test(run.run_id) || run.terminal_id !== id || run.generation !== generation || Buffer.byteLength(run.command) > 65536) return { ok: false, code: ReasonCode.INVALID_ARGUMENT, message: "Invalid command run" };
       return runs.submit(run);
     }
     case "run.get":
-      return { ok: true, run: readSavedRun(id, generation, String(params.run_id ?? "")) };
+      return { ok: true, run: readSavedRun(id, generation, checkedParams("run.get", req.params).run_id, paths.run_dir) };
     case "diagnostics":
-      return { ok: true, runtime: RUNTIME, worker_pid: process.pid, pending_bytes: pump.pendingBytes, output_dropped_bytes: pump.droppedBytes, persistence_state: pump.degraded ? "degraded" : store.persistenceState, command_integration: runs.snapshot(), latest_seq: store.durableSeq, memory_bytes: process.memoryUsage().rss };
+      checkedParams("diagnostics", req.params);
+      return {
+        ok: true,
+        runtime: { ...RUNTIME, worker_impl: "node", worker_build_id: RUNTIME.build_id, worker_protocol_version: WORKER_PROTOCOL_VERSION },
+        worker_pid: process.pid,
+        pending_bytes: pump.pendingBytes,
+        output_dropped_bytes: pump.droppedBytes,
+        persistence_state: pump.degraded ? "degraded" : store.persistenceState,
+        command_integration: runs.snapshot(),
+        latest_seq: store.durableSeq,
+        memory_bytes: process.memoryUsage().rss
+      };
     case "set_keep_awake":
-      return { ok: true, keep_awake: setKeepAwake(params.keep_awake === true) };
+      return { ok: true, keep_awake: setKeepAwake(checkedParams("set_keep_awake", req.params).keep_awake) };
+    case "config.update":
+      // Only the retention quotas apply to a running worker; the rest are spawn-time.
+      workerConfig = checkedParams("config.update", req.params).config;
+      return { ok: true };
     case "read": {
+      const params = checkedParams("read", req.params);
       await pump.flushWithin(5);
-      const fromSeq = Number(params.from_seq ?? params.fromSeq ?? 1);
       const slice = store.read({
-        fromSeq,
-        fromOffset: Number(params.from_offset ?? 0),
+        fromSeq: params.from_seq ?? 1,
+        fromOffset: params.from_offset ?? 0,
         maxBytes: clampReadBytes(params.max_bytes ?? 32 * 1024),
         maxLines: clampReadLines(params.max_lines ?? 200)
       });
       return { ok: true, ...slice, events: slice.events.map((event) => ({ seq: event.seq, ts: event.ts, b64: event.bytes.toString("base64") })) };
     }
     case "send": {
-      const result = applySend(params);
+      const result = applySend(checkedParams("send", req.params));
       return { ok: result.ok, code: result.code ?? (result.ok ? ReasonCode.OK : ReasonCode.TERMINAL_EXITED), message: result.message };
     }
     case "resize": {
-      const nextCols = Math.max(20, Math.min(400, Number(params.cols)));
-      const nextRows = Math.max(5, Math.min(120, Number(params.rows)));
+      const params = checkedParams("resize", req.params);
+      const nextCols = Math.max(20, Math.min(400, params.cols));
+      const nextRows = Math.max(5, Math.min(120, params.rows));
       requireSpawned().pty.resize(nextCols, nextRows);
       screen.resize(nextCols, nextRows);
       return { ok: true, cols: nextCols, rows: nextRows };
     }
     case "search": {
+      const params = checkedParams("search", req.params);
       await pump.flushWithin(5);
       try {
         return { ok: true, hits: await store.search({
-          query: String(params.query ?? ""), regex: Boolean(params.regex),
-          fromSeq: params.from_seq !== undefined ? Number(params.from_seq) : undefined,
+          query: params.query, regex: Boolean(params.regex),
+          fromSeq: params.from_seq,
           maxHits: clampSearchHits(params.max_hits)
         }) };
       } catch (error) {
@@ -661,6 +748,7 @@ async function reply(req: JsonRpcRequest): Promise<unknown> {
       }
     }
     case "stop": {
+      const params = checkedParams("stop", req.params);
       cancelPendingInterrupt();
       if (!params.force) runs.noteSoftStop();
       if (!params.force && spawned) {
@@ -672,50 +760,57 @@ async function reply(req: JsonRpcRequest): Promise<unknown> {
         pendingInterrupt = sendCtrlC(spawned.pty, ptyStartedAt, () => {
           signalled = true;
           echoInterrupt();
+        }, () => {
+          const activeRun = runs.snapshot().active_run_id;
+          return {
+            worker_id: id,
+            generation,
+            run_id: activeRun,
+            run_status: activeRun ? readSavedRun(id, generation, activeRun, paths.run_dir)?.status ?? null : null
+          };
         });
         settle(pendingInterrupt !== null, () => signalled);
       }
       if (params.force) {
         requestedTermination = "force_stop";
-        try {
-          stopPty();
-        } catch {
-          // ignore
-        }
+        // Reply without waiting for the kill: a hung-up shell exits within
+        // milliseconds and this worker right after it, which would lose the reply.
+        // The signals go out synchronously, before the reply is written.
+        void stopPtyAsync().catch(() => {});
       }
       return { ok: true, message: "Stop requested" };
     }
     case "shutdown": {
+      checkedParams("shutdown", req.params);
       requestedTermination ??= "shutdown";
-      try {
-        stopPty();
-      } catch {
-        // ignore
-      }
-      // Reply first (the daemon RPC has a 2s timeout), then give finalizeExit
-      // time to flush checkpoint, final seq and the exit notification before
-      // the process disappears.
-      setTimeout(
-        () => {
-          void (async () => {
-            try { spawned?.pty.resume(); } catch { /* ignore */ }
-            // A shutdown RPC is the daemon stopping us on purpose, so this one
-            // still reports an exit rather than looking like a lost worker.
-            if (!finalizePromise) finalizePromise = finalizeExit(null, { announce: true });
-            await waitForFinalize(1500);
-            process.exit(0);
-          })();
-        },
-        100
-      );
+      // Reply first (the daemon RPC has a 2s timeout, and the hung-up shell may
+      // take this worker down before a later reply), then give finalizeExit time
+      // to flush checkpoint, final seq and the exit notification.
+      void (async () => {
+        await stopPtyAsync().catch(() => {});
+        try { spawned?.pty.resume(); } catch { /* ignore */ }
+        // A shutdown RPC is the daemon stopping us on purpose, so this one
+        // still reports an exit rather than looking like a lost worker.
+        if (!finalizePromise) finalizePromise = finalizeExit(null, { announce: true });
+        await waitForFinalize(1500);
+        process.exit(0);
+      })();
       return { ok: true };
     }
     case "subscribe":
-      return { ok: true };
     case "unsubscribe":
+      checkedParams(req.method, req.params);
       return { ok: true };
-    default:
-      throw Object.assign(new Error(`unknown method ${req.method}`), { rpcCode: RpcErrorCode.METHOD_NOT_FOUND });
+  }
+}
+
+/** With the state root locked, a missing auth.token cannot be recreated; that
+ *  is an authentication failure, not an exception in the socket handler. */
+function workerAuthToken(): string | null {
+  try {
+    return currentAuthToken(paths.token_file);
+  } catch {
+    return null;
   }
 }
 
@@ -723,11 +818,13 @@ const server = net.createServer((socket) => {
   const parser = new FrameParser();
 
   socket.on("error", () => socket.destroy());
-  socket.on("close", () => {
+  const dropClient = (): void => {
     clients.delete(socket);
     bodySubscribers.delete(socket);
     if (clients.size === 0) lastDaemonSeenAt = Date.now();
-  });
+  };
+  socket.on("close", dropClient);
+  socket.on("end", dropClient);
   socket.on("data", (chunk) => {
     let messages: unknown[];
     try {
@@ -738,7 +835,8 @@ const server = net.createServer((socket) => {
     }
     for (const message of messages) {
       const req = message as JsonRpcRequest;
-      if (!req || req.jsonrpc !== "2.0" || typeof req.auth !== "string" || !tokensEqual(req.auth, currentAuthToken())) {
+      const token = workerAuthToken();
+      if (!req || req.jsonrpc !== "2.0" || typeof req.auth !== "string" || token === null || !tokensEqual(req.auth, token)) {
         if (req?.id !== undefined) {
           socket.write(
             encodeFrame({
@@ -755,7 +853,11 @@ const server = net.createServer((socket) => {
       if (req.method === "subscribe") bodySubscribers.add(socket);
       if (req.method === "unsubscribe") bodySubscribers.delete(socket);
       if (req.id === undefined) {
-        if (req.method === "send") applySend(req.params ?? {});
+        if (req.method === "send") {
+          // A notification cannot be answered: malformed input is dropped.
+          const checked = WorkerSchemas.methods.send.params.safeParse(req.params ?? {});
+          if (checked.success) applySend(checked.data);
+        }
         if (req.method === "unsubscribe") bodySubscribers.delete(socket);
         continue;
       }
@@ -767,12 +869,13 @@ const server = net.createServer((socket) => {
           if (!socket.destroyed) {
             const message = error instanceof Error ? error.message : String(error);
             const exhausted = /EMFILE|ENFILE|ENOSPC|ENOMEM|too many open files/i.test(message);
+            const rpcCode = (error as { rpcCode?: number }).rpcCode ?? RpcErrorCode.INTERNAL;
             socket.write(
               encodeFrame({
                 jsonrpc: "2.0",
                 id: req.id,
                 error: {
-                  code: RpcErrorCode.INTERNAL,
+                  code: rpcCode,
                   message,
                   data: { code: exhausted ? ReasonCode.RESOURCE_EXHAUSTED : ReasonCode.INVALID_ARGUMENT }
                 }
@@ -790,7 +893,7 @@ server.on("error", (error) => {
   process.exit(1);
 });
 
-const pipe = workerPipeName(id, generation);
+const pipe = paths.socket;
 const WORKER_SOCK_RE = /^termbridge-worker-[0-9a-f]+\.sock$/;
 const SWEEP_LIMIT = 2048;
 let listenDev: number | undefined;
@@ -826,29 +929,39 @@ function socketHasListener(sockPath: string, ms = 200): Promise<boolean | null> 
       clearTimeout(timer);
       finish(true);
     });
-    sock.once("error", () => {
+    sock.once("error", (error: NodeJS.ErrnoException) => {
       clearTimeout(timer);
-      finish(false);
+      // Only a refusal proves nobody listens; any other failure proves nothing.
+      finish(error.code === "ECONNREFUSED" ? false : null);
     });
   });
 }
 
+/** Refused twice, a moment apart, at the same inode. A worker starting at the
+ *  same time refuses between its bind and its listen, and its meta does not
+ *  exist yet; one refusal was enough to delete that live socket. */
 async function unlinkDeadSocket(sockPath: string): Promise<void> {
   if (process.platform === "win32") return;
+  let first: fs.Stats;
   try {
-    if (!fs.lstatSync(sockPath).isSocket()) return;
+    first = fs.lstatSync(sockPath);
+    if (!first.isSocket()) return;
   } catch {
     return;
   }
   if ((await socketHasListener(sockPath)) !== false) return;
+  await new Promise((resolve) => setTimeout(resolve, DEAD_SOCKET_RECHECK_MS));
+  if ((await socketHasListener(sockPath)) !== false) return;
   try {
     const st = fs.lstatSync(sockPath);
-    if (!st.isSocket()) return;
+    if (!st.isSocket() || st.ino !== first.ino || st.dev !== first.dev) return;
     fs.unlinkSync(sockPath);
   } catch {
     // replacement rebound, or already gone
   }
 }
+
+const DEAD_SOCKET_RECHECK_MS = 150;
 
 async function sweepDeadWorkerSockets(): Promise<void> {
   if (process.platform === "win32") return;
@@ -861,7 +974,7 @@ async function sweepDeadWorkerSockets(): Promise<void> {
   }
   const livePipes = new Set<string>([pipe]);
   try {
-    for (const meta of listWorkerMetas()) {
+    for (const meta of listWorkerMetas(paths.workers_dir)) {
       if (processExists(meta.pid)) livePipes.add(meta.pipe);
     }
   } catch {
@@ -905,9 +1018,9 @@ if (process.platform !== "win32") {
   listenOwned = true;
 }
 
-const extraEnv = boot.env ?? (process.env.TERMBRIDGE_EXTRA_ENV ? JSON.parse(process.env.TERMBRIDGE_EXTRA_ENV) as NodeJS.ProcessEnv : undefined);
+const extraEnv = boot.env ?? undefined;
 try {
-  spawned = spawnManagedPty({ cwd, cols, rows, env: extraEnv, initialCommand: `${runs.bootstrap}\n${initialCommand}` });
+  spawned = spawnManagedPty({ cwd, cols, rows, env: extraEnv, allowedShells: workerConfig.allowed_shells, initialCommand: `${runs.bootstrap}\n${initialCommand}` });
 } catch (error) {
   process.stderr.write(`worker pty spawn failed: ${error instanceof Error ? error.message : String(error)}\n`);
   process.exit(2);
@@ -925,23 +1038,75 @@ writeWorkerMeta({
   ptyStartedAt,
   encoding: spawned.launch.encoding,
   shellKind: spawned.launch.kind
-});
+}, paths.meta_file);
 void sweepDeadWorkerSockets().catch(() => {});
+// Startup created everything this worker needs; never recreate the root after this.
+lockStateRoot();
+
+function pruneClientSockets(): void {
+  for (const socket of [...clients]) {
+    if (socket.destroyed || !socket.readable) {
+      clients.delete(socket);
+      bodySubscribers.delete(socket);
+    }
+  }
+}
 
 function startOrphanWatch(): void {
   const grace = orphanGraceMs();
   const tick = Math.min(2_000, Math.max(250, Math.floor(grace / 4)));
-  const timer = setInterval(() => {
-    const home = process.env.TERMBRIDGE_HOME;
-    if (home && !fs.existsSync(home)) {
+  const homePath = paths.watch_state_root ? paths.state_root : undefined;
+  let homeIdentity: { dev: number; ino: number } | null = null;
+  if (homePath) {
+    try {
+      const st = fs.statSync(homePath);
+      homeIdentity = { dev: st.dev, ino: st.ino };
+    } catch {
+      homeIdentity = null;
+    }
+  }
+  recordDiagnostic("orphan_watch", {
+    outcome: "armed",
+    grace_ms: grace,
+    tick_ms: tick,
+    worker_id: id,
+    generation
+  });
+  const homeGone = (): boolean => {
+    if (!homePath) return false;
+    try {
+      const st = fs.statSync(homePath);
+      // rmSync + a later mkdir of the same path is still "the original HOME is gone".
+      return Boolean(homeIdentity && (st.dev !== homeIdentity.dev || st.ino !== homeIdentity.ino));
+    } catch {
+      return true;
+    }
+  };
+  setInterval(() => {
+    if (homeGone()) {
       void abandonOrphan("home_gone");
       return;
     }
-    if (clients.size > 0) return;
-    if (Date.now() - lastDaemonSeenAt < grace) return;
+    pruneClientSockets();
+    const idle = Date.now() - lastDaemonSeenAt;
+    if (clients.size > 0) {
+      if (idle >= grace) {
+        recordThrottled(`orphan_blocked:${id}:${generation}`, 5_000, "orphan_watch", {
+          outcome: "blocked_by_clients",
+          clients: clients.size,
+          idle_ms: idle,
+          grace_ms: grace,
+          worker_id: id,
+          generation
+        });
+      }
+      return;
+    }
+    if (idle < grace) return;
     void abandonOrphan("orphan_timeout");
   }, tick);
-  timer.unref();
+  // Interval is left referenced. It is the only thing that reaps a worker
+  // whose daemon is gone; unref() would let a quiet event loop postpone it.
 }
 
 async function abandonOrphan(reason: string): Promise<void> {
@@ -949,14 +1114,50 @@ async function abandonOrphan(reason: string): Promise<void> {
   abandoningOrphan = true;
   requestedTermination = "shutdown";
   externalTeardown = true;
+  const t0 = Date.now();
+  recordDiagnostic("orphan_watch", {
+    outcome: reason,
+    idle_ms: Date.now() - lastDaemonSeenAt,
+    clients: clients.size,
+    worker_id: id,
+    generation
+  });
   try {
     process.stderr.write(`worker ${reason}; stopping PTY and exiting\n`);
   } catch {
     // ignore
   }
-  try { stopPty(); } catch { /* ignore */ }
+  if (reason === "home_gone") {
+    // HOME is already gone. flushUntilIdle (the SIGTERM "drain then exit" path)
+    // has nothing to write to and would retry against a missing tblog dir.
+    // killProcessTree's default 1500ms Atomics.wait also blocks this loop.
+    const tStop = Date.now();
+    try { stopPty({ waitMs: 0 }); } catch { /* ignore */ }
+    recordDiagnostic("orphan_watch", {
+      outcome: "home_gone_exit",
+      worker_id: id,
+      generation,
+      detect_to_stop_ms: tStop - t0,
+      stop_pty_ms: Date.now() - tStop,
+      flushed: false
+    });
+    process.exit(0);
+    return;
+  }
+  const tStop = Date.now();
+  await stopPtyAsync().catch(() => {});
+  const tFlushed = Date.now();
   if (!finalizePromise) finalizePromise = finalizeExit(null, { announce: true });
   await waitForFinalize(1500);
+  recordDiagnostic("orphan_watch", {
+    outcome: "orphan_timeout_exit",
+    worker_id: id,
+    generation,
+    detect_to_stop_ms: tStop - t0,
+    stop_pty_ms: tFlushed - tStop,
+    finalize_ms: Date.now() - tFlushed,
+    flushed: true
+  });
   process.exit(0);
 }
 
@@ -968,11 +1169,9 @@ process.on("SIGTERM", () => {
   void (async () => {
     try { spawned?.pty.pause(); } catch { /* ignore */ }
     await pump.flushUntilIdle(1500);
-    try {
-      stopPty();
-    } catch {
-      // ignore
-    }
+    // Read again while the shell hangs up; a paused PTY would stall its exit.
+    try { spawned?.pty.resume(); } catch { /* ignore */ }
+    await stopPtyAsync().catch(() => {});
     if (!finalizePromise) finalizePromise = finalizeExit(null, { announce: true });
     await waitForFinalize(4000);
     try {
@@ -980,7 +1179,7 @@ process.on("SIGTERM", () => {
     } catch {
       // ignore
     }
-    removeWorkerMeta(id);
+    removeWorkerMeta(id, paths.meta_file);
     unlinkListenPath();
     process.exit(0);
   })();

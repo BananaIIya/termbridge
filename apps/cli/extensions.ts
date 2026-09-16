@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { DaemonClient } from "../../packages/ipc-client/index.js";
 import { escapeHtml, type ActivityEvent, type CommandRun } from "../../packages/command-runs/index.js";
-import { atomicWriteFileSync } from "../../packages/security/index.js";
+import { atomicWriteFileSync } from "../../packages/fs-safe/index.js";
 import { resultExitCode } from "./result.js";
 
 const option = (flag: string, fallback?: string): string | undefined => { const i = process.argv.indexOf(flag); return i >= 0 ? process.argv[i + 1] : fallback; };

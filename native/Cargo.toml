@@ -1,0 +1,29 @@
+[workspace]
+resolver = "2"
+members = ["common", "worker", "daemon"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace.dependencies]
+termbridge-common = { path = "common" }
+alacritty_terminal = { version = "=0.26.0", default-features = false }
+base64 = "0.22"
+getrandom = "0.4"
+libc = "0.2.189"
+regex = "1.13"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+tokio = { version = "1.53", features = ["rt", "net", "time", "signal", "macros", "io-util", "sync"] }
+
+[workspace.lints.clippy]
+type_complexity = "allow"
+too_many_arguments = "allow"
+result_large_err = "allow"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4

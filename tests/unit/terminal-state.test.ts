@@ -120,3 +120,26 @@ test("nested synchronized on the same terminal does not deadlock", async () => {
   assert.deepEqual(order, ["outer:start", "inner", "outer:end"]);
   registry.close();
 });
+
+test("the state machine is the only writer of terminal status", () => {
+  const registry = new Registry(path.join(home, "only-writer.db"));
+  registry.insert(freshRow("t-only"), null);
+  assert.throws(() => registry.update("t-only", { status: TerminalStatus.EXITED } as never), /TerminalStateMachine/);
+  // Outside the registry itself, only terminal-state.ts may change a status.
+  const root = path.resolve(import.meta.dirname, "../..");
+  const offenders: string[] = [];
+  const visit = (dir: string) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) visit(full);
+      else if (entry.name.endsWith(".ts") && !/registry\.ts$|terminal-state\.ts$/.test(entry.name)) {
+        const text = fs.readFileSync(full, "utf8");
+        if (/\.transitionStatus\(|registry\.insert\(|registry\.recordGenerationEnd\(/.test(text)) offenders.push(path.relative(root, full));
+      }
+    }
+  };
+  visit(path.join(root, "apps"));
+  visit(path.join(root, "packages"));
+  assert.deepEqual(offenders, []);
+  registry.close();
+});
