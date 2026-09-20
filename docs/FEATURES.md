@@ -1,6 +1,6 @@
 # 命令、任务组、事件与历史记录
 
-本轮扩展面向 macOS（zsh / bash）和现有 Windows PowerShell 接口；Linux 和 SSH 暂不扩展。命令跟踪需要新版 Worker。普通 `send` / attach 继续用于交互输入，只有通过 `run` 提交的命令才生成运行记录。
+面向 macOS（zsh / bash）。Linux、SSH 和 Windows 暂不支持。普通 `send` / attach 继续用于交互输入，只有通过 `run` 提交的命令才生成运行记录。
 
 ## 命令结果与重试
 
@@ -23,7 +23,7 @@ termbridge runs --project . --id ID
 - 每个终端同时只接受一个 tracked run。已有命令运行时返回 `RUN_BUSY`；无法确认空闲提示符（例如交互程序、未提交输入、自定义 shell 集成被覆盖）返回 `RUN_NOT_READY`。
 - 返回前先持久保存操作，再交付 Worker。daemon 重启后从 Worker 的结果文件恢复，不自动重放。
 - `run --wait` / `wait-run` 的 CLI 退出状态：命令成功为 **0**，失败 / 中断 / 请求失败为 **1**，等待超时为 **2**。命令原始退出码在 JSON 的 `run.exit_code` 中。单次等待最长 30 秒；长任务重复等待同一个 ID。
-- 原生可执行文件在 PowerShell 下使用 `$LASTEXITCODE`，无非零原生退出码时失败状态映射为 1；包含多条语句的脚本仍需自行传播需要的失败状态。子进程后台化后，跟踪的是 shell 命令自身的结束，不能据此判断后台服务结束。
+- 子进程后台化后，跟踪的是 shell 命令自身的结束，不能据此判断后台服务结束。
 
 命令文本和 cwd 存在本机运行记录中，直到删除终端且不保留日志；它们不会进入脱敏诊断包。删除这些记录也结束其操作 ID 的去重保留期。操作记录不会随日志轮转自动清理。列表和诊断页的命令预览最多 4,096 个字符，截断时带 `command_truncated: true`；用 `run-status` 查询完整记录。
 
@@ -121,6 +121,6 @@ CLI 遍历该 generation 的保留日志，纯文本去掉 ANSI 样式，HTML �
 
 新增 `terminal_run`、`terminal_wait_run`、`terminal_runs`、`terminal_events`、`terminal_diagnostics`、`terminal_history`、`terminal_history_read`、`terminal_history_search`、`terminal_tasks`。后者通过 `action: plan/start/status/stop` 管理任务组。
 
-构建：`npm run typecheck && npm run build`。代码更新后需让 daemon 和 MCP 进程重新加载版本；旧 Worker 不会热替换，已有会话仍保留原版本功能。需要命令跟踪时创建新版 Worker，或在旧任务结束后重建终端。诊断页可核对各进程是否已加载新构建。本次实现不会自动安装、重启用户 daemon 或终止现有任务。
+构建：`npm run typecheck && npm run build`。代码更新后需让 daemon 和 MCP 进程重新加载版本；旧 Worker 不会热替换，已有会话仍保留原版本功能。需要命令跟踪时创建新终端。诊断页可核对各进程是否已加载新构建。`install` 不会自动重启用户 daemon 或终止现有任务。
 
-本次真实验证环境为 macOS；Windows PowerShell 分支需 Windows 实机回归，系统通知需设备端验证。Shell hook 处理参考 [zsh hook 文档](https://zsh.sourceforge.io/Doc/Release/Functions.html)，PowerShell 退出状态参考 [Microsoft 自动变量文档](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_automatic_variables)。
+系统通知需在本机验证。Shell hook 处理参考 [zsh hook 文档](https://zsh.sourceforge.io/Doc/Release/Functions.html)。

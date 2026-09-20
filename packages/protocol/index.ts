@@ -267,9 +267,6 @@ export type WritableFrameTarget = {
   destroy(): void;
 };
 
-const backpressurePaused = new WeakSet<WritableFrameTarget>();
-const backpressureSkipped = new WeakMap<WritableFrameTarget, number>();
-
 export type FrameWriteStatus = "wrote" | "skipped" | "closed";
 
 export type OutputGapRange = {
@@ -352,34 +349,6 @@ export class SequencedOutputWriter {
     const gap = this.takeGap();
     if (gap) this.onGap?.(gap);
   }
-}
-
-export function writeFrameWithBackpressure(
-  socket: WritableFrameTarget,
-  frame: Buffer,
-  limits?: { maxSkipped?: number; maxBuffered?: number }
-): boolean {
-  if (socket.destroyed) return false;
-  const maxSkipped = limits?.maxSkipped ?? 200;
-  const maxBuffered = limits?.maxBuffered ?? 1024 * 1024;
-  if (backpressurePaused.has(socket)) {
-    const skipped = (backpressureSkipped.get(socket) ?? 0) + 1;
-    backpressureSkipped.set(socket, skipped);
-    if (skipped >= maxSkipped || socket.writableLength > maxBuffered) {
-      socket.destroy();
-      return false;
-    }
-    return false;
-  }
-  const ok = socket.write(frame);
-  if (!ok) {
-    backpressurePaused.add(socket);
-    socket.once("drain", () => {
-      backpressurePaused.delete(socket);
-      backpressureSkipped.delete(socket);
-    });
-  }
-  return true;
 }
 
 export class FrameParser {

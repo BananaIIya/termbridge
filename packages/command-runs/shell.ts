@@ -1,10 +1,10 @@
 import path from "node:path";
-import type { ShellKind } from "../terminal-core/index.js";
 import { quotePosixArg } from "../platform/index.js";
 
+/** The shells a managed terminal can run; the worker (native/common/src/shell.rs) decides which. */
+export type ShellKind = "pwsh" | "powershell" | "zsh" | "bash";
+
 const psQuote = (value: string) => `'${value.replace(/'/g, "''")}'`;
-export const shellQuote = (value: string, shell: ShellKind) => shell === "bash" || shell === "zsh" ? quotePosixArg(value) : psQuote(value);
-export const sourceScript = (file: string, shell: ShellKind) => ` . ${shellQuote(file, shell)}`;
 
 /** Markers use a separate private directory, never terminal output. A random
  * trailer lets the reader reject partial files without confusing PTY text with

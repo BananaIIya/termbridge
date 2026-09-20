@@ -1,5 +1,5 @@
 //! Worker processes and the daemon's connections to them
-//! (apps/daemon/worker-supervisor.ts).
+//! (formerly apps/daemon/worker-supervisor.ts, removed in S2).
 
 use std::path::Path;
 use std::rc::{Rc, Weak};

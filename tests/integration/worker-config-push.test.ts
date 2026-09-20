@@ -1,72 +1,88 @@
 // Workers never read config.json: a retention change reaches a running
 // terminal only because the daemon pushes it (docs/WORKER_PROTOCOL.md §6).
+// Black-box: the worker's own diagnostics (config_updates, retention) are
+// surfaced through terminal.diagnostics, so the push is observable from outside.
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { after, test } from "node:test";
+import { after, before, test } from "node:test";
+import { startDaemon, stopDaemon, type DaemonProcess } from "../helpers/daemon-process.js";
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), "tb-config-push-"));
 process.env.TERMBRIDGE_HOME = home;
-process.env.TERMBRIDGE_DISABLE_NATIVE = "1";
-
-const { Registry } = await import("../../apps/daemon/registry.js");
-const { SessionManager } = await import("../../apps/daemon/sessions.js");
+const { DaemonClient } = await import("../../packages/ipc-client/index.js");
 const { DEFAULT_CONFIG, saveConfig } = await import("../../packages/config/index.js");
 const { resolveWorkerConfig } = await import("../../packages/worker-protocol/index.js");
 const { killHomeWorkers } = await import("../helpers/cleanup.js");
 
-const registry = new Registry();
-const sessions = new SessionManager(registry);
+type WorkerDiagnostics = { config_updates?: number; retention?: { max_disk_bytes: number; max_age_ms: number } } | null;
+type Diagnostics = { terminals?: Array<{ id: string; reachable?: boolean; worker?: WorkerDiagnostics }> };
+
+let daemon: DaemonProcess;
+
+before(async () => {
+  saveConfig(structuredClone(DEFAULT_CONFIG));
+  daemon = await startDaemon(home);
+});
 
 after(async () => {
-  await sessions.disposeAll();
+  await stopDaemon(daemon);
   killHomeWorkers();
-  registry.close();
   fs.rmSync(home, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
 });
 
-async function until(check: () => boolean, what: string, timeoutMs = 5000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (!check()) {
-    if (Date.now() > deadline) assert.fail(`timed out waiting for ${what}`);
-    await new Promise((resolve) => setTimeout(resolve, 20));
-  }
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function workerDiagnostics(client: InstanceType<typeof DaemonClient>, id: string): Promise<NonNullable<WorkerDiagnostics> | null> {
+  const result = await client.request<Diagnostics>("terminal.diagnostics", { project_root: home });
+  assert.equal(result.ok, true, result.message);
+  const entry = (result.terminals ?? []).find((terminal) => terminal.id === id);
+  return entry?.worker ?? null;
 }
 
-test("a retention change reaches a live worker on the next heartbeat, once", { timeout: 30000 }, async () => {
-  saveConfig(structuredClone(DEFAULT_CONFIG));
-  const created = await sessions.create({ name: "config-push", projectRoot: home });
-  assert.equal(created.ok, true, created.message);
-  const manager = sessions as any;
-  const live = manager.workers.live.get(created.terminal!.id);
-  assert.ok(live.capabilities.has("config.update"), "a protocol-2 worker advertises config.update");
+async function untilWorker(client: InstanceType<typeof DaemonClient>, id: string, check: (worker: NonNullable<WorkerDiagnostics>) => boolean, what: string, timeoutMs: number): Promise<NonNullable<WorkerDiagnostics>> {
+  const deadline = Date.now() + timeoutMs;
+  let last: WorkerDiagnostics = null;
+  while (Date.now() < deadline) {
+    last = await workerDiagnostics(client, id);
+    if (last && check(last)) return last;
+    await sleep(200);
+  }
+  assert.fail(`timed out waiting for ${what}; last worker diagnostics: ${JSON.stringify(last)}`);
+}
 
-  const pushed: unknown[] = [];
-  const call = live.worker.call.bind(live.worker);
-  live.worker.call = async (method: string, params: any, timeout?: number) => {
-    if (method === "config.update") pushed.push(params.config);
-    return call(method, params, timeout);
-  };
+test("a retention change reaches a live worker on the next heartbeat, once", { timeout: 60000 }, async () => {
+  const client = new DaemonClient();
+  const created = await client.request<{ terminal?: { id: string; generation: number } }>("terminal.create", { name: "config-push", project_root: home });
+  assert.equal(created.ok, true, created.message);
+  const id = created.terminal!.id;
+
   // Adoption pushes the current config without waiting for it.
-  await until(() => live.configPushed !== null, "the adoption push");
-  // One round of our own: a periodic heartbeat already in progress would make beat() a no-op.
-  const beat = async () => {
-    await until(() => !manager.workers.beating, "the heartbeat in progress");
-    await manager.workers.beat();
-  };
+  const adopted = await untilWorker(client, id, (worker) => (worker.config_updates ?? 0) >= 1, "the adoption push", 10000);
+  const baselineUpdates = adopted.config_updates!;
+  const initial = resolveWorkerConfig(DEFAULT_CONFIG);
+  assert.deepEqual(adopted.retention, { max_disk_bytes: initial.retention_max_disk_bytes, max_age_ms: initial.retention_max_age_ms });
 
   const changed = structuredClone(DEFAULT_CONFIG);
   changed.retention.max_disk_mb_total = 64;
   changed.retention.max_age_days = 5;
   saveConfig(changed);
-  await beat();
-  assert.equal(pushed.length, 1, "the changed config is pushed");
-  assert.deepEqual(pushed[0], resolveWorkerConfig(changed));
+  const resolved = resolveWorkerConfig(changed);
+  const expected = { max_disk_bytes: resolved.retention_max_disk_bytes, max_age_ms: resolved.retention_max_age_ms };
+  assert.notDeepEqual(expected, adopted.retention, "the test config must actually change the worker quota");
+  // The daemon re-reads config.json within ~2 s and pushes on the next heartbeat (3 s).
+  const pushed = await untilWorker(client, id, (worker) => JSON.stringify(worker.retention) === JSON.stringify(expected), "the changed retention to reach the worker", 12000);
+  assert.deepEqual(pushed.retention, expected);
+  assert.equal(pushed.config_updates, baselineUpdates + 1, "exactly one push carries the change");
 
-  await beat();
-  assert.equal(pushed.length, 1, "an unchanged config is not pushed again");
+  // Two more heartbeats: an unchanged config is not pushed again.
+  await sleep(7000);
+  const settled = await workerDiagnostics(client, id);
+  assert.ok(settled, "worker must stay reachable");
+  assert.equal(settled.config_updates, baselineUpdates + 1, "an unchanged config is not pushed again");
+  assert.deepEqual(settled.retention, expected);
 
-  const deleted = await sessions.delete({ id: created.terminal!.id, generation: created.terminal!.generation, projectRoot: home });
+  const deleted = await client.request("terminal.delete", { id, generation: created.terminal!.generation, project_root: home });
   assert.equal(deleted.ok, true, deleted.message);
 });

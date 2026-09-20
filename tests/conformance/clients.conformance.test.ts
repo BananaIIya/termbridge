@@ -19,9 +19,9 @@ const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "tb-clients-"
 const project = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "tb-clients-project-")));
 process.env.TERMBRIDGE_HOME = home;
 
-const { daemonImpl } = await import("../helpers/daemon-process.js");
 const { DaemonClient } = await import("../../packages/ipc-client/index.js");
 const { readPidFile } = await import("../../packages/fs-safe/index.js");
+const { processExists } = await import("../../packages/process-control/index.js");
 const { killHomeWorkers } = await import("../helpers/cleanup.js");
 
 const run = promisify(execFile);
@@ -33,8 +33,21 @@ let mcp: Client;
 
 before(async () => {
   const started = JSON.parse(await cli("daemon", "start"));
-  assert.equal(started.ok, true, JSON.stringify(started));
-  assert.equal(started.runtime?.daemon_impl ?? "typescript", daemonImpl() === "rust" ? "rust" : "typescript");
+  assert.equal(started.runtime?.daemon_impl, "rust");
+  // The CLI's health sample can precede its own exit, while it is still the
+  // daemon's parent. Check health after the launcher has actually exited.
+  const healthClient = new DaemonClient();
+  try {
+    const deadline = Date.now() + 5000;
+    let health = await healthClient.request("health");
+    while (!health.ok && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 250));
+      health = await healthClient.request("health");
+    }
+    assert.equal(health.ok, true, JSON.stringify(health));
+  } finally {
+    healthClient.close();
+  }
   mcp = new Client({ name: "termbridge-conformance", version: "0.1.0" });
   await mcp.connect(new StdioClientTransport({ command: process.execPath, args: ["--import", "tsx", path.resolve("apps/mcp-server/main.ts")], cwd: path.resolve("."), env: { ...process.env, TERMBRIDGE_HOME: home } as Record<string, string>, stderr: "pipe" }));
 });
@@ -57,7 +70,7 @@ async function tool(name: string, args: Record<string, unknown>): Promise<any> {
   return JSON.parse((response.content as { type: string; text: string }[]).find((item) => item.type === "text")!.text);
 }
 
-test(`CLI and MCP drive a ${daemonImpl()} daemon end to end`, async () => {
+test("CLI and MCP drive the daemon end to end", async () => {
   const created = await tool("terminal_create", { name: "mcp-term" });
   assert.equal(created.ok, true, JSON.stringify(created));
   const id = created.terminal.id;
@@ -93,6 +106,20 @@ test(`CLI and MCP drive a ${daemonImpl()} daemon end to end`, async () => {
 
   const deleted = await tool("terminal_delete", { id, generation: 1 });
   assert.equal(deleted.ok, true, JSON.stringify(deleted));
+  const previousPid = readPidFile()?.pid;
+  assert.ok(previousPid);
   const stopped = await cli("daemon", "stop");
   assert.match(stopped, /shutting down/i);
+  const deadline = Date.now() + 8000;
+  while (processExists(previousPid) && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 50));
+  }
+  assert.equal(processExists(previousPid), false, "the old daemon must exit before testing recovery");
+
+  // The stdio MCP session stays open throughout the daemon shutdown. Its next
+  // tool call must run startup again and recover the surviving terminal.
+  const recovered = await tool("terminal_list", {});
+  assert.equal(recovered.ok, true, JSON.stringify(recovered));
+  assert.ok(recovered.terminals.some((row: any) => row.id === claimed.terminal.id));
+  assert.notEqual(readPidFile()?.pid, previousPid);
 });

@@ -1,4 +1,4 @@
-//! Client request parameters (packages/client-protocol): the JavaScript
+//! Client request parameters (formerly packages/client-protocol, removed in S2): the JavaScript
 //! conversions clients rely on — String(), Number(), Boolean() — and the
 //! methods, their write flag and generation checks.
 

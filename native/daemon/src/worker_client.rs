@@ -1,4 +1,4 @@
-//! The daemon's connection to one worker (apps/daemon/worker-client.ts):
+//! The daemon's connection to one worker (formerly apps/daemon/worker-client.ts, removed in S2):
 //! authenticated JSON-RPC over the worker socket, notifications, close.
 
 use std::cell::{Cell, RefCell};
@@ -21,6 +21,19 @@ use crate::daemon::auth_token;
 type Pending = Rc<RefCell<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
 pub type NotificationHandler = Rc<dyn Fn(&str, Value)>;
 pub type CloseHandler = Rc<dyn Fn()>;
+
+/// Owns the reservation in the connection that sent this request. Cleanup
+/// also runs when the caller cancels the future before its RPC timeout.
+struct PendingRequest {
+    id: u64,
+    pending: Pending,
+}
+
+impl Drop for PendingRequest {
+    fn drop(&mut self) {
+        self.pending.borrow_mut().remove(&self.id);
+    }
+}
 
 struct Connection {
     writer: mpsc::UnboundedSender<Vec<u8>>,
@@ -145,23 +158,19 @@ impl WorkerClient {
         let id = self.next_id.get();
         self.next_id.set(id + 1);
         let (sender, receiver) = oneshot::channel();
-        {
+        let _request = {
             let connection = self.connection.borrow();
             let Some(connection) = connection.as_ref() else { return Err("worker is not connected".into()) };
             connection.pending.borrow_mut().insert(id, sender);
+            let request = PendingRequest { id, pending: connection.pending.clone() };
             let frame = encode_frame(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params, "auth": auth_token() }));
             if connection.writer.send(frame).is_err() {
-                connection.pending.borrow_mut().remove(&id);
                 return Err("worker is not connected".into());
             }
-        }
+            request
+        };
         match tokio::time::timeout(Duration::from_millis(timeout_ms), receiver).await {
-            Err(_) => {
-                if let Some(connection) = self.connection.borrow().as_ref() {
-                    connection.pending.borrow_mut().remove(&id);
-                }
-                Err("worker RPC timeout".into())
-            }
+            Err(_) => Err("worker RPC timeout".into()),
             Ok(Err(_)) => Err("worker closed".into()),
             Ok(Ok(outcome)) => outcome,
         }
@@ -247,7 +256,7 @@ fn check_notification(method: &str, params: &Value) -> Result<(), String> {
             if !(signal.is_null() || positive(signal)) {
                 issues.push("exit_signal: expected positive integer or null");
             }
-            if !field("termination_reason").as_str().is_some_and(|r| ["exit", "signal", "force_stop", "shutdown", "worker_lost", "unknown"].contains(&r)) {
+            if !field("termination_reason").as_str().is_some_and(|r| crate::disk::TERMINATION_REASONS.contains(&r)) {
                 issues.push("termination_reason: invalid option");
             }
             if !field("output_complete").is_boolean() {
@@ -260,4 +269,120 @@ fn check_notification(method: &str, params: &Value) -> Result<(), String> {
         _ => {}
     }
     if issues.is_empty() { Ok(()) } else { Err(issues.join("; ")) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::UnixListener;
+
+    fn block_on<T>(future: impl std::future::Future<Output = T>) -> T {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        tokio::task::LocalSet::new().block_on(&runtime, future)
+    }
+
+    #[test]
+    fn cancelled_and_timed_out_requests_release_their_pending_entries() {
+        let home = crate::layout::init_test_home();
+        block_on(async move {
+            let client = WorkerClient::new(&home.join("unused.sock"));
+            let (writer, mut frames) = mpsc::unbounded_channel();
+            let pending: Pending = Rc::new(RefCell::new(HashMap::new()));
+            *client.connection.borrow_mut() = Some(Connection { writer, pending: pending.clone(), tasks: Vec::new(), serial: 1 });
+            let mut request = Box::pin(client.request("ping", json!({}), 60_000));
+            std::future::poll_fn(|cx| {
+                assert!(std::future::Future::poll(request.as_mut(), cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+            assert_eq!(pending.borrow().len(), 1);
+            assert!(frames.try_recv().is_ok(), "the request must be sent before cancellation");
+            drop(request);
+            assert!(pending.borrow().is_empty(), "cancelled callers must not retain pending responses");
+
+            assert_eq!(client.request("ping", json!({}), 0).await.unwrap_err(), "worker RPC timeout");
+            assert!(pending.borrow().is_empty(), "timeouts use the same cleanup path");
+            client.close();
+        });
+    }
+
+    /// A worker that answers every request with `reply` and then pushes `notes`.
+    async fn fake_worker(listener: UnixListener, reply: Value, notes: Vec<Value>) {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut parser = FrameParser::default();
+        let mut buf = vec![0u8; 4096];
+        loop {
+            let n = stream.read(&mut buf).await.unwrap();
+            if n == 0 {
+                return;
+            }
+            for message in parser.push(&buf[..n]).unwrap() {
+                let id = message["id"].clone();
+                stream.write_all(&encode_frame(&json!({ "jsonrpc": "2.0", "id": id, "result": reply }))).await.unwrap();
+                for note in &notes {
+                    stream.write_all(&encode_frame(note)).await.unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_reply_that_breaks_the_contract_fails_the_call_and_names_the_field() {
+        let home = crate::layout::init_test_home();
+        block_on(async move {
+            let pipe = home.join("w.sock");
+            let listener = UnixListener::bind(&pipe).unwrap();
+            tokio::task::spawn_local(fake_worker(listener, json!({ "pid": "not-a-pid", "generation": 1 }), Vec::new()));
+            let client = WorkerClient::new(&pipe);
+            let raw = client.request("ping", json!({}), 2000).await.unwrap();
+            assert_eq!(raw["pid"], "not-a-pid", "the raw request hands back whatever the worker said");
+            let error = match client.call::<crate::spawn::PingReply>("ping", json!({}), 2000).await {
+                Ok(reply) => panic!("a string pid must not deserialize: pid={}", reply.pid),
+                Err(error) => error,
+            };
+            assert!(error.starts_with("worker protocol violation in ping result:"), "{error}");
+            assert!(error.contains("pid"), "the field is named: {error}");
+            client.close();
+        });
+    }
+
+    #[test]
+    fn notifications_that_break_the_contract_are_dropped_and_valid_ones_delivered() {
+        let home = crate::layout::init_test_home();
+        block_on(async move {
+            let pipe = home.join("n.sock");
+            let listener = UnixListener::bind(&pipe).unwrap();
+            let notes = vec![
+                json!({ "jsonrpc": "2.0", "method": "terminal.output", "params": { "id": "t", "generation": 1, "data": 42, "seq": 1 } }),
+                json!({ "jsonrpc": "2.0", "method": "terminal.bogus", "params": { "id": "t", "generation": 1 } }),
+                json!({ "jsonrpc": "2.0", "method": "terminal.exit", "params": { "id": "t", "generation": 1, "exit_code": 0, "exit_signal": null, "termination_reason": "exit", "output_complete": true, "unpersisted_bytes": 0 } }),
+                json!({ "jsonrpc": "2.0", "method": "terminal.output", "params": { "id": "t", "generation": 1, "data": "ok", "seq": 2 } }),
+            ];
+            tokio::task::spawn_local(fake_worker(listener, json!({ "ok": true }), notes));
+            let client = WorkerClient::new(&pipe);
+            let seen = Rc::new(RefCell::new(Vec::<(String, Value)>::new()));
+            let sink = seen.clone();
+            *client.on_notification.borrow_mut() = Some(Rc::new(move |method, params| sink.borrow_mut().push((method.to_string(), params))));
+            client.request("subscribe", json!({}), 2000).await.unwrap();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            while seen.borrow().len() < 2 && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let delivered: Vec<String> = seen.borrow().iter().map(|(m, p)| format!("{m}:{}", p["seq"].as_u64().map(|s| s.to_string()).unwrap_or_default())).collect();
+            assert_eq!(delivered, ["terminal.exit:", "terminal.output:2"], "only well-formed, known notifications reach the handler");
+            client.close();
+        });
+    }
+
+    #[test]
+    fn notification_checks_name_every_offending_field() {
+        let issues = check_notification("terminal.output", &json!({ "id": 5, "generation": 0, "data": 1 })).unwrap_err();
+        for expected in ["id: expected string", "generation: expected positive integer", "data: expected string", "seq: expected nonnegative integer"] {
+            assert!(issues.contains(expected), "{issues}");
+        }
+        assert_eq!(check_notification("terminal.seq", &json!([])).unwrap_err(), "(root): expected object");
+        assert!(check_notification("terminal.exit", &json!({ "id": "t", "generation": 1, "exit_code": null, "exit_signal": 9, "termination_reason": "signal", "output_complete": false, "unpersisted_bytes": 12 })).is_ok());
+        assert!(check_notification("terminal.exit", &json!({ "id": "t", "generation": 1, "exit_code": 0, "exit_signal": null, "termination_reason": "crashed", "output_complete": true, "unpersisted_bytes": 0 })).unwrap_err().contains("termination_reason"));
+    }
 }

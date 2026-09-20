@@ -5,7 +5,6 @@ import path from "node:path";
 import { test } from "node:test";
 const home = fs.mkdtempSync(path.join(os.tmpdir(), "tb-uninstall-check-"));
 process.env.TERMBRIDGE_HOME = home;
-process.env.TERMBRIDGE_DISABLE_NATIVE = "1";
 const { DaemonClient } = await import("../../packages/ipc-client/index.js");
 const { stopForUninstall } = await import("../../apps/cli/uninstall-cleanup.js");
 const { readPidFile } = await import("../../packages/fs-safe/index.js");

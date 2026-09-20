@@ -1,22 +1,21 @@
 # termbridged (Rust)
 
-A drop-in replacement for `apps/daemon/main.ts` on macOS. It owns the same
-state tree (`TERMBRIDGE_HOME`), the same SQLite registry (schema 3), the same
-client socket and auth token, and speaks IPC protocol 1 to every existing
-client: the CLI, the MCP server and the UI use it unchanged. It supervises
-either worker through [docs/WORKER_PROTOCOL.md](../../docs/WORKER_PROTOCOL.md)
-and prefers the native one.
+The TermBridge daemon. It owns the state tree (`TERMBRIDGE_HOME`), the SQLite
+registry (schema 3), the client socket and auth token, and speaks IPC protocol 1
+to every client: the CLI, the MCP server and the UI. It supervises
+`termbridge-worker` through [docs/WORKER_PROTOCOL.md](../../docs/WORKER_PROTOCOL.md).
 
-The TypeScript daemon stays the reference. Behaviour is pinned by tests that
-talk to a daemon only over its socket, so the same file checks both:
+It started as a port of the TypeScript daemon (`apps/daemon`, removed in Phase 2
+S2; last present at tag `pre-s2`). Behaviour is pinned by tests that talk to the
+daemon only over its socket, plus a frozen API golden captured from the last
+TypeScript daemon:
 
 | Check | What it holds |
 |---|---|
 | `tests/conformance/daemon.conformance.test.ts` | singleton, auth, lifecycle, attach streaming (every seq delivered or reported as a gap), leases, tracked runs, restart re-adoption, crash with a stale socket, stop/respawn/history/delete, task groups, doctor/diagnostics, `kill_workers` |
 | `tests/conformance/clients.conformance.test.ts` | the CLI starting the daemon, every MCP tool path used in practice, a claim completed by token |
-| `tests/conformance/handover.test.ts` | a live terminal re-adopted across a switch TypeScript → native → TypeScript |
-| `tests/conformance/parity.ts` | 81 scripted requests, success and error paths; the shape of every response (key order, JSON types, exact `ok`/`code`/`status`) diffed between the two daemons |
-| `cargo test -p termbridge-daemon` | JavaScript value conversions of the client protocol, task-plan parsing, ISO timestamps |
+| `tests/conformance/parity.ts` + `golden/ts-daemon.json` | 81 scripted requests, success and error paths; the shape of every response (key order, JSON types, exact `ok`/`code`/`status`) diffed against the TypeScript daemon's frozen output. New fields must be listed in `ALLOWED_EXTRA` |
+| `cargo test -p termbridge-daemon` | state machine, registry migrations and transactions, activity cursors, task plans, read formatting, scope, worker-client contract checks |
 
 ## Build and select
 
@@ -25,39 +24,30 @@ npm run build:native
 ```
 
 `npm run build` compiles this crate and copies `termbridged` / `termbridge-worker`
-to `dist/native/`. `daemonLaunch()` then prefers that binary (or the installed
-`$TERMBRIDGE_HOME/libexec/termbridged`). `termbridge install` copies both into
-`libexec/` so LaunchAgent does not depend on the repo path.
-
-To keep the TypeScript daemon: `TERMBRIDGE_DAEMON_IMPL=typescript`.
-`TERMBRIDGE_DAEMON_BIN` still forces a specific executable. Both daemons share
-the state tree, so running terminals are re-adopted across a switch.
+to `dist/native/`. `daemonLaunch()` then picks the installed
+`$TERMBRIDGE_HOME/libexec/termbridged`, else `dist/native/`, else
+`native/target/release/`; `termbridge install` copies both binaries into
+`libexec/` so LaunchAgent does not depend on the repo path. There is no other
+implementation: without a binary the CLI fails with a build hint.
+`TERMBRIDGE_DAEMON_BIN` forces a specific executable.
 
 ```bash
 npm run cli -- daemon start
-TERMBRIDGE_DAEMON_IMPL=typescript npm run cli -- daemon start
-```
-
-```bash
-npm run test:conformance:both
-```
-
-```bash
-tsx tests/conformance/parity.ts > ts.json
-TERMBRIDGE_DAEMON_BIN=native/target/release/termbridged tsx tests/conformance/parity.ts > rust.json
-tsx tests/conformance/parity.ts --compare ts.json rust.json
+npm run test:conformance
+npm run test:parity
 ```
 
 Worker selection: `TERMBRIDGE_WORKER_BIN` when set, otherwise the
-`termbridge-worker` next to `termbridged`, otherwise the TypeScript worker under
-Node. `termbridged --build-id` prints the source hash; `health.runtime` and
-`diagnostics.runtime` carry `daemon_impl: "rust"`.
+`termbridge-worker` next to `termbridged`; otherwise `terminal.create` fails and
+`terminal.doctor` reports it under `worker_binary`. `termbridged --build-id`
+prints the source hash; `health.runtime` and `diagnostics.runtime` carry
+`daemon_impl: "rust"`.
 
 ## Design
 
-One thread, one `tokio` `LocalSet`, one `Rc<Daemon>`: the TypeScript daemon's
+One thread, one `tokio` `LocalSet`, one `Rc<Daemon>`: the original daemon's
 event-loop model without locks. Each TypeScript class became an `impl Daemon`
-block over that struct, so the port reads side by side with the original.
+block over that struct; the table below maps modules to their `pre-s2` sources.
 
 | Module | TypeScript source |
 |---|---|

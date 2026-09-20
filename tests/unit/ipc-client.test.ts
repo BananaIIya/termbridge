@@ -3,7 +3,6 @@ import { randomUUID } from "node:crypto";
 import net from "node:net";
 import { afterEach, test } from "node:test";
 
-import { WorkerClient } from "../../apps/daemon/worker-client.js";
 import { IpcSession } from "../../packages/ipc-client/index.js";
 import { encodeFrame, FrameParser, type JsonRpcRequest } from "../../packages/protocol/index.js";
 
@@ -30,25 +29,6 @@ test("daemon IPC ignores a delayed close from the previous connection", async ()
 
   const response = await responsePromise;
   assert.equal(response.ok, true, response.message);
-  assert.equal(response.pong, true);
-});
-
-test("worker IPC ignores a delayed close from the previous connection", async () => {
-  const harness = await createDelayedResponseServer();
-  const client = new WorkerClient(harness.pipe, "test-token");
-  cleanups.push(() => client.close());
-
-  await client.connect();
-  const releaseOldClose = delayNextClose(client);
-  client.close();
-  await client.connect();
-
-  const responsePromise = client.request<{ pong?: boolean }>("ping", {}, 2000);
-  const pending = await harness.nextRequest();
-  releaseOldClose();
-  pending.respond({ pong: true });
-
-  const response = await responsePromise;
   assert.equal(response.pong, true);
 });
 

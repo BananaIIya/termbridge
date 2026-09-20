@@ -1,15 +1,16 @@
 # termbridge-worker (Rust)
 
-A drop-in replacement for `apps/worker/main.ts` on macOS. The MCP server and
-CLI stay in TypeScript; the daemon may be either (see [native/daemon](../daemon/README.md)). Both workers implement one contract,
+The per-terminal worker process, spawned by [termbridged](../daemon/README.md)
+(one per managed terminal; the MCP server and CLI stay in TypeScript). It
+started as a port of `apps/worker/main.ts`, removed in Phase 2 S2 (last present
+at tag `pre-s2`). It implements one contract,
 [docs/WORKER_PROTOCOL.md](../../docs/WORKER_PROTOCOL.md): the boot file, the
 framed JSON-RPC methods and notifications, and the on-disk formats (`*.tblog`
 segments and `index.json`, screen checkpoints, `exit.json`, worker meta, saved
 runs). The schemas in `packages/worker-protocol` are the source of truth;
 `src/wire.rs` and `src/boot.rs` mirror them, and
-`tests/integration/worker-contract.test.ts` holds both workers to them. The
-daemon tells the two apart only through `worker_impl` in `ping` and
-`diagnostics.runtime`.
+`tests/integration/worker-contract.test.ts` holds the worker to them over its
+socket.
 
 The worker derives nothing from `TERMBRIDGE_HOME` and never reads
 `config.json`: every path and setting arrives in the boot file, and retention
@@ -21,15 +22,12 @@ changes arrive as `config.update`.
 npm run build:worker
 ```
 
-The daemon spawns the native worker when `TERMBRIDGE_WORKER_BIN` names the
-binary. Without it the TypeScript worker runs, as before.
+The daemon spawns `termbridge-worker` from its own directory, or the binary
+named by `TERMBRIDGE_WORKER_BIN`. There is no other worker: without a binary
+`terminal.create` fails and `terminal.doctor` says so under `worker_binary`.
 
 ```bash
-TERMBRIDGE_WORKER_BIN=$PWD/native/target/release/termbridge-worker npm run daemon
-```
-
-```bash
-npm run test:integration:rust
+npm run test:integration
 ```
 
 `termbridge-worker --build-id` prints the hash `build.rs` computes over the
@@ -54,9 +52,9 @@ shutdown RPC never overrides one already under way. `Phase` moves only
 forward: `Live` → `Finalizing` → `Finalized`. Every orderly exit announces;
 the daemon records LOST only when a worker dies without finalizing.
 
-## What changes structurally
+## What changed structurally against the TypeScript worker
 
-| Concern | TypeScript worker | Native worker |
+| Concern | TypeScript worker (`pre-s2`) | Native worker |
 |---|---|---|
 | Process identity, tree, foreground group | `ps` spawns, some synchronous | `proc_pidinfo` / `proc_listchildpids` syscalls |
 | Tree kill grace period | `Atomics.wait(1500)` blocks the event loop | a timer; the loop keeps serving |
@@ -83,9 +81,10 @@ the daemon records LOST only when a worker dies without finalizing.
   `runtime.worker_build_id` is this binary's own source hash.
   `runtime.node` reads `rust-worker <version>`.
 - **Session cleanup** reaches every process in the shell's session, where the
-  TypeScript worker reaches the process tree plus what is still on the terminal
-  (see below). Tests that depend on it use `onlyWorker("rust", ...)`.
-- **Windows** is not supported. The TypeScript worker remains the path there.
+  TypeScript worker reached the process tree plus what was still on the terminal
+  (see below).
+- **Windows** is not supported. The Windows path left with the TypeScript
+  worker (see `attic/README.md`).
 
 No longer different, and covered by the contract test: long lines in search are
 windowed by UTF-16 code units and snippets never split a surrogate pair (hits

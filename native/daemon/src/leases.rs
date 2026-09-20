@@ -1,4 +1,4 @@
-//! Write leases and pending claims (apps/daemon/leases.ts).
+//! Write leases and pending claims (formerly apps/daemon/leases.ts, removed in S2).
 
 use std::collections::HashMap;
 

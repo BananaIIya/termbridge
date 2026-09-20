@@ -378,6 +378,15 @@ pub struct DiagnosticsResult {
     pub command_integration: CommandIntegration,
     pub latest_seq: u64,
     pub memory_bytes: Option<u64>,
+    pub config_updates: u64,
+    /// The retention quotas currently in force (the hot half of the config).
+    pub retention: RetentionQuotas,
+}
+
+#[derive(Serialize)]
+pub struct RetentionQuotas {
+    pub max_disk_bytes: u64,
+    pub max_age_ms: u64,
 }
 
 #[derive(Serialize)]

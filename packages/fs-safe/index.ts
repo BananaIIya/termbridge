@@ -16,8 +16,8 @@ import { daemonLogPath, dbPath, launchAgentLogPath, logsRoot, pidPath, screensRo
 // fcntl(F_FULLFSYNC) flushes the drive's own write cache -- Node exposes no
 // binding for it. The upside is that these fsyncs are correspondingly cheap on
 // macOS, so the write path pays little for the crash safety it does provide.
-// Date.now() alone repeats within a millisecond, so two overlapping async writes
-// to the same target could share a temp path and interleave. The counter makes
+// Date.now() alone repeats within a millisecond, so writes to the same target
+// need a counter to keep their temporary paths distinct. The counter makes
 // the name unique per call; the pid keeps it unique across processes.
 let tempFileCounter = 0;
 
@@ -28,14 +28,16 @@ function tempPathFor(file: string): string {
 
 export function atomicWriteFileSync(file: string, data: string | Buffer, options?: { fsync?: boolean }): void {
   const tmp = tempPathFor(file);
-  const fd = fs.openSync(tmp, "w", 0o600);
+  const fd = fs.openSync(tmp, "wx", 0o600);
   try {
-    fs.writeSync(fd, Buffer.isBuffer(data) ? data : Buffer.from(data));
-    if (options?.fsync !== false) fs.fsyncSync(fd);
-  } finally {
-    fs.closeSync(fd);
-  }
-  try {
+    try {
+      // writeFileSync retries short writes; a single writeSync need not consume
+      // the complete buffer, even when it does not report an error.
+      fs.writeFileSync(fd, data);
+      if (options?.fsync !== false) fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
     fs.renameSync(tmp, file);
   } catch (error) {
     try {
@@ -43,26 +45,6 @@ export function atomicWriteFileSync(file: string, data: string | Buffer, options
     } catch {
       // ignore
     }
-    throw error;
-  }
-  restrictToCurrentUser(file, "file");
-}
-
-/** Async counterpart of atomicWriteFileSync for callers on the hot path. */
-export async function atomicWriteFileAsync(file: string, data: string, options?: { fsync?: boolean }): Promise<void> {
-  const fsp = fs.promises;
-  const tmp = tempPathFor(file);
-  const handle = await fsp.open(tmp, "w", 0o600);
-  try {
-    await handle.write(data, null, "utf8");
-    if (options?.fsync !== false) await handle.sync();
-  } finally {
-    await handle.close();
-  }
-  try {
-    await fsp.rename(tmp, file);
-  } catch (error) {
-    await fsp.rm(tmp, { force: true }).catch(() => {});
     throw error;
   }
   restrictToCurrentUser(file, "file");
@@ -118,41 +100,8 @@ export function assertInsideStateTree(target: string): void {
   }
 }
 
-let stateRootLock: { root: string; dev: number; ino: number } | null = null;
-
-/**
- * A worker calls this once its startup is done. From then on nothing in this
- * process may create the state root again: a recursive mkdir for a checkpoint,
- * a diagnostic or a token re-read would otherwise bring back a HOME that was
- * deleted on purpose, and leave it behind after the worker exits. A root that
- * is missing or replaced (new inode) refuses the write instead.
- */
-export function lockStateRoot(): void {
-  const root = path.resolve(stateRoot());
-  try {
-    const st = fs.statSync(root);
-    stateRootLock = { root, dev: st.dev, ino: st.ino };
-  } catch {
-    stateRootLock = { root, dev: -1, ino: -1 };
-  }
-}
-
-function assertStateRootIntact(): void {
-  if (!stateRootLock) return;
-  let st: fs.Stats;
-  try {
-    st = fs.statSync(stateRootLock.root);
-  } catch {
-    throw Object.assign(new Error("TermBridge state root is gone"), { code: "ENOENT" });
-  }
-  if (st.dev !== stateRootLock.dev || st.ino !== stateRootLock.ino) {
-    throw Object.assign(new Error("TermBridge state root was replaced"), { code: "ENOENT" });
-  }
-}
-
 /** mkdir 0700 and chmod every ancestor up to the state root, ignoring umask. */
 export function ensurePrivateDir(dir: string): void {
-  assertStateRootIntact();
   assertInsideStateTree(dir);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   assertInsideStateTree(dir);
@@ -332,11 +281,6 @@ export function includeVolatileStateInBackups(): void {
       // ignore
     }
   }
-}
-
-export function writePidFile(info: { pid: number; startedAt: number | null; pipe: string }): void {
-  ensureStateDirs();
-  atomicWriteFileSync(pidPath(), `${JSON.stringify(info)}\n`);
 }
 
 export function readPidFile(): { pid: number; startedAt: number | null; pipe: string } | null {

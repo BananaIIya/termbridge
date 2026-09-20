@@ -1,12 +1,10 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { parse as parseToml, stringify as stringifyToml } from "smol-toml";
 import { installFiles, uninstallFiles } from "./install-files.js";
 
-import { quoteWindowsArg } from "../../packages/process-control/index.js";
 import { quotePosixArg, DAEMON_TASK_NAME, execFileHidden } from "../../packages/platform/index.js";
 import { installLaunchAgent, uninstallLaunchAgent, unloadLaunchAgent, launchAgentPath, launchAgentRollback } from "./launch-agent.js";
 import { resolveStableNodePath, unixNodeResolverPreamble } from "./node-path.js";
@@ -25,24 +23,8 @@ export function mcpEntry(): string {
   return appEntry("mcp-server", "compiled");
 }
 
-/** Prefer compiled daemon for installed shims/tasks so Task Scheduler does not need tsx on PATH. */
-export function installedDaemonEntry(): string {
-  return appEntry("daemon", "compiled");
-}
-
-export function daemonTaskLaunch(): { execute: string; argument: string; workingDirectory: string } {
-  return {
-    execute: process.execPath,
-    argument: windowsDaemonArgs(installedDaemonEntry(), stateRoot()).map(quoteWindowsArg).join(" "),
-    workingDirectory: repoRoot()
-  };
-}
-
-export function windowsDaemonArgs(entry: string, home: string): string[] {
-  const args = launchArgs(entry);
-  const bootstrap = `process.env.TERMBRIDGE_HOME=${JSON.stringify(home)};import(${JSON.stringify(pathToFileURL(entry).href)});`;
-  return [...args.slice(0, -1), "--input-type=module", "-e", bootstrap];
-}
+/** The Windows daemon (Node + ConPTY) left with the TypeScript daemon; see attic/README.md. */
+export const WINDOWS_DAEMON_UNAVAILABLE = "the Windows daemon is not part of this build (see attic/README.md)";
 
 export function writeBinWrappers(): string {
   ensureStateDirs();
@@ -52,21 +34,17 @@ export function writeBinWrappers(): string {
   const cliArgs = launchArgs(cliEntry).map((part) => `"${part}"`).join(" ");
   const mcp = mcpEntry();
   const mcpArgs = launchArgs(mcp).map((part) => `"${part}"`).join(" ");
-  const daemon = installedDaemonEntry();
-  const daemonArgs = launchArgs(daemon).map((part) => `"${part}"`).join(" ");
 
   if (process.platform === "win32") {
     const home = stateRoot();
     fs.writeFileSync(path.join(binDir, "termbridge.cmd"), windowsCmdWrapper(node, cliArgs, home));
     fs.writeFileSync(path.join(binDir, "termbridge-mcp.cmd"), windowsCmdWrapper(node, mcpArgs, home));
-    fs.writeFileSync(path.join(binDir, "termbridged.cmd"), windowsCmdWrapper(node, daemonArgs, home));
   } else {
-    // Default install copies the native daemon next to its worker under
-    // libexec/. TERMBRIDGE_DAEMON_IMPL=typescript keeps the Node daemon.
-    // CLI / MCP wrappers no longer export TERMBRIDGE_DAEMON_BIN: daemonLaunch
-    // finds libexec/termbridged (or dist/native) on its own.
-    const native = nativeDaemonSource();
-    const installedNative = native ? installLibexec(native) : null;
+    // The native daemon and its worker are copied under libexec/ so they keep
+    // working if the repo moves. CLI / MCP wrappers do not export
+    // TERMBRIDGE_DAEMON_BIN: daemonLaunch finds libexec/termbridged on its own.
+    // nativeDaemonSource throws with a build hint when nothing is built.
+    const installedNative = installLibexec(nativeDaemonSource());
     const wrapper = (entry: string) => `#!/bin/sh
 export TERMBRIDGE_HOME=${quotePosixArg(stateRoot())}
 ${unixNodeResolverPreamble()}exec "$NODE" ${launchArgs(entry).map(quotePosixArg).join(" ")} "$@"
@@ -75,9 +53,9 @@ ${unixNodeResolverPreamble()}exec "$NODE" ${launchArgs(entry).map(quotePosixArg)
 export TERMBRIDGE_HOME=${quotePosixArg(stateRoot())}
 exec ${quotePosixArg(binary)} "$@"
 `;
-    for (const [name, entry] of [["termbridge", cliEntry], ["termbridge-mcp", mcp], ["termbridged", daemon]]) {
+    for (const [name, body] of [["termbridge", wrapper(cliEntry)], ["termbridge-mcp", wrapper(mcp)], ["termbridged", nativeWrapper(installedNative)]]) {
       const file = path.join(binDir, name!);
-      fs.writeFileSync(file, name === "termbridged" && installedNative ? nativeWrapper(installedNative) : wrapper(entry!), { mode: 0o755 });
+      fs.writeFileSync(file, body!, { mode: 0o755 });
       fs.chmodSync(file, 0o755);
     }
   }
@@ -111,25 +89,15 @@ export function windowsCmdWrapper(node: string, args: string, home: string): str
 export function installLogonTask(): string {
   if (process.platform === "darwin") {
     const wrapper = path.join(stateRoot(), "bin", "termbridged");
-    return installLaunchAgent(wrapper, [], repoRoot());
+    // Not the repo: a checkout under ~/Desktop or ~/Documents is TCC-protected,
+    // and a launchd job whose cwd sits there blocks in getcwd/dyld on a consent
+    // prompt nobody sees. The daemon finds its worker next to its own binary.
+    return installLaunchAgent(wrapper, [], stateRoot());
   }
-  if (process.platform !== "win32") {
-    return "skipped (autostart is implemented for macOS and Windows)";
+  if (process.platform === "win32") {
+    return `skipped (${WINDOWS_DAEMON_UNAVAILABLE})`;
   }
-  const launch = daemonTaskLaunch();
-  const execute = launch.execute.replace(/'/g, "''");
-  const argument = launch.argument.replace(/'/g, "''");
-  const workDir = launch.workingDirectory.replace(/'/g, "''");
-  const script = `
-$ErrorActionPreference = 'Stop'
-$action = New-ScheduledTaskAction -Execute '${execute}' -Argument '${argument}' -WorkingDirectory '${workDir}'
-$trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
-$settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -MultipleInstances IgnoreNew
-Register-ScheduledTask -TaskName '${TASK_NAME}' -Action $action -Trigger $trigger -Settings $settings -Force | Out-Null
-Write-Output 'registered'
-`;
-  execFileHidden("powershell.exe", ["-NoProfile", "-Command", script]);
-  return TASK_NAME;
+  return "skipped (autostart is implemented for macOS)";
 }
 
 export function uninstallLogonTask(): void {

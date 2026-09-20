@@ -7,19 +7,19 @@ import { stateRoot } from "../state-paths/index.js";
 
 /**
  * Where the TermBridge programs live and how to start one: the repository root,
- * each app's entry file (compiled under dist/ or TypeScript source), and the
- * Node arguments that run it. Shared by the daemon (worker spawn, claim
- * commands), the CLI (daemon start, installers) and the IPC client.
+ * each Node app's entry file (compiled under dist/ or TypeScript source), the
+ * Node arguments that run it, and the native daemon binary. Shared by the CLI
+ * (daemon start, installers) and the IPC client.
  */
 
-export type AppName = "daemon" | "worker" | "cli" | "mcp-server";
+export type AppName = "cli" | "mcp-server";
 
 const runningFromSource = fileURLToPath(import.meta.url).endsWith(".ts");
 
 export function repoRootFromHere(): string {
   let dir = path.dirname(fileURLToPath(import.meta.url));
   for (let i = 0; i < 6; i += 1) {
-    if (fs.existsSync(path.join(dir, "package.json")) && fs.existsSync(path.join(dir, "apps", "daemon"))) {
+    if (fs.existsSync(path.join(dir, "package.json")) && fs.existsSync(path.join(dir, "native", "Cargo.toml"))) {
       return dir;
     }
     const parent = path.dirname(dir);
@@ -43,10 +43,6 @@ export function appEntry(app: AppName, prefer: "running" | "compiled" = "running
   return fs.existsSync(compiled) ? compiled : source;
 }
 
-export function daemonEntry(): string {
-  return appEntry("daemon");
-}
-
 function isExecutable(file: string): boolean {
   try {
     fs.accessSync(file, fs.constants.X_OK);
@@ -56,66 +52,53 @@ function isExecutable(file: string): boolean {
   }
 }
 
-/** Force the TypeScript daemon even when a native binary is on disk. */
-export function preferTypescriptDaemon(): boolean {
-  return process.env.TERMBRIDGE_DAEMON_IMPL?.trim().toLowerCase() === "typescript";
+function namedDaemonBin(): string | null {
+  const named = process.env.TERMBRIDGE_DAEMON_BIN?.trim();
+  if (!named) return null;
+  const resolved = path.resolve(named);
+  if (!isExecutable(resolved)) {
+    throw new Error(`TERMBRIDGE_DAEMON_BIN is not an executable file: ${resolved}`);
+  }
+  return resolved;
 }
 
+const BUILD_HINT = "build it with `npm run build` (needs cargo) or point TERMBRIDGE_DAEMON_BIN at a termbridged binary";
+
 /**
- * Built or installed `termbridged` to copy from. Does not consult the
+ * Built `termbridged` to copy from: `TERMBRIDGE_DAEMON_BIN`, then
+ * `dist/native`, then `native/target/release`. Does not consult the
  * already-installed `libexec` copy (that is the destination, not a source).
  */
-export function nativeDaemonSource(): string | null {
-  const named = process.env.TERMBRIDGE_DAEMON_BIN?.trim();
-  if (named) {
-    const resolved = path.resolve(named);
-    if (!isExecutable(resolved)) {
-      throw new Error(`TERMBRIDGE_DAEMON_BIN is not an executable file: ${resolved}`);
-    }
-    return resolved;
-  }
-  if (preferTypescriptDaemon()) return null;
-  for (const candidate of [
+export function nativeDaemonSource(): string {
+  const named = namedDaemonBin();
+  if (named) return named;
+  const candidates = [
     path.join(repoRootFromHere(), "dist", "native", "termbridged"),
     path.join(repoRootFromHere(), "native", "target", "release", "termbridged")
-  ]) {
+  ];
+  for (const candidate of candidates) {
     if (isExecutable(candidate)) return candidate;
   }
-  return null;
+  throw new Error(`no termbridged binary under ${candidates.map((c) => path.dirname(c)).join(" or ")}; ${BUILD_HINT}`);
 }
 
 /**
- * How to start the daemon. Order: `TERMBRIDGE_DAEMON_BIN` →
- * `TERMBRIDGE_DAEMON_IMPL=typescript` (Node) → installed `libexec/termbridged`
- * → `dist/native/termbridged` → `native/target/release/termbridged` → Node.
+ * How to start the daemon. Order: `TERMBRIDGE_DAEMON_BIN` → installed
+ * `libexec/termbridged` → `dist/native/termbridged` →
+ * `native/target/release/termbridged`. There is no other implementation.
  */
 export function daemonLaunch(): { executable: string; args: string[] } {
-  const named = process.env.TERMBRIDGE_DAEMON_BIN?.trim();
-  if (named) {
-    const resolved = path.resolve(named);
-    if (!isExecutable(resolved)) {
-      throw new Error(`TERMBRIDGE_DAEMON_BIN is not an executable file: ${resolved}`);
-    }
-    return { executable: resolved, args: [] };
+  const named = namedDaemonBin();
+  if (named) return { executable: named, args: [] };
+  const candidates = [
+    path.join(stateRoot(), "libexec", "termbridged"),
+    path.join(repoRootFromHere(), "dist", "native", "termbridged"),
+    path.join(repoRootFromHere(), "native", "target", "release", "termbridged")
+  ];
+  for (const candidate of candidates) {
+    if (isExecutable(candidate)) return { executable: candidate, args: [] };
   }
-  if (!preferTypescriptDaemon()) {
-    for (const candidate of [
-      path.join(stateRoot(), "libexec", "termbridged"),
-      path.join(repoRootFromHere(), "dist", "native", "termbridged"),
-      path.join(repoRootFromHere(), "native", "target", "release", "termbridged")
-    ]) {
-      if (isExecutable(candidate)) return { executable: candidate, args: [] };
-    }
-  }
-  return { executable: process.execPath, args: launchArgs(daemonEntry()) };
-}
-
-export function launchedDaemonImpl(): "rust" | "typescript" {
-  return daemonLaunch().executable === process.execPath ? "typescript" : "rust";
-}
-
-export function workerEntry(): string {
-  return appEntry("worker");
+  throw new Error(`termbridged not found (looked in ${candidates.map((c) => path.dirname(c)).join(", ")}); run \`termbridge install\`, or ${BUILD_HINT}`);
 }
 
 export function cliEntry(): string {

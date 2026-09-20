@@ -1,4 +1,4 @@
-//! termbridged: the TermBridge daemon (apps/daemon/main.ts). One process per
+//! termbridged: the TermBridge daemon (formerly apps/daemon/main.ts, removed in S2). One process per
 //! user owns the registry, supervises detached workers and serves clients.
 
 mod activity;
@@ -190,6 +190,9 @@ fn install_panic_hook() {
 }
 
 async fn run() -> Result<(), String> {
+    // Read once here: if getcwd is going to block on a TCC prompt it blocks a
+    // daemon that has not yet claimed the socket, not one that clients trust.
+    let _ = daemon::startup_cwd();
     layout::ensure_state_dirs().map_err(|e| e.to_string())?;
     layout::lock_down_state_tree();
     diag::init(layout::diagnostics_path());

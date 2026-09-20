@@ -7,7 +7,6 @@ import { after, afterEach, test } from "node:test";
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), "tb-daemon-singleton-"));
 process.env.TERMBRIDGE_HOME = home;
-process.env.TERMBRIDGE_DISABLE_NATIVE = "1";
 delete process.env.TERMBRIDGE_LAUNCHD;
 const { DaemonClient } = await import("../../packages/ipc-client/index.js");
 const { daemonLaunch } = await import("../../packages/entrypoints/index.js");

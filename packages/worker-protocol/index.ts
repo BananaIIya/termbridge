@@ -3,12 +3,12 @@
  * JSON-RPC method's params and result, the notifications a worker sends, and
  * the files a worker leaves on disk for the daemon to read.
  *
- * Two implementations serve it (apps/worker/main.ts and native/worker). These
- * schemas are the single source of truth for both: the daemon validates every
- * worker reply and notification against them, the TypeScript worker validates
- * incoming params with them, the Rust worker mirrors them in wire.rs, and
- * tests/integration/worker-contract.test.ts runs both workers against the
- * strict variant. docs/WORKER_PROTOCOL.md describes the rules around them.
+ * The worker is native/worker (Rust, wire.rs mirrors these schemas); the
+ * daemon is native/daemon. These schemas remain the executable specification:
+ * tests/integration/worker-contract.test.ts drives the worker over its socket
+ * and validates every reply and notification against the strict variant, and
+ * tests/unit/worker-protocol.test.ts pins the schemas themselves.
+ * docs/WORKER_PROTOCOL.md describes the rules around them.
  *
  * Compatibility rules:
  * - Adding an optional field is compatible and needs no version bump.
@@ -268,7 +268,9 @@ function buildSchemas(mode: Mode) {
         persistence_state: persistenceState,
         command_integration: commandIntegration,
         latest_seq: count(),
-        memory_bytes: count().nullable()
+        memory_bytes: count().nullable(),
+        config_updates: count(),
+        retention: obj({ max_disk_bytes: positive(), max_age_ms: positive() })
       })
     },
     set_keep_awake: {

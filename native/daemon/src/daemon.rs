@@ -33,8 +33,11 @@ pub fn auth_token() -> String {
     })
 }
 
-/// The repository this daemon belongs to: three levels above
-/// native/target/release/termbridged, or the working directory.
+/// The repository this daemon belongs to, when it runs from a checkout
+/// (native/target/release/termbridged or dist/native/termbridged): the
+/// nearest ancestor holding both package.json and native/Cargo.toml. Only the
+/// claim paste command needs it, and only when no `bin/termbridge` shim is
+/// installed.
 pub fn repo_root() -> PathBuf {
     if let Some(root) = std::env::var_os("TERMBRIDGE_REPO_ROOT").map(PathBuf::from) {
         return root;
@@ -43,13 +46,24 @@ pub fn repo_root() -> PathBuf {
         let mut dir = exe.parent().map(PathBuf::from);
         for _ in 0..6 {
             let Some(candidate) = dir else { break };
-            if candidate.join("package.json").exists() && candidate.join("apps").join("daemon").exists() {
+            if candidate.join("package.json").exists() && candidate.join("native").join("Cargo.toml").exists() {
                 return candidate;
             }
             dir = candidate.parent().map(PathBuf::from);
         }
     }
-    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"))
+    startup_cwd().to_path_buf()
+}
+
+static STARTUP_CWD: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// The working directory, read once. getcwd(3) walks the tree upwards opening
+/// each parent, and under launchd a parent inside a TCC-protected folder
+/// (~/Desktop, ~/Documents) blocks that open until the user answers a consent
+/// prompt nobody sees. Read per request it stalled the whole daemon; Node's
+/// process.cwd() is cached the same way, so the TypeScript daemon never did.
+pub fn startup_cwd() -> &'static std::path::Path {
+    STARTUP_CWD.get_or_init(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")))
 }
 
 pub fn runtime() -> Value {
@@ -133,9 +147,6 @@ pub struct ConnectionStats {
     pub last_error: Option<String>,
     pub last_error_at: Option<u64>,
     pub last_connected_at: Option<u64>,
-}
-
-impl ConnectionStats {
 }
 
 #[derive(Clone)]

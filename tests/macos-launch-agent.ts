@@ -17,6 +17,8 @@ const { launchAgentPlist } = await import("../apps/cli/launch-agent.js");
 const { processExists } = await import("../packages/process-control/index.js");
 const { readPidFile } = await import("../packages/fs-safe/index.js");
 const { killHomeWorkers } = await import("./helpers/cleanup.js");
+const { daemonCommand } = await import("./helpers/daemon-process.js");
+const { installLibexec } = await import("../apps/cli/install.js");
 const { LAUNCH_AGENT_LABEL } = await import("../packages/platform/index.js");
 const label = `${LAUNCH_AGENT_LABEL}.test-${randomUUID()}`;
 const domain = `gui/${process.getuid!()}`;
@@ -27,11 +29,15 @@ const ctl = (...args: string[]) => execFileSync("/bin/launchctl", args, { encodi
 const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 let loaded = false;
 try {
-  const plist = launchAgentPlist({ executable: process.execPath,
-    args: [path.resolve("dist/apps/daemon/main.js")], cwd: process.cwd(), state: home,
+  // The same daemon the black-box suites run (native/target/release or
+  // TERMBRIDGE_DAEMON_BIN), copied into the state tree exactly as `termbridge
+  // install` does: a launchd job cannot execute a binary that lives under a
+  // TCC-protected folder such as ~/Desktop, its dyld open() blocks forever.
+  const executable = installLibexec(daemonCommand().executable);
+  const plist = launchAgentPlist({ executable, args: [], cwd: home, state: home,
     env: { ...process.env, TERMBRIDGE_SHELL: "/bin/zsh" }, label }).replace("<integer>10</integer>", "<integer>1</integer>");
   // Isolate interactive startup files for workers in this temporary service.
-  // spawnManagedPty only keeps ZDOTDIR via TERMBRIDGE_ZDOTDIR (copied into the
+  // The worker only keeps ZDOTDIR via TERMBRIDGE_ZDOTDIR (copied into the
   // plist from the test helper) -- injecting ZDOTDIR here would be stripped.
   fs.writeFileSync(file, plist, { mode: 0o600 });
   ctl("bootstrap", domain, file);

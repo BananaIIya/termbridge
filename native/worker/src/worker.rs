@@ -175,6 +175,10 @@ pub struct PtyIo {
     /// False until the initial command line is typed; sends queue until then.
     pub accepts_send: bool,
     pub queued_sends: Vec<SendParams>,
+    /// When and how much input this worker last typed, so a Ctrl+C byte is not
+    /// written while the shell may still be reading that line (see `send_ctrl_c`).
+    pub last_input_at: u64,
+    pub last_input_bytes: usize,
 }
 
 impl PtyIo {
@@ -189,7 +193,19 @@ impl PtyIo {
             first_output: Rc::new(Notify::new()),
             accepts_send: false,
             queued_sends: Vec::new(),
+            last_input_at: 0,
+            last_input_bytes: 0,
         }
+    }
+
+    /// How long a Ctrl+C byte must wait after the last typed input. The tty
+    /// driver flushes unread input on INTR, and zsh's line editor, interrupted
+    /// while it is still reading a line, shows no new prompt until the next
+    /// keystroke (which it then swallows). A shell reads a line in well under
+    /// a millisecond per 100 bytes; this waits for that plus a margin.
+    pub fn ctrl_c_settle_ms(&self, now: u64) -> u64 {
+        let needed = 25 + (self.last_input_bytes as u64 / 100).min(175);
+        needed.saturating_sub(now.saturating_sub(self.last_input_at))
     }
 }
 
@@ -338,6 +354,9 @@ pub struct Worker {
     pub paths: Paths,
     /// Replaced by config.update; only the retention quotas apply after startup.
     pub config: WorkerConfig,
+    /// How many config.update calls were applied; diagnostics reports it so a
+    /// config push can be observed from outside the daemon.
+    pub config_updates: u64,
     pub token: TokenCache,
     pub store: Store,
     pub pump: Pump,
@@ -391,6 +410,7 @@ impl Worker {
                     reported_drop: 0,
                 },
                 config: parts.config,
+                config_updates: 0,
                 store: parts.store,
                 pump: Pump::new(),
                 screen: parts.screen,
@@ -602,6 +622,10 @@ impl Worker {
 
     pub fn pty_write(&mut self, bytes: &[u8]) -> Result<(), String> {
         let Some(master) = self.shell.master.clone() else { return Err("worker PTY is not ready".into()) };
+        if bytes != b"\x03" {
+            self.io.last_input_at = mono_ms();
+            self.io.last_input_bytes = bytes.len();
+        }
         let mut rest = bytes;
         if self.io.write_queue.is_empty() {
             while !rest.is_empty() {
@@ -785,6 +809,29 @@ impl Worker {
                 }
             }
         }
+        let settle = self.io.ctrl_c_settle_ms(mono_ms());
+        if settle == 0 {
+            return self.write_ctrl_c(signalled);
+        }
+        // The shell may still be reading what we just typed: let it finish
+        // first, unless other input arrives meanwhile and makes this stale.
+        self.interrupt_epoch += 1;
+        let epoch = self.interrupt_epoch;
+        let weak = self.weak.clone();
+        let signalled = signalled.clone();
+        tokio::task::spawn_local(async move {
+            tokio::time::sleep(Duration::from_millis(settle)).await;
+            let Some(shared) = weak.upgrade() else { return };
+            let mut w = shared.borrow_mut();
+            if w.interrupt_epoch == epoch && !w.shell.reaped {
+                w.write_ctrl_c(&signalled);
+            }
+        });
+        true
+    }
+
+    fn write_ctrl_c(&mut self, signalled: &Rc<Cell<bool>>) -> bool {
+        let shell = self.shell.pid;
         let _ = self.pty_write(b"\x03");
         if self.shell.reaped {
             return false;
@@ -905,6 +952,24 @@ pub fn merge(target: &mut Value, extra: Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A Ctrl+C byte right behind a typed line reaches zsh while it is still
+    /// reading that line; the tty flushes the rest and zsh shows no prompt until
+    /// the next keystroke. The byte therefore waits out a short settle window.
+    #[test]
+    fn ctrl_c_waits_for_the_shell_to_finish_reading_what_was_just_typed() {
+        let mut io = PtyIo::new();
+        assert_eq!(io.ctrl_c_settle_ms(10_000), 0, "nothing typed: no wait");
+        io.last_input_at = 10_000;
+        io.last_input_bytes = 180;
+        assert_eq!(io.ctrl_c_settle_ms(10_000), 26);
+        assert_eq!(io.ctrl_c_settle_ms(10_020), 6);
+        assert_eq!(io.ctrl_c_settle_ms(10_030), 0);
+        io.last_input_bytes = 64 * 1024;
+        assert_eq!(io.ctrl_c_settle_ms(10_000), 200, "long pastes wait longer, capped");
+        io.last_input_at = 20_000;
+        assert_eq!(io.ctrl_c_settle_ms(10_000), 200, "a clock oddity never waits longer than the cap");
+    }
 
     #[test]
     fn a_shutdown_request_never_overrides_a_teardown_under_way() {

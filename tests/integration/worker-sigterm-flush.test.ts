@@ -8,12 +8,10 @@ import { startDaemon, stopDaemon, type DaemonProcess } from "../helpers/daemon-p
 const home = fs.mkdtempSync(path.join(os.tmpdir(), "tb-sigterm-"));
 process.env.TERMBRIDGE_HOME = home;
 
-process.env.TERMBRIDGE_DISABLE_NATIVE = "1";
-
 const { DaemonClient } = await import("../../packages/ipc-client/index.js");
 const { processExists } = await import("../../packages/process-control/index.js");
 const { readWorkerMeta } = await import("../../packages/worker-meta/index.js");
-const { readTerminalExit } = await import("../../packages/output-store/exit.js");
+const { readTerminalExit } = await import("../helpers/reference/disk.js");
 const { killHomeWorkers, removeTemporaryTestHome } = await import("../helpers/cleanup.js");
 
 

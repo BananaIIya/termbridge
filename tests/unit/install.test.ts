@@ -5,7 +5,6 @@ import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 
 import {
-  daemonTaskLaunch,
   grokMcpConfigBlock,
   grokSkillMarkdown,
   localMarketplace,
@@ -97,16 +96,6 @@ test("committed .mcp.json is a portable shim, not a machine-absolute launch", ()
   assert.deepEqual(onDisk.mcpServers.termbridge, onDisk.termbridge);
   assert.ok(onDisk.termbridge.args.every((part) => part.startsWith("./")));
   assert.ok(fs.existsSync(path.join(repoRootFromTest(), "bin", "termbridge-mcp.mjs")));
-});
-
-test("logon task launches compiled daemon from the repo working directory", () => {
-  const launch = daemonTaskLaunch();
-  const root = repoRootFromTest();
-  assert.equal(launch.workingDirectory, root);
-  assert.equal(launch.execute, process.execPath);
-  assert.match(launch.argument.replaceAll("\\", "/"), /dist\/apps\/daemon\/main\.js/);
-  assert.doesNotMatch(launch.argument, /--import/);
-  assert.match(launch.argument, /TERMBRIDGE_HOME/);
 });
 
 test("Windows cmd wrappers pin TERMBRIDGE_HOME without eating spaces", () => {

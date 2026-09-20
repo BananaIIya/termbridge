@@ -1,8 +1,7 @@
-//! Tracked command runs (apps/worker/command-runner.ts and
-//! packages/command-runs). Shell hooks write marker files into a private
-//! directory; the worker polls them. The scripts are byte-for-byte the ones the
-//! TypeScript worker installs: both are checked against
-//! tests/fixtures/shell-integration.
+//! Tracked command runs (formerly apps/worker/command-runner.ts, removed in
+//! S2; the CLI side is packages/command-runs). Shell hooks write marker files
+//! into a private directory; the worker polls them. The scripts are frozen as
+//! fixtures in tests/fixtures/shell-integration and checked byte-for-byte.
 
 use std::collections::HashMap;
 use std::fs;
@@ -163,24 +162,30 @@ impl Runner {
     /// Writes the scripts and reserves the run durably before anything reaches
     /// the PTY. Returns the line to type, or the reply on failure.
     pub fn reserve(&mut self, run: &Run, changed: &mut Vec<Run>) -> Result<String, RunResult> {
-        let run_id = run.run_id.clone();
+        let run_id = &run.run_id;
         let command = run.command.as_str();
-        let write = || -> std::io::Result<PathBuf> {
+        let mut active = run.clone();
+        active.start_seq = self.seq_hint + 1;
+        let prepared = (|| -> io::Result<PathBuf> {
             // Sourced right away and deleted when the run finishes; the durable
             // record is the run JSON saved below.
             atomic_write(&self.directory.join(format!("{run_id}.command.sh")), format!("{command}\n").as_bytes(), false)?;
             let wrapper = self.directory.join(format!("{run_id}.run.sh"));
-            atomic_write(&wrapper, execution_script(&self.directory, &run_id).as_bytes(), false)?;
+            atomic_write(&wrapper, execution_script(&self.directory, run_id).as_bytes(), false)?;
+            self.persist(&active)?;
             Ok(wrapper)
+        })();
+        let wrapper = match prepared {
+            Ok(wrapper) => wrapper,
+            Err(error) => {
+                self.remove_run_files(run_id);
+                return Err(failure_reply(&error));
+            }
         };
-        let wrapper = write().map_err(|error| failure_reply(&error))?;
-        let mut active = run.clone();
-        active.start_seq = self.seq_hint + 1;
+        // A refused reservation was never delivered: it must not broadcast a
+        // QUEUED run that the daemon would then wait on indefinitely.
         self.active = Some(active.clone());
-        if let Err(error) = self.save(&active, changed) {
-            self.active = None;
-            return Err(failure_reply(&error));
-        }
+        changed.push(active);
         self.idle = false;
         Ok(source_script(&wrapper))
     }
@@ -224,6 +229,7 @@ impl Runner {
         } else {
             self.finish(code, RunStatus::Completed, "shell_exit", changed);
         }
+        self.interrupt_deadline = 0;
     }
 
     fn marker(&mut self, name: &str) -> Option<Marker> {
@@ -275,7 +281,15 @@ impl Runner {
                 self.cwd = Some(ready.cwd);
             }
         }
-        let Some(active) = self.active.clone() else { return };
+        let Some(active) = self.active.clone() else {
+            // A soft stop of untracked input has no run to finish below. Its
+            // settle window must still expire so an idle worker stops polling
+            // the ready marker every 15 ms.
+            if mono_ms() >= self.interrupt_deadline {
+                self.interrupt_deadline = 0;
+            }
+            return;
+        };
         let run_id = active.run_id.clone();
         let started = self.marker(&format!("{run_id}.start"));
         if let Some(started) = &started {
@@ -315,25 +329,35 @@ impl Runner {
         }
     }
 
-    fn save(&mut self, run: &Run, changed: &mut Vec<Run>) -> io::Result<()> {
-        let run_id = run.run_id.clone();
+    fn persist(&mut self, run: &Run) -> io::Result<()> {
+        let run_id = &run.run_id;
         let mut json = serde_json::to_vec(run).map_err(io::Error::other)?;
         json.push(b'\n');
         if let Err(error) = atomic_write(&self.directory.join(format!("{run_id}.json")), &json, true) {
             self.last_error = Some(error.to_string());
-            // Daemon sqlite still needs the in-memory status.
-            changed.push(run.clone());
             return Err(error);
         }
+        Ok(())
+    }
+
+    fn save(&mut self, run: &Run, changed: &mut Vec<Run>) -> io::Result<()> {
+        let result = self.persist(run);
+        // For a delivered run, daemon sqlite still needs the in-memory status
+        // even when updating its worker-side record fails.
         changed.push(run.clone());
+        result?;
         if run.status.finished() {
-            for suffix in [".command.sh", ".command.ps1", ".run.sh", ".run.ps1", ".start", ".done"] {
-                let _ = fs::remove_file(self.directory.join(format!("{run_id}{suffix}")));
-            }
-            self.markers.remove(&format!("{run_id}.start"));
-            self.markers.remove(&format!("{run_id}.done"));
+            self.remove_run_files(&run.run_id);
         }
         Ok(())
+    }
+
+    fn remove_run_files(&mut self, run_id: &str) {
+        for suffix in [".command.sh", ".command.ps1", ".run.sh", ".run.ps1", ".start", ".done"] {
+            let _ = fs::remove_file(self.directory.join(format!("{run_id}{suffix}")));
+        }
+        self.markers.remove(&format!("{run_id}.start"));
+        self.markers.remove(&format!("{run_id}.done"));
     }
 }
 
@@ -352,6 +376,24 @@ mod tests {
     const FIXTURE_DIR: &str = "/tmp/tb state/it's/1";
     const FIXTURE_NONCE: &str = "5f0c6c1e-9d7a-4b8e-8f55-2c1d0e9b7a31";
 
+    fn test_runner() -> Runner {
+        let dir = std::env::temp_dir().join(format!("tb-rust-runner-{}", crate::paths::random_hex(6)));
+        Runner::new("t", 1, "zsh", &dir).unwrap()
+    }
+
+    fn queued_run() -> Run {
+        serde_json::from_value(serde_json::json!({
+            "run_id": "run-1",
+            "operation_id": "operation-1",
+            "terminal_id": "t",
+            "generation": 1,
+            "command": "printf hello",
+            "status": "QUEUED",
+            "created_at": now_ms(),
+            "start_seq": 0,
+        })).unwrap()
+    }
+
     #[test]
     fn scripts_match_the_golden_files_shared_with_the_typescript_worker() {
         let dir = Path::new(FIXTURE_DIR);
@@ -367,6 +409,73 @@ mod tests {
         }
         assert_eq!(failure_reply(&io::Error::new(io::ErrorKind::StorageFull, "test storage full")).code, Some("RESOURCE_EXHAUSTED"));
         assert_eq!(failure_reply(&io::Error::from_raw_os_error(libc::EACCES)).code, Some("INVALID_ARGUMENT"));
+    }
+
+    #[test]
+    fn an_untracked_soft_stop_leaves_fast_polling_after_its_settle_window() {
+        let mut runner = test_runner();
+        let mut changed = Vec::new();
+        runner.note_soft_stop(&mut changed);
+        assert!(runner.needs_fast_poll());
+        runner.poll(&mut changed);
+        assert!(runner.needs_fast_poll(), "the settle window still waits for shell markers");
+        runner.interrupt_deadline = mono_ms() - 1;
+        runner.poll(&mut changed);
+        assert!(!runner.needs_fast_poll(), "an idle terminal must return to the slow cadence");
+        assert!(changed.is_empty());
+
+        runner.note_soft_stop(&mut changed);
+        runner.close(None, true, &mut changed);
+        assert!(!runner.needs_fast_poll(), "closing cancels any remaining settle window");
+        fs::remove_dir_all(&runner.directory).unwrap();
+    }
+
+    #[test]
+    fn a_queued_run_is_interrupted_only_after_submission_finishes() {
+        let mut runner = test_runner();
+        let mut changed = Vec::new();
+        assert!(runner.reserve(&queued_run(), &mut changed).is_ok());
+        runner.submitting = true;
+        runner.note_soft_stop(&mut changed);
+        runner.interrupt_deadline = mono_ms() - 1;
+        runner.poll(&mut changed);
+        assert_eq!(runner.active().unwrap().status, RunStatus::Queued);
+        assert!(runner.needs_fast_poll());
+
+        runner.submitting = false;
+        runner.poll(&mut changed);
+        assert!(runner.active().is_none());
+        assert_eq!(runner.saved("run-1").unwrap().status, RunStatus::Interrupted);
+        assert!(!runner.needs_fast_poll());
+        fs::remove_dir_all(&runner.directory).unwrap();
+    }
+
+    #[test]
+    fn failed_reservations_remove_partial_scripts_and_never_announce_a_run() {
+        // A directory occupying either target reliably fails atomic rename,
+        // including under a privileged test user that can bypass file modes.
+        for blocked_suffix in [".run.sh", ".json"] {
+            let mut runner = test_runner();
+            runner.idle = true;
+            let blocked = runner.directory.join(format!("run-1{blocked_suffix}"));
+            fs::create_dir(&blocked).unwrap();
+            let mut changed = Vec::new();
+            let refused = runner.reserve(&queued_run(), &mut changed).unwrap_err();
+            assert!(!refused.ok);
+            assert!(changed.is_empty(), "refusal must not publish a phantom QUEUED run");
+            assert!(runner.active().is_none());
+            assert!(runner.is_idle(), "a failed reservation never typed into the shell");
+            assert!(!runner.directory.join("run-1.command.sh").exists());
+            if blocked_suffix == ".json" {
+                assert!(!runner.directory.join("run-1.run.sh").exists());
+            }
+
+            fs::remove_dir(&blocked).unwrap();
+            assert!(runner.reserve(&queued_run(), &mut changed).is_ok());
+            assert_eq!(changed.len(), 1, "retry announces the durably reserved run once");
+            assert_eq!(runner.saved("run-1"), runner.active().cloned());
+            fs::remove_dir_all(&runner.directory).unwrap();
+        }
     }
 
     #[test]

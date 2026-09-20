@@ -1,6 +1,6 @@
 # TermBridge 交接
 
-macOS 单机常驻服务：daemon + 每终端一个 worker/PTY + CLI + MCP。Windows 行为见 [WINDOWS.md](WINDOWS.md)，本文件只覆盖 Mac。
+macOS 单机常驻服务：Rust daemon + 每终端一个 Rust worker/PTY + TypeScript CLI + MCP。Windows 当前不支持，历史说明见 [WINDOWS.md](WINDOWS.md)。本文件只覆盖 Mac。
 
 ## 启动
 
@@ -17,7 +17,7 @@ node dist/apps/cli/main.js doctor --project .
 
 隔离实例：每次调用都设同一 `TERMBRIDGE_HOME`。非默认 HOME 使用 `io.termbridge.daemon.home-<12hex>` plist，**不会**改写生产 `io.termbridge.daemon`。
 
-需要 Node **>=22.13.0**（`package.json` `engines.node`）。当前建议 24 LTS 或本机已装的 26。架构必须与 `node-pty` 预编译包一致。
+需要 Node **>=22.13.0**（`package.json` `engines.node`，只跑 CLI 和 MCP server）和 Rust stable（编译 daemon/worker）。当前建议 Node 24 LTS 或本机已装的 26。Node 侧没有任何原生模块。
 
 ## 配置项（`TERMBRIDGE_HOME/config.json`）
 
@@ -37,13 +37,13 @@ node dist/apps/cli/main.js doctor --project .
 | `terminal.scrollback_lines` | 1000 | 屏幕模型滚动区 |
 | `terminal.checkpoint_interval_ms` | 2000 | 屏幕检查点最短间隔 |
 
-环境变量：`TERMBRIDGE_HOME`、`TERMBRIDGE_SHELL`、`TERMBRIDGE_ZDOTDIR`、`TERMBRIDGE_DISABLE_NATIVE`、`TERMBRIDGE_KEEP_AWAKE`、`TERMBRIDGE_CODEX_BIN`、`TERMBRIDGE_DAEMON_BIN`（强制指定 daemon 可执行文件）、`TERMBRIDGE_DAEMON_IMPL=typescript`（回退 Node daemon）、`TERMBRIDGE_WORKER_BIN`。安装进 LaunchAgent 的环境以 **install 当时** 为准。默认实现是 Rust；`termbridge doctor` 的 `daemon_impl` / `worker_impl` 用于确认当前跑的是哪一套。
+环境变量：`TERMBRIDGE_HOME`、`TERMBRIDGE_SHELL`、`TERMBRIDGE_ZDOTDIR`、`TERMBRIDGE_CODEX_BIN`、`TERMBRIDGE_DAEMON_BIN`（强制指定 daemon 可执行文件）、`TERMBRIDGE_WORKER_BIN`（强制指定 worker，默认取 daemon 同目录的 `termbridge-worker`）。没有 `TERMBRIDGE_KEEP_AWAKE`：防睡眠是 create / MCP 的 `keep_awake` 参数，不是环境变量。安装进 LaunchAgent 的环境以 **install 当时** 为准。daemon 和 worker 只有 Rust 实现；`termbridge doctor` 的 `daemon_impl` / `worker_impl` 恒为 `rust`，`worker_binary` 一项报告 worker 二进制是否可执行。
 
 ## 部署 / 更新 / 回退
 
 - **部署：** `npm ci && npm run build && node dist/apps/cli/main.js install`。`build` 会编译 Rust 并把 `termbridged` / `termbridge-worker` 放到 `dist/native/`，install 再复制进 `$TERMBRIDGE_HOME/libexec/`。install 会备份它将改写的用户文件到 `install-backups/`。
 - **更新：** 再 build + install。LaunchAgent 执行的是 `libexec/termbridged`；**已经在跑的 worker 不会换代码**，要对着那些终端 `stop --force` 再 create。
-- **回退实现：** `TERMBRIDGE_DAEMON_IMPL=typescript node dist/apps/cli/main.js install` 把 wrapper 改回 Node。两套共享同一状态树，运行中的 worker 会被重新接管。
+- **回退实现：** 没有第二套实现。TypeScript daemon/worker 的最后版本在 git tag `pre-s2`，状态树格式（registry schema 3、tblog、boot/meta 文件）与 Rust 版一致，检出后 `npm ci && npm run build:js && node dist/apps/cli/main.js install` 可以接管同一状态树里正在跑的 worker——但那是灾难恢复手段，不再测试。
 - **回退版本：** 检出旧 tree，再 `npm ci && npm run build && install`。不要只换 daemon 而留下新协议的 worker。`uninstall` 可还原 install 改过且用户未再编辑的文件。失败的 install 会从 `install-backups/` 把字节和权限写回。
 - **不要** `launchctl unload` 生产 label 来测隔离实例。
 
@@ -57,7 +57,7 @@ node dist/apps/cli/main.js doctor --project .
 
 ## 已知限制
 
-- 单机、单用户。默认 Rust daemon ~5MB，每终端一个 Rust worker（约数 MB RSS）。回退 TypeScript 时仍是 Node 每终端一个进程，默认 24 终端大约 **~75MB RSS × N**。
+- 单机、单用户。默认 Rust daemon ~5MB，每终端一个 Rust worker（约数 MB RSS）。
 - 每条 IPC 连接最多 **32** 个 in-flight；超额 `RESOURCE_EXHAUSTED`，不排队。多客户端可叠加。
 - 超过 `max_total` → `TERMINAL_LIMIT`。`daemon stop` **不杀 worker**，再 start 会 re-adopt，仍占名额。若 **60s** 内没有 daemon 再连上（`TERMBRIDGE_WORKER_ORPHAN_MS`），Worker 会自己停 PTY 并退出，避免 PPID=1 的 ~70MB 孤儿；数秒级重启不受影响。
 - 活日志由该 worker 按 `max_disk_mb_total/max_total` 回收；daemon sweep 不删活目录。

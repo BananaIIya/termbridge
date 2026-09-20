@@ -77,18 +77,25 @@ export class DaemonClient {
   }
 }
 
-export async function ensureDaemonRunning(client = new DaemonClient()): Promise<void> {
-  const pid = readPidFile();
-  if (pid && processExists(pid.pid)) {
-    try {
-      await client.ensureReady(2000);
-      return;
-    } catch {
-      // fall through to restart
+export async function ensureDaemonRunning(client?: DaemonClient): Promise<void> {
+  const probe = client ?? new DaemonClient();
+  try {
+    const pid = readPidFile();
+    if (pid && processExists(pid.pid)) {
+      try {
+        await probe.ensureReady(2000);
+        return;
+      } catch {
+        // fall through to restart
+      }
     }
+    startDaemonDetached();
+    await probe.ensureReady(10000);
+  } finally {
+    // The caller keeps an explicitly supplied client. A readiness-only probe
+    // must release its socket, including when startup fails.
+    if (!client) probe.close();
   }
-  startDaemonDetached();
-  await client.ensureReady(10000);
 }
 
 export class IpcSession {

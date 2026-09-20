@@ -1,5 +1,6 @@
-//! Starting a worker (apps/daemon/worker-spawn.ts): the boot file, the
-//! detached process, and the handshake that proves it is the one we started.
+//! Starting a worker (formerly apps/daemon/worker-spawn.ts, removed in S2): the
+//! boot file, the detached process, and the handshake that proves it is the
+//! one we started.
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -19,7 +20,7 @@ use termbridge_common::procs::process_exists;
 use termbridge_common::wire::Positive;
 
 use crate::config::Config;
-use crate::daemon::{repo_root, BUILD_ID};
+use crate::daemon::BUILD_ID;
 use crate::disk::{discard_worker_boot, read_worker_meta, WorkerMeta};
 use crate::layout;
 use crate::worker_client::WorkerClient;
@@ -68,39 +69,26 @@ pub fn worker_boot(input: &SpawnInput, config: &Config) -> Result<Boot, String> 
     })
 }
 
-/// What runs as the worker: TERMBRIDGE_WORKER_BIN, the native worker built next
-/// to this daemon, or the TypeScript worker under Node.
-pub enum WorkerProgram {
-    Native(PathBuf),
-    Node { node: PathBuf, args: Vec<String> },
-}
-
 fn executable(path: &Path) -> bool {
     std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).map(|c| unsafe { libc::access(c.as_ptr(), libc::X_OK) } == 0).unwrap_or(false)
 }
 
-pub fn worker_program() -> Result<WorkerProgram, String> {
+/// The worker binary: TERMBRIDGE_WORKER_BIN when set, otherwise
+/// `termbridge-worker` next to this daemon. There is no other implementation.
+pub fn worker_program() -> Result<PathBuf, String> {
     if let Some(bin) = std::env::var("TERMBRIDGE_WORKER_BIN").ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) {
         let resolved = termbridge_common::paths::resolve(Path::new(&bin));
         if !executable(&resolved) {
             return Err(format!("TERMBRIDGE_WORKER_BIN is not an executable file: {}", resolved.display()));
         }
-        return Ok(WorkerProgram::Native(resolved));
+        return Ok(resolved);
     }
-    if let Some(sibling) = std::env::current_exe().ok().and_then(|exe| exe.parent().map(|dir| dir.join("termbridge-worker"))) {
-        if executable(&sibling) {
-            return Ok(WorkerProgram::Native(sibling));
-        }
+    let sibling = std::env::current_exe().ok().and_then(|exe| exe.parent().map(|dir| dir.join("termbridge-worker")));
+    match sibling {
+        Some(path) if executable(&path) => Ok(path),
+        Some(path) => Err(format!("worker binary missing: {} is not executable; reinstall with `termbridge install` or set TERMBRIDGE_WORKER_BIN", path.display())),
+        None => Err("worker binary missing: cannot resolve this daemon's own path; set TERMBRIDGE_WORKER_BIN".to_string()),
     }
-    let root = repo_root();
-    let compiled = root.join("dist/apps/worker/main.js");
-    let node = std::env::var_os("TERMBRIDGE_NODE").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("node"));
-    if compiled.exists() {
-        return Ok(WorkerProgram::Node { node, args: vec![compiled.display().to_string()] });
-    }
-    let source = root.join("apps/worker/main.ts");
-    let tsx = root.join("node_modules/tsx/dist/loader.mjs");
-    Ok(WorkerProgram::Node { node, args: vec!["--import".into(), format!("file://{}", tsx.display()), source.display().to_string()] })
 }
 
 pub struct Spawned {
@@ -124,16 +112,9 @@ pub fn spawn_worker(input: &SpawnInput, config: &Config) -> Result<Spawned, Stri
         let mut text = serde_json::to_vec(&boot).map_err(|e| e.to_string())?;
         text.push(b'\n');
         atomic_write(&boot_file, &text, true).map_err(|e| e.to_string())?;
-        let mut command = match &program {
-            WorkerProgram::Native(bin) => tokio::process::Command::new(bin),
-            WorkerProgram::Node { node, args } => {
-                let mut command = tokio::process::Command::new(node);
-                command.args(args);
-                command
-            }
-        };
+        let mut command = tokio::process::Command::new(&program);
         command
-            .current_dir(repo_root())
+            .current_dir(layout::state_root())
             .env("TERMBRIDGE_WORKER_ID", &input.id)
             .env("TERMBRIDGE_GENERATION", input.generation.to_string())
             .env("TERMBRIDGE_WORKER_BOOT", &boot_file)
@@ -255,7 +236,7 @@ pub async fn wait_for_worker(id: &str, timeout_ms: u64, generation: u64, spawned
 
 /// The native worker binary's own build id, for mixed-build detection.
 pub async fn native_worker_build_id() -> Option<String> {
-    let WorkerProgram::Native(bin) = worker_program().ok()? else { return None };
+    let bin = worker_program().ok()?;
     let output = tokio::time::timeout(Duration::from_secs(2), tokio::process::Command::new(bin).arg("--build-id").stdin(Stdio::null()).output()).await.ok()?.ok()?;
     let id = String::from_utf8_lossy(&output.stdout).trim().to_string();
     (output.status.success() && id.len() >= 8 && id.bytes().all(|b| b.is_ascii_hexdigit())).then_some(id)

@@ -3,200 +3,174 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { randomUUID } from "node:crypto";
-import { after, afterEach, test } from "node:test";
+import { after, before, test } from "node:test";
+import { startDaemon, stopDaemon, type DaemonProcess } from "../helpers/daemon-process.js";
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), "tb-report-integration-"));
 process.env.TERMBRIDGE_HOME = home;
-process.env.TERMBRIDGE_DISABLE_NATIVE = "1";
-const { Registry } = await import("../../apps/daemon/registry.js");
-const { SessionManager } = await import("../../apps/daemon/sessions.js");
-const { IpcServer } = await import("../../apps/daemon/ipc.js");
-const { IpcSession } = await import("../../packages/ipc-client/index.js");
+const { joinedOutput } = await import("../helpers/shell.js");
+const { DaemonClient, IpcSession } = await import("../../packages/ipc-client/index.js");
 const { readWorkerMeta } = await import("../../packages/worker-meta/index.js");
 const { processExists } = await import("../../packages/process-control/index.js");
-const { pipeNameForUser } = await import("../../packages/state-paths/index.js");
-const { encodeCursor } = await import("../../packages/protocol/index.js");
-const { applySnapshotRaw, nativeSeq } = await import("../../packages/native-console/index.js");
-const { formatRead } = await import("../../apps/daemon/read-format.js");
-const cleanup: Array<() => Promise<void>> = [];
-afterEach(async () => { while (cleanup.length) await cleanup.pop()!(); });
-after(() => fs.rmSync(home, { recursive: true, force: true }));
+const { decodeCursor } = await import("../../packages/protocol/index.js");
+const { OutputStore } = await import("../helpers/reference/output-store.js");
+const { killHomeWorkers } = await import("../helpers/cleanup.js");
+
+type Row = { id: string; name?: string; status?: string; generation?: number; reachable?: boolean; connectivity?: string; latest_seq?: number };
+type Created = { terminal?: { id: string; generation: number }; reused?: boolean };
+
+let daemon: DaemonProcess;
+const client = new DaemonClient();
+
+before(async () => { daemon = await startDaemon(home); });
+after(async () => {
+  await stopDaemon(daemon);
+  killHomeWorkers();
+  fs.rmSync(home, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
+});
+
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
-async function until(predicate: () => boolean) {
-  const deadline = Date.now() + 5000;
-  while (!predicate() && Date.now() < deadline) await sleep(10);
-  assert.ok(predicate());
+async function until<T>(probe: () => Promise<T | null | undefined | false>, what: string, timeoutMs = 5000): Promise<T> {
+  const deadline = Date.now() + timeoutMs;
+  let last: unknown;
+  while (Date.now() < deadline) {
+    last = await probe();
+    if (last) return last as T;
+    await sleep(100);
+  }
+  assert.fail(`timed out waiting for ${what}; last: ${JSON.stringify(last)}`);
 }
-function harness() {
-  const registry = new Registry(path.join(home, randomUUID() + ".sqlite")), sessions = new SessionManager(registry);
-  cleanup.push(async () => { await sessions.disposeAll(); registry.close(); });
-  return { registry, sessions };
+async function row(id: string): Promise<Row | null> {
+  const listed = await client.request<{ terminals?: Row[] }>("terminal.list", { project_root: home });
+  return (listed.terminals ?? []).find(entry => entry.id === id) ?? null;
+}
+async function attachClients(id: string): Promise<number> {
+  const diagnostics = await client.request<{ terminals?: Array<{ id: string; attach_clients?: number }> }>("terminal.diagnostics", { project_root: home });
+  assert.equal(diagnostics.ok, true, diagnostics.message);
+  return (diagnostics.terminals ?? []).find(entry => entry.id === id)?.attach_clients ?? 0;
+}
+async function create(name: string): Promise<{ id: string; generation: number }> {
+  const created = await client.request<Created>("terminal.create", { name, project_root: home });
+  assert.equal(created.ok, true, created.message);
+  return created.terminal!;
+}
+async function waitForOutput(id: string, marker: string, timeoutMs = 15000): Promise<void> {
+  await until(async () => {
+    const inspected = await client.request<{ recent_output_plain?: string }>("terminal.inspect", { id, project_root: home });
+    return String(inspected.recent_output_plain || "").includes(marker);
+  }, `output ${marker}`, timeoutMs);
 }
 
-test("F01 same-name create preserves a live worker whose ping times out", { skip: process.platform === "win32", timeout: 30000 }, async () => {
-  const { registry, sessions } = harness();
-  const original = await sessions.create({ name: "paused-create", projectRoot: home });
-  assert.equal(original.ok, true);
-  const id = original.terminal!.id, meta = readWorkerMeta(id)!;
-  clearInterval(sessions.workers.heartbeat); sessions.disconnectAll();
+test("F01 same-name create preserves a live worker whose ping times out", { skip: process.platform === "win32", timeout: 120000 }, async () => {
+  const { id } = await create("paused-create");
+  const meta = readWorkerMeta(id)!;
   process.kill(meta.pid, "SIGSTOP");
   try {
-    const repeated = await sessions.create({ name: "paused-create", projectRoot: home });
-    assert.equal(repeated.ok, false); assert.equal(repeated.code, "WORKER_UNREACHABLE");
+    // Three missed heartbeats: the daemon drops the connection but the worker still exists.
+    await until(async () => { const r = await row(id); return r && r.reachable === false; }, "the daemon to lose the paused worker", 30000);
+    const repeated = await client.request<Created>("terminal.create", { name: "paused-create", project_root: home }, 30000);
+    assert.equal(repeated.ok, false, JSON.stringify(repeated));
+    assert.equal(repeated.code, "WORKER_UNREACHABLE");
+    assert.equal(repeated.reused, true);
     assert.equal(processExists(meta.pid), true); assert.equal(processExists(meta.ptyPid!), true);
-    assert.equal(readWorkerMeta(id)!.pid, meta.pid); assert.equal(registry.get(id)!.generation, 1);
+    assert.equal(readWorkerMeta(id)!.pid, meta.pid);
+    const paused = await row(id);
+    assert.equal(paused?.generation, 1); assert.notEqual(paused?.status, "LOST");
   } finally { process.kill(meta.pid, "SIGCONT"); }
-  assert.equal(await sessions.recover(), 1);
+  const recovered = await until(async () => { const r = await row(id); return r && r.reachable === true ? r : null; }, "the paused worker to be re-adopted", 30000);
+  assert.equal(recovered.generation, 1);
+  assert.equal(readWorkerMeta(id)!.pid, meta.pid);
+  await client.request("terminal.stop", { id, generation: 1, force: true, project_root: home });
+  assert.equal((await client.request("terminal.delete", { id, generation: 1, project_root: home })).ok, true);
 });
 
-test("F22 missing or stale delete generations preserve the replacement terminal", async () => {
-  const { registry, sessions } = harness();
-  const first = await sessions.create({ name: "generation-delete", projectRoot: home });
-  const id = first.terminal!.id;
-  assert.equal((await sessions.stop({ id, generation: 1, force: true, projectRoot: home })).ok, true);
-  const second = await sessions.create({ name: "generation-delete", projectRoot: home });
-  assert.equal(second.terminal!.generation, 2);
-  assert.equal((await sessions.delete({ id, generation: 1, projectRoot: home })).code, "GENERATION_MISMATCH");
-  assert.equal((await sessions.delete({ id, generation: NaN, projectRoot: home })).code, "INVALID_ARGUMENT");
-  assert.equal((await sessions.delete({ id, generation: undefined as any, projectRoot: home })).code, "INVALID_ARGUMENT");
-  assert.equal(registry.get(id)!.generation, 2); assert.equal(processExists(readWorkerMeta(id)!.pid), true);
-  assert.equal((await sessions.delete({ id, generation: 2, projectRoot: home, keepLogs: true })).ok, true);
+test("F22 missing or stale delete generations preserve the replacement terminal", { timeout: 60000 }, async () => {
+  const { id } = await create("generation-delete");
+  assert.equal((await client.request("terminal.stop", { id, generation: 1, force: true, project_root: home })).ok, true);
+  await until(async () => (await row(id))?.status === "EXITED", "the first generation to exit", 10000);
+  const second = await client.request<Created>("terminal.create", { name: "generation-delete", project_root: home });
+  assert.equal(second.ok, true, second.message);
+  assert.equal(second.terminal!.id, id); assert.equal(second.terminal!.generation, 2);
+  assert.equal((await client.request("terminal.delete", { id, generation: 1, project_root: home })).code, "GENERATION_MISMATCH");
+  // NaN cannot travel over JSON; a non-numeric string and an omitted generation are the wire-level equivalents.
+  assert.equal((await client.request("terminal.delete", { id, generation: "not-a-number", project_root: home })).code, "INVALID_ARGUMENT");
+  assert.equal((await client.request("terminal.delete", { id, project_root: home })).code, "INVALID_ARGUMENT");
+  const kept = await row(id);
+  assert.equal(kept?.generation, 2); assert.equal(processExists(readWorkerMeta(id)!.pid), true);
+  assert.equal((await client.request("terminal.delete", { id, generation: 2, keep_logs: true, project_root: home })).ok, true);
 });
 
-test("F22 a delayed force-stop ACK cannot target a replacement generation", async () => {
-  const { registry, sessions } = harness();
-  const created = await sessions.create({ name: "stop-generation-race", projectRoot: home });
-  const id = created.terminal!.id, live = sessions.workers.live.get(id) as any, request = live.worker.request.bind(live.worker);
-  let release!: () => void, acknowledged = false;
-  const gate = new Promise<void>(resolve => { release = resolve; });
-  live.worker.request = async (method: string, ...args: unknown[]) => {
-    const result = await request(method, ...args);
-    if (method === "stop") { acknowledged = true; await gate; }
-    return result;
-  };
-  const stopped = sessions.stop({ id, generation: 1, force: true, projectRoot: home });
-  cleanup.push(async () => { release(); await stopped; });
-  await until(() => acknowledged && registry.get(id)?.status === "EXITED");
-  let recreated = false;
-  const replacement = sessions.create({ name: "stop-generation-race", projectRoot: home }).then(result => { recreated = true; return result; });
-  await sleep(50);
-  assert.equal(recreated, false); assert.equal(registry.get(id)?.generation, 1);
-  release(); assert.equal((await stopped).ok, true);
-  const second = await replacement;
-  assert.equal(second.terminal?.generation, 2);
-  assert.equal(processExists(readWorkerMeta(id)!.pid), true);
+test("F17 concurrent attach on one connection keeps a single listener and disconnect leaves none", { timeout: 60000 }, async () => {
+  const { id } = await create("pending-attach");
+  const session = new IpcSession(); await session.connect();
+  try {
+    const one = session.request("terminal.attach", { id, generation: 1, project_root: home }).catch(() => null);
+    const two = session.request("terminal.attach", { id, generation: 1, project_root: home }).catch(() => null);
+    await Promise.all([one, two]);
+    // Attach is per connection: the second attach replaces the first.
+    await until(async () => (await attachClients(id)) === 1, "one attach listener", 10000);
+    session.close();
+    await until(async () => (await attachClients(id)) === 0, "no attach listeners after disconnect", 10000);
+    await sleep(300); assert.equal(await attachClients(id), 0);
+  } finally { session.close(); }
+  await client.request("terminal.stop", { id, generation: 1, force: true, project_root: home });
+  assert.equal((await client.request("terminal.delete", { id, generation: 1, project_root: home })).ok, true);
 });
 
-test("F17 disconnect during inspect and concurrent attach leave no listeners", async () => {
-  const { registry, sessions } = harness();
-  const created = await sessions.create({ name: "pending-attach", projectRoot: home });
-  const id = created.terminal!.id, live = sessions.workers.live.get(id) as any;
-  const original = live.worker.request.bind(live.worker);
-  let release!: () => void;
-  const gate = new Promise<void>(resolve => { release = resolve; });
-  live.worker.request = async (method: string, ...args: unknown[]) => { if (method === "inspect") await gate; return original(method, ...args); };
-  const ipc = new IpcServer(registry, sessions); await ipc.listen(pipeNameForUser());
-  const client = new IpcSession(); await client.connect();
-  cleanup.push(async () => { release(); client.close(); await ipc.close(); });
-  const one = client.request("terminal.attach", { id, generation: 1, project_root: home }).catch(() => null);
-  const two = client.request("terminal.attach", { id, generation: 1, project_root: home }).catch(() => null);
-  // The attach count is the terminal's listener set.
-  const attached = () => (sessions as any).attachListeners.get(id)?.size ?? 0;
-  await until(() => attached() === 1);
-  client.close();
-  await until(() => attached() === 0);
-  release(); await Promise.all([one, two]);
-  await sleep(30); assert.equal(attached(), 0);
-});
-
-test("F05 shutdown waits for the worker to drain and confirms exit before removing metadata", async () => {
-  const { registry, sessions } = harness();
-  const created = await sessions.create({ name: "shutdown-drain", projectRoot: home });
-  const id = created.terminal!.id, meta = readWorkerMeta(id)!;
-  const live = sessions.workers.live.get(id) as any, request = live.worker.request.bind(live.worker);
-  const { joinedOutput } = await import("../helpers/shell.js");
-  const { OutputStore } = await import("../../packages/output-store/index.js");
-  // The client sees acceptance immediately; finalization deliberately starts later.
-  live.worker.request = async (method: string, ...args: unknown[]) => {
-    if (method !== "shutdown") return request(method, ...args);
-    await request("send", { text: joinedOutput("shutdown-tail-", "saved"), submit: true });
-    setTimeout(() => { void request("shutdown", {}).catch(() => {}); }, 200);
-    return { ok: true };
-  };
-  const started = Date.now();
-  const result = await sessions.delete({ id, generation: 1, projectRoot: home, keepLogs: true });
-  assert.equal(result.ok, true); assert.ok(Date.now() - started >= 200);
+test("F05 shutdown waits for the worker to drain and confirms exit before removing metadata", { timeout: 60000 }, async () => {
+  const { id } = await create("shutdown-drain");
+  const meta = readWorkerMeta(id)!;
+  await client.request("terminal.send", { id, generation: 1, text: joinedOutput("drain-", "ready"), submit: true, project_root: home });
+  await waitForOutput(id, "drain-ready");
+  // The tail is submitted and the delete follows immediately: the worker must
+  // drain it into the journal before it confirms its own exit.
+  const sent = await client.request("terminal.send", { id, generation: 1, text: joinedOutput("shutdown-tail-", "saved"), submit: true, project_root: home });
+  assert.equal(sent.ok, true, sent.message);
+  const result = await client.request<{ shutdown_forced?: boolean; output_complete?: boolean | null }>("terminal.delete", { id, generation: 1, keep_logs: true, project_root: home });
+  assert.equal(result.ok, true, result.message);
   assert.equal(result.shutdown_forced, false); assert.equal(result.output_complete, true);
   assert.equal(processExists(meta.pid), false); assert.equal(readWorkerMeta(id), null);
-  assert.equal(registry.get(id)?.status, "DELETED");
-  const store = new OutputStore({ terminalId: id, generation: 1, writable: false, hydrate: false });
+  const history = await client.request<{ deleted?: boolean }>("terminal.history", { id, project_root: home });
+  assert.equal(history.ok, true, history.message); assert.equal(history.deleted, true);
+  assert.equal(await row(id), null);
+  const store = OutputStore.open(id, 1);
+  assert.ok(store, "retained logs must stay readable");
   try {
     const read = store.read({ fromSeq: 1, maxBytes: 64 * 1024, maxLines: 1000 });
     assert.match(read.events.map(event => event.bytes.toString("utf8")).join(""), /shutdown-tail-saved/);
   } finally { store.close(); }
 });
 
-test("F18 native snapshot reads respect bytes and lines and continue without losing Unicode", async () => {
-  const { sessions } = harness();
-  const native = applySnapshotRaw(JSON.stringify([{ pid: 77777, cwd: home, rows: 2, buffer: ["你好🙂".repeat(200), "second line"] }]))[0]!;
-  const seq = nativeSeq(native);
-  let from = seq === 1 ? 2 : 1, offset = 0, result = "";
-  for (let page = 0; page < 100; page++) {
-    const read = sessions.native.readTerminal(native, "plain", from, offset, 31, 1) as any;
-    assert.equal(read.ok, true, read.message); assert.ok(Buffer.byteLength(read.content) <= 31);
-    assert.doesNotMatch(read.content, /\uFFFD/); result += read.content;
-    const cursor = read.next_cursor.split(":"); from = Number(cursor[3]); offset = Number(cursor[4] ?? 0);
-    if (!offset) break;
+test("F18 serialized event pages honor the content budget and resume within a record", { timeout: 60000 }, async () => {
+  const { id } = await create("event-budget");
+  const unit = "你🙂\"\\";
+  const repeat = 300;
+  // Build the payload in the shell and emit it in one write so a single
+  // journal record spans several pages (single quotes keep " and \ literal).
+  const command = `s='${unit}'; out=''; for i in $(seq 1 ${repeat}); do out="$out$s"; done; printf '%s\\n' "$out"; ${joinedOutput("budget-", "done")}`;
+  const sent = await client.request("terminal.send", { id, generation: 1, text: command, submit: true, project_root: home });
+  assert.equal(sent.ok, true, sent.message);
+  await waitForOutput(id, "budget-done");
+  const reference = await client.request<{ content?: string; truncated?: boolean }>("terminal.read", { cursor: `tb1:${id}:1:1`, format: "events", max_bytes: 1048576, max_lines: 100000, project_root: home });
+  assert.equal(reference.ok, true, reference.message);
+  assert.equal(reference.truncated, false);
+  const expected = (JSON.parse(reference.content!) as Array<{ text: string }>).map(event => event.text).join("");
+  assert.ok(expected.includes(unit.repeat(repeat)), "the multi-byte payload must be in the journal");
+  const maxBytes = 101;
+  let cursor = `tb1:${id}:1:1`, reconstructed = "", pages = 0;
+  for (; pages < 100000; pages++) {
+    const page = await client.request<{ content?: string; next_cursor?: string; truncated?: boolean }>("terminal.read", { cursor, format: "events", max_bytes: maxBytes, max_lines: 100, project_root: home });
+    assert.equal(page.ok, true, page.message);
+    assert.ok(Buffer.byteLength(page.content!) <= maxBytes, `page ${pages} is ${Buffer.byteLength(page.content!)} bytes`);
+    reconstructed += (JSON.parse(page.content!) as Array<{ text: string }>).map(event => event.text).join("");
+    assert.ok(decodeCursor(page.next_cursor!), `next_cursor ${page.next_cursor} must decode`);
+    cursor = page.next_cursor!;
+    if (!page.truncated) break;
   }
-  assert.equal(result, native.screen_text.trimEnd());
-  const oldCursor = encodeCursor({ terminalId: native.id, generation: 1, nextSeq: seq + 1, byteOffset: 1 });
-  assert.ok(oldCursor);
-  assert.equal(sessions.native.readTerminal(native, "plain", seq + 1, 1, 31, 1).code, "OUTPUT_GAP");
-});
-
-test("F18 serialized event pages honor the content budget and resume within a record", async () => {
-  const { sessions } = harness();
-  const { OutputStore } = await import("../../packages/output-store/index.js");
-  const { decodeCursor } = await import("../../packages/protocol/index.js");
-  const store = new OutputStore({ terminalId: randomUUID(), generation: 1 });
-  const expected = "你🙂\n\"\\".repeat(1000);
-  await store.appendAsync(Buffer.from(expected));
-  let fromSeq = 1, fromOffset = 0, reconstructed = "";
-  try {
-    for (let page = 0; page < 1000; page++) {
-      const limits = { maxBytes: 101, maxLines: 100, fromSeq, fromOffset };
-      const result = formatRead({ id: "event-budget", generation: 1 }, "events", store.read(limits), limits) as any;
-      assert.equal(result.ok, true, result.message);
-      assert.ok(Buffer.byteLength(result.content) <= limits.maxBytes);
-      reconstructed += JSON.parse(result.content).map((event: any) => event.text).join("");
-      const next = decodeCursor(result.next_cursor)!; fromSeq = next.nextSeq; fromOffset = next.byteOffset ?? 0;
-      if (!result.truncated) break;
-    }
-    assert.equal(reconstructed, expected);
-    const limits = { maxBytes: 1, maxLines: 100, fromSeq: 1, fromOffset: 0 };
-    const tiny = formatRead({ id: "event-budget", generation: 1 }, "events", store.read(limits), limits) as any;
-    assert.equal(tiny.code, "READ_LIMIT_TOO_SMALL");
-  } finally { await store.closeAsync(); }
-});
-
-test("F12 a unique cwd transcript remains a candidate and never replaces native output", async () => {
-  const { sessions } = harness();
-  const previous = process.env.KIMI_CODE_HOME;
-  const kimi = path.join(home, "kimi-candidate"), session = path.join(kimi, "sessions", "wd_fixture", "session_unique");
-  fs.mkdirSync(path.join(session, "agents", "main"), { recursive: true });
-  fs.writeFileSync(path.join(session, "state.json"), JSON.stringify({ id: "session_unique", cwd: home, title: "candidate" }));
-  fs.writeFileSync(path.join(session, "agents", "main", "wire.jsonl"), JSON.stringify({ type: "turn.prompt", origin: { kind: "user" }, input: [{ type: "text", text: "UNVERIFIED_CONVERSATION" }] }));
-  process.env.KIMI_CODE_HOME = kimi;
-  try {
-    const native = applySnapshotRaw(JSON.stringify([{ pid: 77778, cwd: home, childName: "kimi.exe", buffer: ["ACTUAL_CONSOLE"] }]))[0]!;
-    native.name = "kimi";
-    const inspected = sessions.native.inspectTerminal(native, home) as any;
-    assert.equal(inspected.transcript, null);
-    assert.equal(inspected.transcript_candidate?.association, "unverified_cwd_match");
-    assert.match(inspected.recent_output, /ACTUAL_CONSOLE/);
-    assert.doesNotMatch(inspected.recent_output, /UNVERIFIED_CONVERSATION/);
-  } finally {
-    if (previous === undefined) delete process.env.KIMI_CODE_HOME; else process.env.KIMI_CODE_HOME = previous;
-  }
+  assert.ok(pages > 1, "the payload must span several pages");
+  assert.equal(reconstructed, expected);
+  const tiny = await client.request<{ required_bytes?: number }>("terminal.read", { cursor: `tb1:${id}:1:1`, format: "events", max_bytes: 1, max_lines: 100, project_root: home });
+  assert.equal(tiny.ok, false); assert.equal(tiny.code, "READ_LIMIT_TOO_SMALL");
+  await client.request("terminal.stop", { id, generation: 1, force: true, project_root: home });
+  assert.equal((await client.request("terminal.delete", { id, generation: 1, project_root: home })).ok, true);
 });

@@ -12,7 +12,6 @@ use termbridge_common::paths::resolve;
 pub struct NormalizedPath {
     pub display: String,
     pub key: String,
-    #[allow(dead_code)]
     pub exists: bool,
 }
 

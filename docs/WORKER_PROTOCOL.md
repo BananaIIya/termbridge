@@ -1,16 +1,15 @@
 # Daemon ↔ Worker 协议
 
-一个契约，两个实现：TypeScript worker（`apps/worker/main.ts`，Windows 和默认 macOS 路径）与 Rust worker（`native/worker`，macOS，`TERMBRIDGE_WORKER_BIN` 选择；Rust daemon 默认用它）。daemon 一侧同样有两个实现：`apps/daemon`（TypeScript）与 `native/daemon`（Rust），两者对 worker 的行为相同。
+契约用 TypeScript（zod）写成，实现只有一套：Rust worker（`native/worker`）与 Rust daemon（`native/daemon`）。TypeScript daemon/worker 在 S2 删除（最后版本在 tag `pre-s2`）；schema 留下来是因为它仍是可执行的规格——契约测试拿它校验 Rust 进程在 socket 和磁盘上的每一个字节。
 
 | 角色 | 位置 |
 |---|---|
 | 事实来源（zod schema） | `packages/worker-protocol/index.ts` |
 | 版本与上限常量 | `packages/protocol/constants.ts`（Rust 由 `build.rs` 生成 `contract.rs`，缺一个就编译失败） |
-| daemon 侧：校验每个回复和通知 | `apps/daemon/worker-client.ts`（`call()` / `notify()` / `onNotification`） |
-| TS worker：按 schema 校验入参 | `apps/worker/main.ts`（`checkedParams`） |
+| 测试侧 daemon 替身：校验每个回复和通知 | `tests/helpers/worker-client.ts`（`call()` / `notify()` / `onNotification`），`tests/helpers/worker-process.ts` 负责起进程 |
 | Rust 镜像 | `native/worker/src/wire.rs`（方法、通知）；`native/common/src/wire.rs`（`Run` 等落盘结构）、`boot.rs`（boot 文件）、`store.rs`（日志段与 index），worker 和 Rust daemon 共用 |
-| Rust daemon 侧 | `native/daemon/src/worker_client.rs`、`supervisor.rs`、`spawn.rs`（`TERMBRIDGE_DAEMON_BIN` 选择，见 [native/daemon/README.md](../native/daemon/README.md)） |
-| 守门测试 | `tests/integration/worker-contract.test.ts`：两个实现都跑，结果按 **strict** schema 校验，落盘文件用 daemon 自己的读取代码读回 |
+| Rust daemon 侧 | `native/daemon/src/worker_client.rs`、`supervisor.rs`、`spawn.rs`（`TERMBRIDGE_WORKER_BIN` 或 daemon 同目录的 `termbridge-worker`，见 [native/daemon/README.md](../native/daemon/README.md)） |
+| 守门测试 | `tests/integration/worker-contract.test.ts`：结果按 **strict** schema 校验，落盘文件用 `tests/helpers/reference/`（原 TS daemon 读取代码的只读副本）读回 |
 
 daemon 用宽松（loose）schema，未知字段透传；契约测试用严格（strict）schema，任何没写进 schema 的字段都会让测试失败。
 
@@ -30,7 +29,7 @@ worker **不从 `TERMBRIDGE_HOME` 推导任何路径，也不读 `config.json`**
 | `paths.socket` / `token_file` / `diagnostics_file` / `workers_dir` / `meta_file` / `log_dir` / `exit_file` / `checkpoint_file` / `run_dir` | worker 读写的每一个位置 |
 | `config.*` | 见 §6 |
 
-两个 worker 都只使用 boot 里给出的路径。TS worker 启动时把状态根和诊断文件钉在 boot 的值上（`pinStateRoot`、`pinDiagnosticsFile`），此后私有目录防护等仍然参考状态根的辅助函数也与 daemon 一致。
+worker 只使用 boot 里给出的路径：启动时把状态根和诊断文件钉在 boot 的值上（`native/worker/src/boot.rs`），此后私有目录防护等仍然参考状态根的辅助函数也与 daemon 一致。
 
 worker 仍然读取的环境变量：`TERMBRIDGE_WORKER_BOOT`、`TERMBRIDGE_WORKER_ID` / `TERMBRIDGE_GENERATION`（只用于进程识别和测试清理）、`TERMBRIDGE_SHELL` / `TERMBRIDGE_ZDOTDIR`（选择 shell）、`TERMBRIDGE_WORKER_ORPHAN_MS`、`TERMBRIDGE_DIAGNOSTICS=off`，以及测试开关 `TERMBRIDGE_TEST_FAIL_JOURNAL_OPEN`。`TERMBRIDGE_WORKER_BOOT` 不会传给 shell。
 
@@ -46,18 +45,18 @@ worker 仍然读取的环境变量：`TERMBRIDGE_WORKER_BOOT`、`TERMBRIDGE_WORK
 | `-32602` | 参数不合规。**不做类型转换**：数字字段传字符串、正整数字段传 0、params 不是对象，都会返回这个错误 |
 | `-32603` | 处理失败。`data.code` 为 `RESOURCE_EXHAUSTED`（EMFILE/ENOSPC/ENOMEM 等）或 `INVALID_ARGUMENT` |
 
-`send`、`run`、`search` 结果里的 `code` 以及错误的 `data.code` 取自 `WORKER_RESULT_CODES`（`OK`、`INVALID_ARGUMENT`、`TERMINAL_EXITED`、`RUN_BUSY`、`RUN_NOT_READY`、`INPUT_UNCONFIRMED`、`RESOURCE_EXHAUSTED`、`SEARCH_FAILED`）。strict schema 把两个 worker 限制在这个集合里；daemon 的 loose schema 接受任意字符串，并用 `reasonCodeOr` 把不认识的值归为调用方给定的默认码。
+`send`、`run`、`search` 结果里的 `code` 以及错误的 `data.code` 取自 `WORKER_RESULT_CODES`（`OK`、`INVALID_ARGUMENT`、`TERMINAL_EXITED`、`RUN_BUSY`、`RUN_NOT_READY`、`INPUT_UNCONFIRMED`、`RESOURCE_EXHAUSTED`、`SEARCH_FAILED`）。strict schema 把 worker 限制在这个集合里；daemon 的 loose schema 接受任意字符串，并用 `reasonCodeOr` 把不认识的值归为调用方给定的默认码。
 | `-32001` | 认证失败 |
 
 ## 3. 版本、能力与构建
 
-- `WORKER_PROTOCOL_VERSION = 2`。`ping` 返回 `protocol_version`、`worker_impl`（`node` / `rust`）、`worker_build_id`、`capabilities`。
+- `WORKER_PROTOCOL_VERSION = 2`。`ping` 返回 `protocol_version`、`worker_impl`（当前恒为 `rust`）、`worker_build_id`、`capabilities`。
 - `ping` 里没有 `protocol_version` 的 worker 视为版本 1，通常是升级前就在运行的 worker。daemon 仍然接管它，只是不向它推送 `config.update`（它自己读 `config.json`）。
 - 版本超出 daemon 支持的范围（`MIN_WORKER_PROTOCOL_VERSION..WORKER_PROTOCOL_VERSION`）时，接管会以 `WorkerProtocolVersionError` 拒绝；新拉起的 worker 直接判定启动失败，错误里附上 worker 日志。
 - **兼容规则**：只新增可选字段时不升版本；改名、删除字段、改类型或改变方法语义，都必须升版本。
 - 构建标识有两个：
-  - `runtime.build_id`：worker 所属的 TermBridge 构建。TS worker 报自己的，Rust worker 报拉起它的 daemon 的。
-  - `runtime.worker_build_id`：可执行文件自身的构建。TS worker 与 `build_id` 相同；Rust worker 是 `build.rs` 算出的源码哈希，可以用 `termbridge-worker --build-id` 查看。
+  - `runtime.build_id`：拉起 worker 的 daemon 的构建（来自 boot 文件）。
+  - `runtime.worker_build_id`：可执行文件自身的构建，`build.rs` 算出的源码哈希，可以用 `termbridge-worker --build-id` 查看。两者不同即 daemon 的 `terminal.diagnostics` 报 `mixed_build`。
   - 诊断里的 `mixed_builds` 两个都比较，所以只重新编译了 Rust 二进制时，已经在跑的旧 worker 也会被标记出来。
 
 ## 4. 方法
@@ -101,7 +100,7 @@ daemon 丢弃不合规的通知并记录诊断 `worker_protocol`，丢弃不会�
 
 ## 7. 落盘格式
 
-daemon 用下列代码读这些文件，全部经 `WorkerSchemas.disk.*` 校验，不合规的文件当作不存在：`packages/worker-meta`、`packages/output-store`（日志）、`packages/output-store/exit.ts`、`packages/screen-model/checkpoint.ts`、`packages/command-runs`。
+daemon 读这些文件的代码在 `native/common/src/store.rs`（日志）、`native/daemon/src/disk.rs`（exit、checkpoint）、`native/common/src/runs.rs`（run 记录）；`packages/worker-meta`（meta 文件）与 `packages/command-runs` 仍被 CLI 使用。测试用 `tests/helpers/reference/` 里的只读 TS 读取器（原 daemon 代码）交叉校验，不合规的文件当作不存在。
 
 这些目录归 worker 所有，daemon 对它们只读：index 落后于 segment 文件时只在内存中修复，不写回。唯一的例外是 retention 清理，它只处理没有存活 worker 的目录。
 
@@ -116,15 +115,15 @@ daemon 用下列代码读这些文件，全部经 `WorkerSchemas.disk.*` 校验�
 
 ## 8. 允许的实现差异
 
-两个实现在契约内仍有已知差异（正则引擎、会话清理范围等），见 [native/worker/README.md](../native/worker/README.md#known-differences)。每一项差异都由测试钉住：契约测试对正则按实现分别断言文档化的行为；其他依赖差异的测试用 `tests/helpers/worker-impl.ts` 的 `onlyWorker()` 显式按实现跳过，并写明原因。
+与已删除的 TS worker 相比的已知差异（正则引擎、会话清理范围等）记录在 [native/worker/README.md](../native/worker/README.md#known-differences)，用于解释 golden / 历史文档里的行为；契约测试断言的是 Rust 的文档化行为。
 
 以下曾经的差异已经消除，并由契约测试守住：长行搜索按 UTF-16 单元切窗、snippet 不切断代理对（与 daemon 的磁盘搜索逐条一致）；屏幕历史上限两边都是 `MAX_SCREEN_HISTORY_LINES`（2000，`resolveWorkerConfig` 统一下发）；`wait_for_screen` 在两边都保证屏幕已追上落盘输出；`soft_stop.child_states` 两边都是 `"<pgid> <状态字母>"`。
 
 ## 9. 修改协议
 
 1. 改 `packages/worker-protocol/index.ts`，按 §3 的兼容规则判断是否升级 `WORKER_PROTOCOL_VERSION`。
-2. 两个 worker 同步实现，Rust 侧改 `wire.rs` / `boot.rs`。
+2. Rust worker 改 `wire.rs` / `boot.rs`。
 3. daemon 侧如果依赖新字段或新方法，在低版本或缺少对应能力的 worker 上要有降级路径。
-4. 在 `tests/integration/worker-contract.test.ts` 里覆盖新字段或新方法。先 `npm run build:worker`，这个文件会同时跑两个实现；`npm run test:integration:both` 会先编译 Rust，再让整套集成测试各跑一遍。
+4. 在 `tests/integration/worker-contract.test.ts` 里覆盖新字段或新方法；`npm run test:integration` 会先编译 Rust 再跑整套集成测试。
    新增或修改常量只改 `packages/protocol/constants.ts`，Rust 侧重新编译即可。
 5. 更新本文档。

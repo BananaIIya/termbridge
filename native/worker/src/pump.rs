@@ -1,4 +1,4 @@
-//! Bounded journal pump (apps/worker/output-pump.ts). PTY text is queued in
+//! Bounded journal pump (formerly apps/worker/output-pump.ts, removed in S2). PTY text is queued in
 //! UTF-8-safe chunks, drained into the store, and the producer is paused while
 //! storage cannot keep up. The worker owns the store, so draining lives there;
 //! this type only holds the queue and the retry/backoff state.
@@ -231,5 +231,207 @@ mod tests {
         pump.committed(retry_len);
         assert_eq!(pump.pending_bytes(), 0);
         assert!(pump.next_batch().is_none());
+    }
+
+    /// Persist everything the pump holds, as the worker's drain loop does once
+    /// storage accepts every batch. Returns the records and how often the
+    /// producer was told to resume.
+    fn drain_all(pump: &mut Pump) -> (Vec<Vec<u8>>, usize) {
+        let mut records = Vec::new();
+        let mut resumes = 0;
+        while let Some(batch) = pump.next_batch().map(<[u8]>::to_vec) {
+            let len = batch.len();
+            records.push(batch);
+            if pump.committed(len) {
+                resumes += 1;
+            }
+        }
+        (records, resumes)
+    }
+
+    fn concat(records: &[Vec<u8>]) -> String {
+        String::from_utf8(records.concat()).expect("every record decodes on its own, so their concatenation does too")
+    }
+
+    #[test]
+    fn small_chunks_coalesce_while_preserving_unicode_and_order() {
+        let mut pump = Pump::new();
+        let text = format!("中文🙂{}", "x".repeat(90));
+        for _ in 0..10_000 {
+            pump.push(&text);
+        }
+        let (records, _) = drain_all(&mut pump);
+        assert_eq!(concat(&records), text.repeat(10_000));
+        assert!(records.len() < 70, "expected coalescing, got {} records", records.len());
+        assert!(records.iter().all(|record| record.len() <= CHUNK_BYTES && std::str::from_utf8(record).is_ok()));
+        assert_eq!(pump.pending_bytes(), 0);
+    }
+
+    #[test]
+    fn small_output_flushes_quickly_and_coalesces_only_when_sustained() {
+        let mut pump = Pump::new();
+        assert!(matches!(pump.push("a"), (false, PushAction::Schedule(QUICK_FLUSH_MS))));
+        for _ in 0..4 {
+            let len = pump.next_batch().unwrap().len();
+            pump.committed(len);
+            pump.push("b");
+        }
+        assert!(matches!(pump.push("c"), (false, PushAction::Schedule(COALESCE_MS))), "four back-to-back records switch to the coalescing window");
+        let big = "x".repeat(CHUNK_BYTES);
+        assert!(matches!(pump.push(&big), (false, PushAction::FlushNow)));
+        pump.closed = true;
+        assert!(matches!(pump.push("ignored"), (false, PushAction::None)));
+        assert!(matches!(Pump::new().push(""), (false, PushAction::None)));
+    }
+
+    #[test]
+    fn failed_coalesced_batch_stays_ahead_of_newly_arriving_output() {
+        let mut pump = Pump::new();
+        let mut attempts: Vec<String> = Vec::new();
+        let mut output = String::new();
+        pump.push("first");
+        pump.push("第二");
+        let first = pump.next_batch().unwrap().to_vec();
+        attempts.push(String::from_utf8(first).unwrap());
+        pump.failed("ENOSPC".into());
+        pump.push("third");
+        while let Some(batch) = pump.next_batch().map(<[u8]>::to_vec) {
+            let text = String::from_utf8(batch).unwrap();
+            attempts.push(text.clone());
+            output.push_str(&text);
+            pump.committed(text.len());
+        }
+        assert_eq!(attempts, ["first第二", "first第二", "third"]);
+        assert_eq!(output, "first第二third");
+    }
+
+    #[test]
+    fn failed_persistence_waits_for_backoff_and_retries_the_same_bytes_once() {
+        let mut pump = Pump::new();
+        pump.push("中文 retained");
+        let batch = pump.next_batch().unwrap().to_vec();
+        let failed_at = mono_ms();
+        assert_eq!(pump.failed("ENOSPC".into()), 250);
+        assert!(pump.degraded());
+        assert_eq!(pump.last_error(), Some("ENOSPC"));
+        for _ in 0..20 {
+            assert!(!pump.may_flush(false), "a regular flush sits out the backoff");
+        }
+        assert_eq!(pump.pending_bytes(), "中文 retained".len());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !pump.may_flush(false) {
+            assert!(std::time::Instant::now() < deadline, "backoff never expired");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(mono_ms() - failed_at >= 240, "retried before the backoff elapsed");
+        let retry = pump.next_batch().unwrap().to_vec();
+        assert_eq!(retry, batch);
+        pump.committed(retry.len());
+        assert!(pump.next_batch().is_none(), "the bytes are persisted exactly once");
+        assert_eq!(pump.pending_bytes(), 0);
+        assert!(!pump.degraded());
+        assert_eq!(pump.last_error(), None);
+    }
+
+    #[test]
+    fn slow_disk_pauses_producer_bounds_records_and_resumes_without_losing_utf8() {
+        let mut pump = Pump::new();
+        let text = "你好🙂".repeat(3000);
+        let mut expected = String::new();
+        let mut paused = false;
+        while !paused {
+            expected.push_str(&text);
+            let (pause, _) = pump.push(&text);
+            paused = pause;
+        }
+        assert!(pump.paused);
+        assert!(pump.pending_bytes() < HIGH_WATER_BYTES + 30_000);
+        let (records, resumes) = drain_all(&mut pump);
+        assert!(records.iter().all(|record| record.len() <= CHUNK_BYTES));
+        assert_eq!(concat(&records), expected);
+        assert_eq!(pump.pending_bytes(), 0);
+        assert_eq!(resumes, 1);
+        assert!(!pump.paused);
+    }
+
+    #[test]
+    fn persistent_storage_failure_keeps_backpressure_until_recovery() {
+        let mut pump = Pump::new();
+        pump.push("small-first");
+        assert_eq!(pump.next_batch().unwrap(), b"small-first");
+        pump.failed("ENOSPC".into());
+        let mut expected = String::from("small-first");
+        let chunk = "中文🙂".repeat(1000);
+        let mut paused = false;
+        while !paused {
+            expected.push_str(&chunk);
+            let (pause, _) = pump.push(&chunk);
+            paused = pause;
+        }
+        let pending = pump.pending_bytes();
+        assert!(pending < HIGH_WATER_BYTES + 10_000);
+        assert!(!pump.may_flush(false), "storage is still unavailable");
+        assert!(pump.paused);
+        assert_eq!(pump.pending_bytes(), pending, "nothing moves while the store is down");
+        // Recovery: the scheduled retry fires and the store accepts writes again.
+        pump.clear_retry();
+        assert!(pump.may_flush(false));
+        let (records, resumes) = drain_all(&mut pump);
+        assert!(!pump.paused);
+        assert_eq!(resumes, 1);
+        assert_eq!(pump.pending_bytes(), 0);
+        assert_eq!(concat(&records), expected);
+    }
+
+    #[test]
+    fn forced_flush_skips_backoff_instead_of_sitting_on_it() {
+        let mut pump = Pump::new();
+        pump.push("keep-me");
+        let len = pump.next_batch().unwrap().len();
+        pump.failed("ENOSPC".into());
+        assert!(pump.pending_bytes() > 0);
+        assert!(!pump.may_flush(false));
+        assert!(pump.may_flush(true), "a forced flush ignores the backoff");
+        assert!(!pump.degraded());
+        assert_eq!(pump.failed("ENOSPC".into()), 500, "the delay keeps growing while the store fails");
+        assert!(!pump.may_flush(false));
+        // The exit path clears the backoff and shortens further retries.
+        pump.reset_for_exit();
+        assert!(pump.may_flush(false));
+        assert!(!pump.degraded());
+        assert_eq!(pump.failed("ENOSPC".into()), 20);
+        pump.closed = true;
+        assert!(!pump.may_flush(false));
+        assert!(pump.may_flush(true), "a closed pump still drains when forced");
+        assert_eq!(pump.next_batch().unwrap().len(), len);
+        pump.committed(len);
+        assert_eq!(pump.pending_bytes(), 0);
+    }
+
+    #[test]
+    fn backoff_doubles_up_to_a_cap_and_resets_after_a_commit() {
+        let mut pump = Pump::new();
+        pump.push("x");
+        let len = pump.next_batch().unwrap().len();
+        let delays: Vec<u64> = (0..7).map(|_| pump.failed("ENOSPC".into())).collect();
+        assert_eq!(delays, [250, 500, 1000, 2000, 4000, 5000, 5000]);
+        pump.committed(len);
+        pump.push("y");
+        pump.next_batch();
+        assert_eq!(pump.failed("ENOSPC".into()), 250);
+    }
+
+    #[test]
+    fn unpausable_output_has_a_hard_byte_cap_and_reports_every_discarded_byte() {
+        let mut pump = Pump::new();
+        let text = "中文🙂".repeat(1_000_000);
+        pump.push(&text);
+        assert!(pump.pending_bytes() <= MAX_PENDING_BYTES);
+        assert_eq!(pump.pending_bytes() as u64 + pump.dropped_bytes(), text.len() as u64);
+        assert!(pump.dropped_bytes() > 0);
+        let (records, _) = drain_all(&mut pump);
+        let result = concat(&records);
+        assert!(text.starts_with(&result));
+        assert_eq!(result.len(), text.len() - pump.dropped_bytes() as usize);
     }
 }

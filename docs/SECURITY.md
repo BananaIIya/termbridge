@@ -1,7 +1,7 @@
 # TermBridge security
 
 - The daemon runs as the current user and does not request administrator rights.
-- Named pipe / socket access is limited to the current user and requires the install token. Each worker has its own pipe and uses the same install token.
+- Unix socket access is limited to the current user and requires the install token. Each worker has its own socket and uses the same install token.
 - The optional status page binds `127.0.0.1` and is read-only.
 - TermBridge terminals run **outside** the Codex command sandbox. Treat them as a trusted, explicit persistence surface.
 - Read tools are marked read-only. `terminal_stop` and `terminal_delete` are destructive.
@@ -11,10 +11,10 @@
 - TermBridge talks to Codex through `codex app-server` stdio or `codex app-server proxy`. It does not open an unauthenticated non-loopback WebSocket and does not parse `~/.codex` session databases.
 - Audit events store action metadata and a digest of input, not the raw command text.
 - `termbridge install` locks the state directory, token, and database to the current user.
-- `termbridge uninstall` removes the macOS LaunchAgent / Windows logon task and MCP config. `--purge` deletes local state.
+- `termbridge uninstall` removes the macOS LaunchAgent and MCP config. `--purge` deletes local state.
 
 - On macOS, socket directories are owned by the current uid with mode 0700; sockets and tokens use 0600. Project paths preserve case and resolve existing symlink parents. Destructive process operations verify PID start time using macOS ps before signalling.
-- Native Codex screen capture is a Windows-only feature. macOS uses TermBridge-owned PTYs; claim creates a nested shell and imports no earlier output.
+- Native Codex screen capture is not available. macOS uses TermBridge-owned PTYs; claim creates a nested shell and imports no earlier output.
 
 - Native terminal project scope requires a known cwd inside the requested project. Screen text and launch-command text do not authorize access. Transcript lookup additionally requires a trusted project root and an exact session cwd match.
 - Codex thread scope requires a known cwd equal to or below the project root. An explicit thread ID does not bypass this check; ancestor workspaces and sibling worktrees are outside scope. Automatic native transcript lookup returns no match when multiple sessions share the cwd. A unique cwd match is exposed only as unverified candidate metadata; its conversation body does not replace native output or participate in native search.

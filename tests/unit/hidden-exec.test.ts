@@ -3,7 +3,7 @@ import { test } from "node:test";
 
 import { independenceReport, processAncestry } from "../../packages/process-control/ancestry.js";
 import { execFileHidden, execFileHiddenAsync } from "../../packages/platform/index.js";
-import { processStartTime, resolvePowerShell } from "../../packages/terminal-core/index.js";
+import { processStartTime } from "../../packages/process-control/index.js";
 
 test("execFileHidden can run a console app without inheriting a visible window", () => {
   if (process.platform !== "win32") return;
@@ -24,13 +24,6 @@ test("process ancestry is collected in one pass and includes the queried pid", a
   const report = await independenceReport(process.pid);
   assert.equal(report.ancestry[0]?.pid, process.pid);
   assert.equal(typeof report.independent, "boolean");
-});
-
-test("resolvePowerShell finds a real executable without calling where.exe", () => {
-  if (process.platform !== "win32") return;
-  const launch = resolvePowerShell();
-  assert.match(launch.executable, /powershell|pwsh/i);
-  assert.equal(launch.encoding, "utf-8");
 });
 
 test("processStartTime returns a unix ms timestamp for the current process", () => {

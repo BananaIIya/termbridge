@@ -1,4 +1,4 @@
-//! The terminals registry (apps/daemon/registry.ts): the same SQLite file,
+//! The terminals registry (formerly apps/daemon/registry.ts, removed in S2): the same SQLite file,
 //! schema version 3 and migrations as the TypeScript daemon, so either daemon
 //! can open what the other wrote.
 
@@ -608,6 +608,146 @@ mod tests {
         let generations = registry.columns("terminal_generations").unwrap();
         assert!(!generations.iter().any(|name| name == "log_path"));
         assert!(!generations.iter().any(|name| name == "screen_checkpoint_path"));
+        registry.close();
+    }
+
+    fn fresh_row(id: &str) -> TerminalRow {
+        TerminalRow {
+            id: id.to_string(),
+            project_root: "/p".into(),
+            project_root_key: "/p".into(),
+            worktree_root: None,
+            git_common_dir: None,
+            name: id.to_string(),
+            shell: "zsh".into(),
+            cwd: "/p".into(),
+            status: "RUNNING".into(),
+            generation: 1,
+            pid: None,
+            pid_started_at: None,
+            worker_pid: None,
+            worker_started_at: None,
+            created_at: 1,
+            last_output_at: None,
+            exit_code: None,
+            exit_signal: None,
+            termination_reason: None,
+            output_complete: None,
+            unpersisted_bytes: None,
+            latest_seq: 0,
+            oldest_seq: 1,
+        }
+    }
+
+    /// F26: a failure in the second table of a write rolls the first back.
+    #[test]
+    fn second_table_insert_and_exit_failures_roll_back_terminal_state() {
+        let home = crate::layout::init_test_home();
+        let registry = std::rc::Rc::new(Registry::open(&home.join("transactions.db")).unwrap());
+        registry.db.execute_batch("CREATE TRIGGER fail_insert BEFORE INSERT ON terminal_generations BEGIN SELECT RAISE(FAIL, 'injected'); END").unwrap();
+        let error = registry.insert(&fresh_row("a"), None).unwrap_err();
+        assert!(error.to_string().contains("injected"), "{error}");
+        assert!(registry.get("a").is_none(), "the terminals row must not survive a failed generation insert");
+        registry.db.execute_batch("DROP TRIGGER fail_insert").unwrap();
+        registry.insert(&fresh_row("a"), None).unwrap();
+
+        registry.db.execute_batch("CREATE TRIGGER fail_exit BEFORE UPDATE ON terminal_generations BEGIN SELECT RAISE(FAIL, 'injected'); END").unwrap();
+        let machine = crate::state::TerminalStateMachine::new(registry.clone());
+        assert!(!machine.mark_exited("a", 1, Some(0), "worker_exit", None));
+        assert_eq!(registry.get("a").unwrap().status, "RUNNING");
+        assert_eq!(registry.generations("a")[0]["ended_at"], Value::Null);
+        registry.db.execute_batch("DROP TRIGGER fail_exit").unwrap();
+        assert!(machine.mark_exited("a", 1, Some(0), "worker_exit", None));
+        assert_eq!(registry.get("a").unwrap().status, "EXITED");
+        registry.close();
+    }
+
+    /// F26: a failed audit flush keeps the batch for one retry, without duplicates.
+    #[test]
+    fn audit_failures_retain_the_batch_for_a_retry_without_duplicates() {
+        let home = crate::layout::init_test_home();
+        let registry = Registry::open(&home.join("audit-retry.db")).unwrap();
+        let event = |action: &str| AuditEvent { client_id: None, terminal_id: None, action: action.into(), argument_digest: None, result_code: None };
+        registry.audit(event("first"));
+        registry.audit(event("second"));
+        registry.db.execute_batch("CREATE TRIGGER fail_audit BEFORE INSERT ON audit_events WHEN NEW.action = 'second' BEGIN SELECT RAISE(FAIL, 'injected'); END").unwrap();
+        assert!(registry.flush_audit().is_err());
+        assert_eq!(registry.audit_status(), serde_json::json!({ "pending": 2, "failures": 1, "dropped": 0 }));
+        let written: i64 = registry.db.query_row("SELECT count(*) FROM audit_events", [], |row| row.get(0)).unwrap();
+        assert_eq!(written, 0, "a partial batch must not be committed");
+        registry.db.execute_batch("DROP TRIGGER fail_audit").unwrap();
+        assert_eq!(registry.list_audit(10).len(), 2);
+        assert_eq!(registry.audit_status()["pending"], 0);
+        registry.close();
+    }
+
+    const LEGACY_SCHEMA: &str = r#"
+        CREATE TABLE terminals (
+          id TEXT PRIMARY KEY, project_root TEXT NOT NULL, project_root_key TEXT NOT NULL,
+          worktree_root TEXT, git_common_dir TEXT, name TEXT NOT NULL, shell TEXT NOT NULL,
+          cwd TEXT NOT NULL, status TEXT NOT NULL, generation INTEGER NOT NULL,
+          pid INTEGER, pid_started_at INTEGER, worker_pid INTEGER, created_at INTEGER NOT NULL,
+          last_output_at INTEGER, exit_code INTEGER, latest_seq INTEGER NOT NULL DEFAULT 0,
+          oldest_seq INTEGER NOT NULL DEFAULT 1
+        );
+        CREATE TABLE terminal_generations (
+          terminal_id TEXT NOT NULL, generation INTEGER NOT NULL, command TEXT,
+          started_at INTEGER NOT NULL, ended_at INTEGER, exit_code INTEGER,
+          log_path TEXT, screen_checkpoint_path TEXT, PRIMARY KEY (terminal_id, generation)
+        );
+    "#;
+
+    #[test]
+    fn version_1_migration_preserves_terminals_and_their_commands() {
+        let home = crate::layout::init_test_home();
+        let file = home.join("v1.db");
+        {
+            let db = Connection::open(&file).unwrap();
+            db.execute_batch(LEGACY_SCHEMA).unwrap();
+            db.execute_batch(
+                r#"
+                INSERT INTO terminals VALUES ('legacy', '/p', '/p', NULL, NULL, 'primary', 'zsh', '/p', 'RUNNING', 1, NULL, NULL, NULL, 123, NULL, NULL, 9, 1);
+                INSERT INTO terminal_generations (terminal_id, generation, command, started_at) VALUES ('legacy', 1, 'echo kept', 123);
+                PRAGMA user_version = 1;
+                "#,
+            )
+            .unwrap();
+        }
+        let registry = Registry::open(&file).unwrap();
+        assert_eq!(registry.schema_version(), REGISTRY_SCHEMA_VERSION);
+        let row = registry.get("legacy").unwrap();
+        assert_eq!(row.latest_seq, 9);
+        assert_eq!(row.status, "RUNNING");
+        assert_eq!(row.output_complete, None, "old workers have unknown completeness");
+        assert_eq!(row.exit_signal, None);
+        assert_eq!(registry.last_command("legacy", Some(1)).as_deref(), Some("echo kept"));
+        registry.close();
+        // Repeated startup must not repeat ALTER TABLE.
+        let again = Registry::open(&file).unwrap();
+        assert_eq!(again.get("legacy").unwrap().latest_seq, 9);
+        again.close();
+    }
+
+    #[test]
+    fn schema_3_survives_an_older_daemon_writing_its_version_back() {
+        let home = crate::layout::init_test_home();
+        let file = home.join("downgraded.db");
+        {
+            let db = Connection::open(&file).unwrap();
+            db.execute_batch(LEGACY_SCHEMA).unwrap();
+            db.execute_batch("INSERT INTO terminal_generations (terminal_id, generation, command, started_at) VALUES ('kept', 1, 'echo kept', 5); PRAGMA user_version = 2;").unwrap();
+        }
+        let registry = Registry::open(&file).unwrap();
+        assert_eq!(registry.schema_version(), 3);
+        assert_eq!(registry.last_command("kept", Some(1)).as_deref(), Some("echo kept"));
+        registry.close();
+        {
+            let older = Connection::open(&file).unwrap();
+            older.execute_batch("PRAGMA user_version = 2").unwrap();
+        }
+        let registry = Registry::open(&file).unwrap();
+        assert_eq!(registry.schema_version(), 3, "the columns already exist; only the version number is rewritten");
+        assert_eq!(registry.last_command("kept", Some(1)).as_deref(), Some("echo kept"));
         registry.close();
     }
 }

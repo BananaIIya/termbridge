@@ -1,4 +1,4 @@
-import { randomBytes, timingSafeEqual } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 
 import { atomicWriteFileSync, ensureStateDirs, restrictToCurrentUser } from "../fs-safe/index.js";
@@ -6,13 +6,6 @@ import { tokenPath } from "../state-paths/index.js";
 
 export function generateToken(): string {
   return randomBytes(32).toString("hex");
-}
-
-export function tokensEqual(left: string, right: string): boolean {
-  const a = Buffer.from(left);
-  const b = Buffer.from(right);
-  if (a.length !== b.length) return false;
-  return timingSafeEqual(a, b);
 }
 
 /** Re-read auth.token so replacing the file rotates the secret without a restart. */

@@ -6,7 +6,6 @@ import { after, test } from "node:test";
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), "tb-orphan-"));
 process.env.TERMBRIDGE_HOME = home;
-process.env.TERMBRIDGE_DISABLE_NATIVE = "1";
 process.env.TERMBRIDGE_WORKER_ORPHAN_MS = "1500";
 
 const { startDaemon, waitForExit } = await import("../helpers/daemon-process.js");

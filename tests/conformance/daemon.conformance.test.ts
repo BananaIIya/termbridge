@@ -1,7 +1,7 @@
 /**
  * Black-box daemon conformance: every assertion goes through the client socket
- * of a daemon in its own process, so the same file checks the TypeScript daemon
- * and the native one (TERMBRIDGE_DAEMON_BIN=native/target/release/termbridged).
+ * of a daemon in its own process (TERMBRIDGE_DAEMON_BIN or the built native
+ * binary), never through daemon internals.
  */
 import { joinedOutput } from "../helpers/shell.js";
 import assert from "node:assert/strict";
@@ -17,7 +17,7 @@ const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "tb-conf-")))
 const project = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "tb-conf-project-")));
 process.env.TERMBRIDGE_HOME = home;
 
-const { startDaemon, waitForExit, daemonImpl, daemonCommand } = await import("../helpers/daemon-process.js");
+const { startDaemon, waitForExit, daemonCommand } = await import("../helpers/daemon-process.js");
 const { DaemonClient, IpcSession } = await import("../../packages/ipc-client/index.js");
 const { encodeFrame, FrameParser } = await import("../../packages/protocol/index.js");
 const { killHomeWorkers } = await import("../helpers/cleanup.js");
@@ -79,7 +79,7 @@ after(async () => {
   fs.rmSync(project, { recursive: true, force: true });
 });
 
-test(`${daemonImpl()} daemon: a second instance for the same home defers to the first`, async () => {
+test("a second daemon instance for the same home defers to the first", async () => {
   const { executable, args } = daemonCommand();
   const second = spawnSync(executable, args, { env: { ...process.env, TERMBRIDGE_HOME: home }, encoding: "utf8", timeout: 20000 });
   assert.equal(second.status, 0, second.stderr);

@@ -33,15 +33,7 @@ export function diagnosticsEnabled(): boolean {
   return process.env.TERMBRIDGE_DIAGNOSTICS !== "off";
 }
 
-let pinnedDiagnosticsFile: string | null = null;
-
-/** A worker records into the file its boot names (paths.diagnostics_file). */
-export function pinDiagnosticsFile(file: string): void {
-  pinnedDiagnosticsFile = file;
-}
-
 export function diagnosticsPath(): string {
-  if (pinnedDiagnosticsFile) return pinnedDiagnosticsFile;
   // An override lets a test, or a run being watched deliberately, collect into a
   // file of its own instead of the daemon's.
   return process.env.TERMBRIDGE_DIAGNOSTICS_FILE || path.join(stateRoot(), "diagnostics.jsonl");

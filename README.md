@@ -1,27 +1,27 @@
 # TermBridge
 
-给 Codex 用的本机持久终端桥，现支持 **macOS 上的 zsh / bash**，保留 Windows PowerShell 支持。
+给 Codex 用的本机持久终端桥，当前支持 **macOS 上的 zsh / bash**。daemon 和 worker 是 Rust 二进制（与之前 TypeScript 版的性能、内存、体积对照见 [TS_VS_RUST.md](docs/TS_VS_RUST.md)）；CLI 与 MCP server 仍是 Node。Windows（PowerShell / ConPTY / 原生标签捕获）不在本版本，最后可运行代码在 [attic/](attic/README.md)，历史说明见 [WINDOWS.md](docs/WINDOWS.md)。
 
 在 MacBook 上运行开发服务器、构建、仿真或 watch：每个受管终端有独立 Worker、真正的 PTY、增量日志和屏幕快照。切换聊天、关闭 Codex、重启 TermBridge daemon 后，可以继续连接同一会话。普通短命令仍使用 Codex 内置 exec/shell。
 
 ## 平台能力
 
-| 功能 | macOS | Windows |
-|---|---|---|
-| 默认 shell | `/bin/zsh`，可选 bash | pwsh / Windows PowerShell |
-| 受管终端、中文输出、增量日志、搜索、等待 | 支持 | 支持 |
-| attach、resize、Ctrl+C、写租约、一次性认领 | 支持 | 支持 |
-| 用户登录后自启动 | LaunchAgent | Scheduled Task |
-| 读取已打开的 Codex 原生终端屏幕 | 不支持；使用受管终端或认领 | 保留原有只读实现 |
-| 通过本机 `codex app-server` 读取项目对话 | 支持，需单独安装 Codex CLI | 支持 |
+| 功能 | macOS |
+|---|---|
+| 默认 shell | `/bin/zsh`，可选 bash |
+| 受管终端、中文输出、增量日志、搜索、等待 | 支持 |
+| attach、resize、Ctrl+C、写租约、一次性认领 | 支持 |
+| 用户登录后自启动 | LaunchAgent |
+| 读取已打开的 Codex 原生终端屏幕 | 不支持；使用受管终端或认领 |
+| 通过本机 `codex app-server` 读取项目对话 | 支持，需单独安装 Codex CLI |
 
-Mac 的原生终端屏幕由宿主应用持有，本项目的 Windows 控制台捕获实现不能在 macOS 上使用。`native_terminals` 在 Mac 上为空，`doctor.capabilities.native_screen_capture` 为 `false`；这不代表 Codex 界面里没有终端。认领会开启嵌套的受管 shell，**不会接管正在运行的旧进程或导入旧滚动区**。
+Mac 的原生终端屏幕由宿主应用持有，本项目不捕获它。`native_terminals` 为空，`doctor.capabilities.native_screen_capture` 为 `false`；这不代表 Codex 界面里没有终端。认领会开启嵌套的受管 shell，**不会接管正在运行的旧进程或导入旧滚动区**。
 
 终端可跨聊天和 daemon 重启存活；电脑关机/重启后只保留日志，不会恢复旧进程。睡眠期间任务暂停，唤醒后由系统继续执行；`keep_awake` 可以挡住空闲睡眠，但挡不住合盖睡眠。登录自启动不代表在用户退出登录后继续运行。
 
 ## MacBook 快速开始
 
-需要 Node.js **22.13+**（建议 24 LTS）、npm、系统自带的 zsh。Apple Silicon 和 Intel 走各自的 `node-pty` 原生组件；源码构建时还需要 Xcode Command Line Tools。请保持 Node 与本机架构一致。
+需要 Node.js **22.13+**（建议 24 LTS，只跑 CLI 和 MCP server）、npm、Rust stable（`cargo`，编译 daemon 和 worker）、系统自带的 zsh。Node 侧没有原生模块，daemon/worker 是本机编译的 Rust 二进制。
 
 ```sh
 cd .
@@ -54,7 +54,7 @@ node dist/apps/cli/main.js install
 export PATH="$HOME/Library/Application Support/TermBridge/bin:$PATH"
 ```
 
-重新打开终端，并在 Codex 中开一个新聊天加载 MCP/skill。详细步骤见 [安装说明](docs/INSTALL.md)，Windows 操作见 [Windows 使用说明](docs/WINDOWS.md)。
+重新打开终端，并在 Codex 中开一个新聊天加载 MCP/skill。详细步骤见 [安装说明](docs/INSTALL.md)。Windows 当前不支持，历史说明见 [WINDOWS.md](docs/WINDOWS.md)。
 
 ## 日常使用
 
@@ -69,7 +69,7 @@ termbridge diagnostics --output ./diagnostics.json --project .
 termbridge history export --id ID --generation 1 --format html --output run.html --project .
 ```
 
-任务组需先按示例创建项目自己的 `.termbridge.json`。新命令跟踪需要新版 Worker；旧会话不会自动重启。Linux / SSH 扩展暂未加入。
+任务组需先按示例创建项目自己的 `.termbridge.json`。已有会话不会因升级自动重建 Worker。Linux / SSH 暂不支持。
 
 以下命令默认作用于当前工作目录；切换目录后请显式传入 `--project /path/to/project`。
 
@@ -172,18 +172,23 @@ termbridge codex read --thread THREAD_ID --project .
 
 ```sh
 npm run build
+npm test
+npm run test:native
+npm run test:integration
+npm run test:conformance
+npm run test:parity
 npm run test:all
+# 可选：重启 / 接管冒烟；图形登录会话下的 LaunchAgent
 npm run test:m2
 npm run test:m5
-# macOS 图形登录会话：临时注册服务，验证后卸载
 npm run test:macos-launch-agent
 ```
 
-集成测试串行运行真实 shell，使用临时状态目录，结束后清理测试 Worker。新增 Mac 测试覆盖 zsh/bash、中文、特殊字符路径、启动时间、Unix socket、LaunchAgent plist、Ctrl+C 和前后台进程停止。
+`test:all` 依次执行类型检查、Rust Clippy、Rust 单测、完整构建、TS 单测、集成测试、协议一致性测试和 golden 对比。也可用上面的独立命令只跑对应套件。`test:conformance` 只通过 socket 打 daemon；`test:parity` 把响应形状和冻结的 TypeScript golden 对比。集成测试串行运行真实 shell，使用本次构建的 Rust 二进制和临时状态目录，结束后清理测试 Worker。JS 构建会先清理旧 JS 产物，避免已删除模块残留在 `dist/`。
 
 ```sh
 termbridge uninstall
 termbridge uninstall --purge
 ```
 
-卸载会停止受管终端并移除登录服务、命令入口和自身的 MCP/skill 配置；默认保留日志，`--purge` 额外删除状态目录。交接（启动、配置项、部署/回退、备份恢复、已知限制）见 [HANDOFF.md](docs/HANDOFF.md)。故障排查见 [TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md)。
+卸载会停止受管终端并移除登录服务、命令入口和自身的 MCP/skill 配置；默认保留日志，`--purge` 额外删除状态目录。交接（启动、配置项、部署/回退、备份恢复、已知限制）见 [HANDOFF.md](docs/HANDOFF.md)。故障排查见 [TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md)。历史审查与修复记录见 [docs/archive/](docs/archive/README.md)。

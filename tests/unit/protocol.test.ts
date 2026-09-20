@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import os from "node:os";
+import path from "node:path";
 import { test } from "node:test";
 
 import {
@@ -25,7 +27,7 @@ import {
   SequencedOutputWriter,
   stripAnsi
 } from "../../packages/protocol/index.js";
-import { claimPasteCommand, daemonEntry, daemonLaunch, workerEntry } from "../../packages/entrypoints/index.js";
+import { claimPasteCommand, daemonLaunch } from "../../packages/entrypoints/index.js";
 
 test("RESOURCE_EXHAUSTED is a public reason code for inflight and OS resource failures", () => {
   assert.equal(ReasonCode.RESOURCE_EXHAUSTED, "RESOURCE_EXHAUSTED");
@@ -159,11 +161,6 @@ test("claim paste command includes the token", () => {
   assert.match(command, /abc123token/);
 });
 
-test("source-mode tests launch source daemon and worker instead of stale dist files", () => {
-  assert.match(daemonEntry(), /apps[\\/]daemon[\\/]main\.ts$/);
-  assert.match(workerEntry(), /apps[\\/]worker[\\/]main\.ts$/);
-});
-
 test("read and search limits are clamped", () => {
   assert.equal(clampReadBytes(500 * 1024 * 1024), MAX_READ_BYTES);
   assert.equal(clampReadBytes(-10), 1);
@@ -207,16 +204,18 @@ test("valid but catastrophic regex is stopped without blocking other work", asyn
   assert.equal((await heavy.batch(lines)).length, 0);
 });
 
-test("TERMBRIDGE_DAEMON_IMPL=typescript pins the Node daemon", () => {
-  const saved = { bin: process.env.TERMBRIDGE_DAEMON_BIN, impl: process.env.TERMBRIDGE_DAEMON_IMPL };
-  delete process.env.TERMBRIDGE_DAEMON_BIN;
-  process.env.TERMBRIDGE_DAEMON_IMPL = "typescript";
+test("the daemon is always the native binary; a bad TERMBRIDGE_DAEMON_BIN is an error, never a Node fallback", () => {
+  const saved = process.env.TERMBRIDGE_DAEMON_BIN;
+  process.env.TERMBRIDGE_DAEMON_BIN = path.join(os.tmpdir(), `tb-missing-${process.pid}`);
   try {
-    assert.equal(daemonLaunch().executable, process.execPath);
+    assert.throws(() => daemonLaunch(), /TERMBRIDGE_DAEMON_BIN is not an executable file/);
   } finally {
-    if (saved.bin === undefined) delete process.env.TERMBRIDGE_DAEMON_BIN; else process.env.TERMBRIDGE_DAEMON_BIN = saved.bin;
-    if (saved.impl === undefined) delete process.env.TERMBRIDGE_DAEMON_IMPL; else process.env.TERMBRIDGE_DAEMON_IMPL = saved.impl;
+    if (saved === undefined) delete process.env.TERMBRIDGE_DAEMON_BIN; else process.env.TERMBRIDGE_DAEMON_BIN = saved;
   }
+  const launch = daemonLaunch();
+  assert.notEqual(launch.executable, process.execPath);
+  assert.deepEqual(launch.args, []);
+  assert.match(path.basename(launch.executable), /^termbridged$/);
 });
 
 test("PRODUCT_VERSION is package.json's version", async () => {

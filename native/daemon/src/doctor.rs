@@ -1,4 +1,4 @@
-//! terminal.doctor (apps/daemon/doctor.ts).
+//! terminal.doctor (formerly apps/daemon/doctor.ts, removed in S2).
 
 use std::cell::Cell;
 use std::collections::HashSet;
@@ -38,7 +38,7 @@ impl Daemon {
     pub async fn doctor(self: &Rc<Self>, project_root: &str) -> Value {
         let project = normalize_path(project_root);
         let git = detect_git_roots(&project.display);
-        let independent = crate::procs::independence_report(std::process::id() as i64).await;
+        let independent = crate::procs::independence_report().await;
         let is_independent = independent["independent"].as_bool().unwrap_or(false);
         let listed = self.list(&project.display);
         let (bytes, segments) = crate::disk::disk_usage();
@@ -78,6 +78,10 @@ impl Daemon {
         findings.push(Finding { id: "launchd", ok: true, code: code::OK, message: if loaded { format!("LaunchAgent {label} is loaded") } else { format!("LaunchAgent {label} is not loaded") } });
         let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default();
         findings.push(Finding { id: "node_path", ok: true, code: code::OK, message: format!("Rust daemon {exe}") });
+        match crate::spawn::worker_program() {
+            Ok(bin) => findings.push(Finding { id: "worker_binary", ok: true, code: code::OK, message: format!("Rust worker {}", bin.display()) }),
+            Err(error) => findings.push(Finding { id: "worker_binary", ok: false, code: code::WORKER_UNREACHABLE, message: error }),
+        }
         let umask = unsafe {
             let previous = libc::umask(0o077);
             libc::umask(previous);
@@ -177,14 +181,10 @@ impl Daemon {
             result.insert("recoveries".into(), Value::Array(recoveries));
         }
         let pid = std::process::id();
-        let worker_impl = match crate::spawn::worker_program() {
-            Ok(crate::spawn::WorkerProgram::Native(_)) => "rust",
-            _ => "typescript",
-        };
         let extra = obj! {
             "findings" => findings_json,
             "daemon_impl" => "rust",
-            "worker_impl" => worker_impl,
+            "worker_impl" => "rust",
             "daemon" => json!({ "pid": pid, "ppid": unsafe { libc::getppid() }, "alive": true, "independent": is_independent, "in_job": false, "ancestry": independent["ancestry"].clone(), "start_mode": config.daemon.start_mode }),
             "ipc" => json!({ "listening": listening, "pipe": pipe, "token_present": crate::layout::token_path().exists() }),
             "registry" => listed,

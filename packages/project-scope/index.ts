@@ -1,10 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 
-import { execFileHidden } from "../platform/index.js";
-import { cacheHit, cacheMiss } from "../protocol/cache-stats.js";
-
-/** Project identity and scope: path normalization, allowed_roots, git worktrees. */
+/** Project identity and scope: path normalization and allowed_roots. */
 
 export type NormalizedPath = {
   display: string;
@@ -56,63 +53,6 @@ export function isPathAllowed(projectRoot: string, allowedRoots: string[]): bool
     const relative = path.relative(allowed.display, target.display);
     return relative === "" || (!path.isAbsolute(relative) && relative !== ".." && !relative.startsWith(`..${path.sep}`));
   });
-}
-
-export type GitRoots = {
-  worktreeRoot: string | null;
-  gitCommonDir: string | null;
-};
-
-const GIT_CACHE_MS = 10_000;
-const gitCache = new Map<string, { at: number; value: GitRoots }>();
-let gitBinary: string | null | undefined;
-
-export function resolveGitBinary(): string | null {
-  if (gitBinary !== undefined) return gitBinary;
-  if (process.platform === "darwin") {
-    const brew = "/opt/homebrew/bin/git";
-    if (fs.existsSync(brew)) {
-      gitBinary = brew;
-      return gitBinary;
-    }
-    try {
-      execFileHidden("/usr/bin/xcode-select", ["-p"], { timeout: 2000, stdio: "ignore" });
-    } catch {
-      gitBinary = null;
-      return null;
-    }
-  }
-  gitBinary = "git";
-  return gitBinary;
-}
-
-export function detectGitRoots(dir: string): GitRoots {
-  const key = normalizePath(dir).key;
-  const cached = gitCache.get(key);
-  if (cached && Date.now() - cached.at < GIT_CACHE_MS) {
-    cacheHit("git.roots");
-    return cached.value;
-  }
-  cacheMiss("git.roots");
-  const git = resolveGitBinary();
-  let value: GitRoots;
-  if (!git) {
-    value = { worktreeRoot: null, gitCommonDir: null };
-  } else {
-    try {
-      const top = execFileHidden(git, ["-C", dir, "rev-parse", "--show-toplevel"]).trim();
-      const commonRaw = execFileHidden(git, ["-C", dir, "rev-parse", "--git-common-dir"]).trim();
-      const commonAbs = path.isAbsolute(commonRaw) ? commonRaw : path.resolve(dir, commonRaw);
-      value = {
-        worktreeRoot: normalizePath(top).display,
-        gitCommonDir: normalizePath(commonAbs).display
-      };
-    } catch {
-      value = { worktreeRoot: null, gitCommonDir: null };
-    }
-  }
-  gitCache.set(key, { at: Date.now(), value });
-  return value;
 }
 
 /** Trusted cwd ownership only. Display text is never evidence of project scope. */

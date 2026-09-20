@@ -3,22 +3,19 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { EventEmitter } from "node:events";
-import { execFileSync } from "node:child_process";
 import { PassThrough } from "node:stream";
-import { DatabaseSync } from "node:sqlite";
 import { after, test } from "node:test";
 import { installFiles, uninstallFiles } from "../../apps/cli/install-files.js";
 import { writeCodexConfig, reconcileMcpConfig } from "../../apps/cli/install.js";
 import { jsonTextPrefix } from "../../packages/protocol/text-budget.js";
 import { CodexAppServerClient, listCodexThreads, readCodexThread, type CodexChild } from "../../packages/codex-app-server/index.js";
-import { applySnapshotRaw, nativeSnapshotStatus, resetNativeHistory, NATIVE_HELPER_SCRIPT } from "../../packages/native-console/index.js";
 import { processStartTime, processMatchesStartStrict } from "../../packages/process-control/index.js";
 
+// F26 (registry transactions, audit retry) now lives in native/daemon/src/registry.rs
+// tests; F09/F27 (native console) moved to attic/tests/unit with the Windows code.
 const home = fs.mkdtempSync(path.join(os.tmpdir(), "tb-report-unit-"));
 process.env.TERMBRIDGE_HOME = home;
 after(() => fs.rmSync(home, { recursive: true, force: true }));
-const { Registry } = await import("../../apps/daemon/registry.js");
-const { TerminalStateMachine } = await import("../../apps/daemon/terminal-state.js");
 const { DEFAULT_CONFIG, loadConfig, saveConfig, configLoadError } = await import("../../packages/config/index.js");
 const { configPath } = await import("../../packages/state-paths/index.js");
 
@@ -31,16 +28,6 @@ class Child extends EventEmitter implements CodexChild {
 const turn = (id: string, text = id) => ({ id, items: [{ id, type: "agentMessage", text }] });
 const thread = (turns: unknown[] = []) => ({ id: "thread", cwd: home, turns, preview: "safe preview" });
 const deps = (request: (method: string, params: any) => unknown) => ({ connect: async () => ({ request: async (method: string, params: any) => request(method, params), close: async () => {} }) as any });
-
-test("F09 PowerShell production serializer returns arrays for zero, one and two rows", { skip: process.platform !== "win32" }, () => {
-  const serializer = NATIVE_HELPER_SCRIPT.split("\n").find(line => line.startsWith("ConvertTo-Json -InputObject"));
-  assert.ok(serializer);
-  for (const count of [0, 1, 2]) {
-    const output = execFileSync("powershell.exe", ["-NoProfile", "-Command",
-      `$result = @(); for ($i = 0; $i -lt ${count}; $i++) { $result += [pscustomobject]@{ pid = 100 + $i } }; ${serializer}`], { encoding: "utf8", timeout: 10000, windowsHide: true });
-    const rows = JSON.parse(output); assert.ok(Array.isArray(rows)); assert.equal(rows.length, count);
-  }
-});
 
 test("F14 failed initialization disposes its child and stdin", async () => {
   const child = new Child();
@@ -143,19 +130,6 @@ test("F13 visible synthetic credentials remain visible while tool bodies are omi
   assert.doesNotMatch(JSON.stringify(result), /TOOL_ONLY/);
 });
 
-test("F09 and F27 successful 2-to-1-to-0 snapshots clear state; failure stays visibly stale", () => {
-  resetNativeHistory();
-  const row = (pid: number) => ({ pid, buffer: ["line"], rows: 1 });
-  assert.equal(applySnapshotRaw(JSON.stringify([row(1), row(2)])).length, 2);
-  assert.equal(applySnapshotRaw(JSON.stringify([row(1)])).length, 1);
-  applySnapshotRaw("{}");
-  assert.equal(nativeSnapshotStatus().stale, true);
-  assert.equal(nativeSnapshotStatus().consecutive_failures, 1);
-  assert.deepEqual(applySnapshotRaw("[]"), []);
-  assert.equal(nativeSnapshotStatus().consecutive_failures, 0);
-  resetNativeHistory();
-});
-
 test("F23 destructive identity requires the exact recorded creation time", () => {
   const start = processStartTime(process.pid, { fresh: true });
   assert.notEqual(start, null);
@@ -179,33 +153,6 @@ test("F24 invalid first-load configuration fails closed", () => {
     fs.writeFileSync(configPath(), '{"security":{"allowed_roots":null}}');
     assert.throws(() => loadConfig(), /Invalid/);
   } finally { process.env.TERMBRIDGE_HOME = home; }
-});
-
-function terminal(id: string): any { return { id, project_root: home, project_root_key: home, worktree_root: null, git_common_dir: null, name: id, shell: "zsh", cwd: home, status: "RUNNING", generation: 1, pid: null, pid_started_at: null, worker_pid: null, created_at: 1, last_output_at: null, exit_code: null, latest_seq: 0, oldest_seq: 1 }; }
-
-test("F26 second-table insert and exit failures roll back terminal state", () => {
-  const file = path.join(home, "transactions.sqlite"), registry = new Registry(file), db = new DatabaseSync(file);
-  db.exec("CREATE TRIGGER fail_insert BEFORE INSERT ON terminal_generations BEGIN SELECT RAISE(FAIL, 'injected'); END");
-  assert.throws(() => registry.insert(terminal("a"), null), /injected/);
-  assert.equal(registry.get("a"), undefined);
-  db.exec("DROP TRIGGER fail_insert"); registry.insert(terminal("a"), null);
-  db.exec("CREATE TRIGGER fail_exit BEFORE UPDATE ON terminal_generations BEGIN SELECT RAISE(FAIL, 'injected'); END");
-  assert.throws(() => new TerminalStateMachine(registry).markExited("a", 1, 0, "worker_exit"), /injected/);
-  assert.equal(registry.get("a")!.status, "RUNNING");
-  assert.equal(registry.generations("a")[0]!.ended_at, null);
-  db.close(); registry.close();
-});
-
-test("F26 audit failures retain the batch for one successful retry without duplicates", () => {
-  const file = path.join(home, "audit-retry.sqlite"), registry = new Registry(file), db = new DatabaseSync(file);
-  registry.audit({ action: "first" }); registry.audit({ action: "second" });
-  db.exec("CREATE TRIGGER fail_audit BEFORE INSERT ON audit_events WHEN NEW.action = 'second' BEGIN SELECT RAISE(FAIL, 'injected'); END");
-  assert.throws(() => registry.flushAudit(), /injected/);
-  assert.deepEqual(registry.auditStatus(), { pending: 2, failures: 1, dropped: 0 });
-  assert.equal(db.prepare("SELECT count(*) AS n FROM audit_events").get()!.n, 0);
-  db.exec("DROP TRIGGER fail_audit");
-  assert.equal(registry.listAudit().length, 2); assert.equal(registry.auditStatus().pending, 0);
-  db.close(); registry.close();
 });
 
 test("F25 interrupted installation restores file bytes and modes", () => {

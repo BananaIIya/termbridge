@@ -5,7 +5,7 @@ use std::cell::RefCell;
 use std::fs;
 use std::time::UNIX_EPOCH;
 
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 use crate::layout::config_path;
 use crate::util::js_number;
@@ -277,11 +277,4 @@ pub fn load() -> Result<Config, String> {
 /// For error paths that must not fail: the last good or default configuration.
 pub fn load_or_default() -> Config {
     load().unwrap_or_default()
-}
-
-#[allow(dead_code)]
-pub fn to_json(config: &Config) -> Value {
-    let mut map = Map::new();
-    map.insert("daemon".into(), config.daemon_json());
-    Value::Object(map)
 }

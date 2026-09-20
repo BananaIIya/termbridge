@@ -14,7 +14,7 @@ const { DaemonClient } = await import("../../packages/ipc-client/index.js");
 const { ReasonCode } = await import("../../packages/protocol/index.js");
 const { DEFAULT_CONFIG, saveConfig } = await import("../../packages/config/index.js");
 const { logsRoot, screensRoot } = await import("../../packages/state-paths/index.js");
-const { writeScreenCheckpoint, checkpointPath } = await import("../../packages/screen-model/checkpoint.js");
+const { checkpointPath } = await import("../helpers/reference/disk.js");
 const { killHomeWorkers } = await import("../helpers/cleanup.js");
 
 // Cap the home at a single active terminal before any manager is constructed.
@@ -206,7 +206,8 @@ test("sweepLogs keeps EXITED checkpoints that still have a registry row", async 
     }
     assert.equal(status, "EXITED");
     const snap = { cols: 80, rows: 24, cursor: { x: 0, y: 0 }, alt_screen: false, visible: ["KEEP-CHECKPOINT"], scrollback: [], version: 1, dropped_bytes: 0 };
-    await writeScreenCheckpoint(checkpointPath(id, 1), snap);
+    fs.mkdirSync(path.dirname(checkpointPath(id, 1)), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(checkpointPath(id, 1), `${JSON.stringify(snap)}\n`, { mode: 0o600 });
     assert.equal(fs.existsSync(checkpointPath(id, 1)), true);
     await client.request("terminal.doctor", { project_root: home });
     assert.equal(fs.existsSync(checkpointPath(id, 1)), true, "EXITED checkpoints must survive sweep");

@@ -1,4 +1,4 @@
-//! Terminal lifecycle state machine (apps/daemon/terminal-state.ts): the only
+//! Terminal lifecycle state machine (formerly apps/daemon/terminal-state.ts, removed in S2): the only
 //! writer of a terminal's status, compare-and-swap on the current status,
 //! serialized per terminal, with a ring buffer of recent transitions.
 
@@ -43,6 +43,19 @@ pub struct TerminalStateMachine {
     locks: RefCell<HashMap<String, Rc<Mutex<()>>>>,
 }
 
+/// Declared before the local lock and its guard so both are released first,
+/// including when a waiting or running section is cancelled.
+struct LockCleanup<'a> {
+    locks: &'a RefCell<HashMap<String, Rc<Mutex<()>>>>,
+    id: &'a str,
+}
+
+impl Drop for LockCleanup<'_> {
+    fn drop(&mut self) {
+        forget_idle_lock(&mut self.locks.borrow_mut(), self.id);
+    }
+}
+
 impl TerminalStateMachine {
     pub fn new(registry: Rc<Registry>) -> Self {
         TerminalStateMachine { registry, transitions: RefCell::new(VecDeque::new()), revisions: RefCell::new(HashMap::new()), locks: RefCell::new(HashMap::new()) }
@@ -57,17 +70,12 @@ impl TerminalStateMachine {
         if held {
             return section.await;
         }
+        let _cleanup = LockCleanup { locks: &self.locks, id };
         let lock = self.locks.borrow_mut().entry(id.to_string()).or_insert_with(|| Rc::new(Mutex::new(()))).clone();
         let _guard = lock.lock().await;
         let mut set = HELD.try_with(|set| set.clone()).unwrap_or_default();
         set.insert(id.to_string());
-        let result = HELD.scope(set, section).await;
-        drop(_guard);
-        // The local `lock` clone kept strong_count at 2, so this remove never
-        // ran and every id left a Mutex in the map.
-        drop(lock);
-        forget_idle_lock(&mut self.locks.borrow_mut(), id);
-        result
+        HELD.scope(set, section).await
     }
 
     pub fn mark_created(&self, row: &TerminalRow, command: Option<&str>) -> rusqlite::Result<()> {
@@ -325,6 +333,105 @@ mod tests {
         assert_eq!(revisions, [1, 2, 3, 4]);
     }
 
+    /// The generation row exactly as it sits on disk.
+    fn generation_end(registry: &Registry, id: &str, generation: u64) -> (Option<i64>, Option<i64>, Option<String>, Option<i64>, Option<i64>, Option<i64>, Option<String>) {
+        registry
+            .db
+            .query_row(
+                "SELECT exit_code, exit_signal, termination_reason, output_complete, unpersisted_bytes, ended_at, command FROM terminal_generations WHERE terminal_id = ? AND generation = ?",
+                rusqlite::params![id, generation as i64],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?)),
+            )
+            .expect("generation row")
+    }
+
+    #[test]
+    fn exit_results_are_nullable_and_survive_reopening_the_registry() {
+        let home = crate::layout::init_test_home();
+        let file = home.join("exit.db");
+        {
+            let registry = Rc::new(Registry::open(&file).expect("open registry"));
+            let machine = TerminalStateMachine::new(registry.clone());
+            machine.mark_created(&fresh_row("legacy"), Some("echo kept")).unwrap();
+            assert!(!machine.mark_exited("legacy", 2, Some(0), "worker_exit", None), "a stale generation cannot change results");
+            let details = ExitDetails { exit_signal: Some(9), termination_reason: Some("signal".into()), output_complete: Some(false), unpersisted_bytes: Some(27) };
+            assert!(machine.mark_exited("legacy", 1, None, "worker_exit", Some(&details)));
+            registry.close();
+        }
+        // A second startup must neither repeat the migration nor lose the row.
+        let registry = Registry::open(&file).expect("reopen registry");
+        let row = registry.get("legacy").unwrap();
+        assert_eq!(row.status, EXITED);
+        assert_eq!(row.exit_code, None);
+        assert_eq!(row.exit_signal, Some(9));
+        assert_eq!(row.output_complete, Some(0));
+        assert_eq!(row.unpersisted_bytes, Some(27));
+        assert_eq!((row.pid, row.worker_pid), (None, None), "an exited terminal has no live pids");
+        let (exit_code, exit_signal, reason, complete, unpersisted, ended_at, command) = generation_end(&registry, "legacy", 1);
+        assert_eq!(exit_code, None);
+        assert_eq!(exit_signal, Some(9));
+        assert_eq!(reason.as_deref(), Some("signal"));
+        assert_eq!(complete, Some(0));
+        assert_eq!(unpersisted, Some(27));
+        assert!(ended_at.unwrap_or(0) > 0);
+        assert_eq!(command.as_deref(), Some("echo kept"));
+        assert_eq!(registry.schema_version(), crate::registry::REGISTRY_SCHEMA_VERSION);
+        registry.close();
+    }
+
+    #[test]
+    fn exit_without_details_infers_the_termination_reason() {
+        let (machine, registry, _home) = machine();
+        machine.mark_created(&fresh_row("coded"), None).unwrap();
+        assert!(machine.mark_exited("coded", 1, Some(3), "worker_exit", None));
+        assert_eq!(registry.get("coded").unwrap().termination_reason.as_deref(), Some("exit"));
+        machine.mark_created(&fresh_row("unknown"), None).unwrap();
+        assert!(machine.mark_exited("unknown", 1, None, "worker_exit", None));
+        assert_eq!(registry.get("unknown").unwrap().termination_reason.as_deref(), Some("unknown"));
+        assert_eq!(generation_end(&registry, "unknown", 1).2.as_deref(), Some("unknown"));
+    }
+
+    #[test]
+    fn worker_loss_records_an_unknown_exit_and_incomplete_output() {
+        let (machine, registry, _home) = machine();
+        machine.mark_created(&fresh_row("lost"), None).unwrap();
+        assert!(machine.mark_lost("lost"));
+        let row = registry.get("lost").unwrap();
+        assert_eq!(row.status, LOST);
+        assert_eq!(row.exit_code, None);
+        assert_eq!(row.exit_signal, None);
+        assert_eq!(row.termination_reason.as_deref(), Some("worker_lost"));
+        assert_eq!(row.output_complete, Some(0));
+        assert_eq!(row.unpersisted_bytes, None);
+        let (exit_code, _, reason, complete, unpersisted, ended_at, _) = generation_end(&registry, "lost", 1);
+        assert_eq!(exit_code, None);
+        assert_eq!(reason.as_deref(), Some("worker_lost"));
+        assert_eq!(complete, Some(0));
+        assert_eq!(unpersisted, None);
+        assert!(ended_at.unwrap_or(0) > 0);
+        assert!(!machine.mark_lost("lost"), "loss is recorded once");
+    }
+
+    /// Outside the registry itself, only this module may change a status or end
+    /// a generation; everything else goes through the state machine.
+    #[test]
+    fn the_state_machine_is_the_only_writer_of_terminal_status() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut offenders = Vec::new();
+        for entry in std::fs::read_dir(&src).unwrap().flatten() {
+            let path = entry.path();
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if !name.ends_with(".rs") || name == "registry.rs" || name == "state.rs" {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            if text.contains(".transition_status(") || text.contains("registry.insert(") || text.contains(".record_generation_end(") || text.contains("UPDATE terminals SET status") {
+                offenders.push(name.to_string());
+            }
+        }
+        assert!(offenders.is_empty(), "status must only change through TerminalStateMachine: {offenders:?}");
+    }
+
     fn block_on<T>(future: impl std::future::Future<Output = T>) -> T {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         tokio::task::LocalSet::new().block_on(&runtime, future)
@@ -357,6 +464,40 @@ mod tests {
             let _ = c.await;
         });
         assert_eq!(*order.borrow(), ["a:start", "a:end", "b:start", "b:end", "c:start", "c:end"]);
+        assert!(machine.locks.borrow().is_empty());
+    }
+
+    #[test]
+    fn cancelling_running_and_waiting_sections_releases_the_lock_entry() {
+        let (machine, _registry, _home) = machine();
+        let machine = Rc::new(machine);
+        block_on(async {
+            let (entered, started) = tokio::sync::oneshot::channel();
+            let running_machine = machine.clone();
+            let running = tokio::task::spawn_local(async move {
+                running_machine
+                    .synchronized("cancelled", async {
+                        entered.send(()).unwrap();
+                        std::future::pending::<()>().await;
+                    })
+                    .await;
+            });
+            started.await.unwrap();
+            let mut waiting = Box::pin(machine.synchronized("cancelled", async {}));
+            std::future::poll_fn(|cx| {
+                assert!(waiting.as_mut().poll(cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+            running.abort();
+            assert!(running.await.unwrap_err().is_cancelled());
+            assert!(machine.locks.borrow().contains_key("cancelled"), "the queued section must keep its lock");
+            drop(waiting);
+            assert!(machine.locks.borrow().is_empty(), "cancelling the last section must release its entry");
+
+            machine.synchronized("cancelled", async {}).await;
+            assert!(machine.locks.borrow().is_empty(), "later calls can acquire and release the same id");
+        });
     }
 
     #[test]

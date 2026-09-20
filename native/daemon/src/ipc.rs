@@ -1,4 +1,4 @@
-//! The client IPC server (apps/daemon/ipc.ts): length-prefixed JSON-RPC 2.0
+//! The client IPC server (formerly apps/daemon/ipc.ts, removed in S2): length-prefixed JSON-RPC 2.0
 //! over a private Unix socket, one auth token, per-connection principals.
 
 use std::cell::{Cell, RefCell};
@@ -494,7 +494,7 @@ impl Daemon {
         if has_project {
             *conn.project_root.borrow_mut() = raw_project.and_then(Value::as_str).map(str::to_string);
         }
-        let project = conn.project_root.borrow().clone().unwrap_or_else(|| std::env::current_dir().map(|d| d.display().to_string()).unwrap_or_default());
+        let project = conn.project_root.borrow().clone().unwrap_or_else(|| crate::daemon::startup_cwd().display().to_string());
         let empty = Obj::new();
         let map = params.as_object().unwrap_or(&empty);
         self.dispatch(conn, method, map, &project, is_notification).await.map_err(|error| (RPC_INTERNAL, error))
@@ -713,7 +713,7 @@ impl Daemon {
 
     pub async fn health(self: &Rc<Self>) -> Value {
         let pid = std::process::id();
-        let independent = crate::procs::independence_report(pid as i64).await;
+        let independent = crate::procs::independence_report().await;
         let is_independent = independent["independent"].as_bool().unwrap_or(false);
         let listening = self.listening.get();
         let (db_present, registry_writable) = self.registry_file_state();

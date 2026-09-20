@@ -1,6 +1,6 @@
 //! PTY spawn, environment preparation and raw master-fd I/O.
-//! Mirrors packages/terminal-core/index.ts (POSIX half) and node-pty's
-//! unix fork path, including its termios defaults.
+//! Mirrors the POSIX half of the former packages/terminal-core (removed in S2)
+//! and node-pty's unix fork path, including its termios defaults.
 
 use std::collections::BTreeMap;
 use std::ffi::{CString, OsString};
@@ -393,5 +393,33 @@ mod tests {
         assert!(!env.contains_key(&OsString::from("TERMBRIDGE_WORKER_BOOT")));
         assert!(!env.contains_key(&OsString::from("TERMBRIDGE_TEST_FAIL_JOURNAL_OPEN")));
         assert_eq!(env.get(&OsString::from("TERMBRIDGE_HOME")), Some(&OsString::from("/tmp/x")));
+    }
+
+    fn env_of(pairs: &[(&str, &str)]) -> BTreeMap<OsString, OsString> {
+        pairs.iter().map(|(k, v)| (OsString::from(k), OsString::from(v))).collect()
+    }
+
+    fn zdotdir(env: &BTreeMap<OsString, OsString>) -> Option<String> {
+        env.get(&OsString::from("ZDOTDIR")).map(|v| v.to_string_lossy().to_string())
+    }
+
+    /// Mirrors the former tests/unit/managed-env.test.ts: a host ZDOTDIR is
+    /// dropped, TermBridge's own survives, and the explicit one wins.
+    #[test]
+    fn host_session_variables_are_dropped_and_only_termbridge_zdotdir_survives() {
+        let host = sanitize_env(&env_of(&[("HOME", "/Users/me"), ("ZDOTDIR", "/Users/me/.cursor-zsh"), ("PATH", "/usr/bin"), ("TERM_PROGRAM", "iTerm.app")]));
+        assert_eq!(zdotdir(&host), None, "a host ZDOTDIR is dropped");
+        assert_eq!(host.get(&OsString::from("PATH")), Some(&OsString::from("/usr/bin")));
+        assert!(!host.contains_key(&OsString::from("TERM_PROGRAM")), "the GUI terminal's identity is dropped");
+
+        let explicit = sanitize_env(&env_of(&[("HOME", "/Users/me"), ("ZDOTDIR", "/Users/me/.cursor-zsh"), ("TERMBRIDGE_ZDOTDIR", "/tmp/tb-zsh-test-abc")]));
+        assert_eq!(zdotdir(&explicit).as_deref(), Some("/tmp/tb-zsh-test-abc"), "TERMBRIDGE_ZDOTDIR becomes ZDOTDIR");
+        assert_eq!(explicit.get(&OsString::from("TERMBRIDGE_ZDOTDIR")), Some(&OsString::from("/tmp/tb-zsh-test-abc")), "and is kept itself");
+
+        let nested = sanitize_env(&env_of(&[("TERMBRIDGE_HOME", "/tmp/tb-posix-abc"), ("ZDOTDIR", "/tmp/tb-posix-abc/dot-zsh"), ("PATH", "/usr/bin")]));
+        assert_eq!(zdotdir(&nested).as_deref(), Some("/tmp/tb-posix-abc/dot-zsh"), "a ZDOTDIR under TERMBRIDGE_HOME is ours");
+
+        let both = sanitize_env(&env_of(&[("TERMBRIDGE_HOME", "/tmp/tb-posix-abc"), ("ZDOTDIR", "/tmp/tb-posix-abc/dot-zsh"), ("TERMBRIDGE_ZDOTDIR", "/tmp/explicit-zdot")]));
+        assert_eq!(zdotdir(&both).as_deref(), Some("/tmp/explicit-zdot"), "the explicit one wins over the nested one");
     }
 }

@@ -1,11 +1,12 @@
-// Holds every worker implementation to packages/worker-protocol, directly on the
-// worker socket: each method's params and result, each notification, error codes,
-// and the files a worker leaves for the daemon, read back with the daemon's own
-// readers. Results are checked against the strict schemas, so a field one worker
-// adds or drops fails here instead of surfacing as a daemon bug later.
+// Holds the worker to packages/worker-protocol, directly on the worker socket:
+// each method's params and result, each notification, error codes, and the
+// files a worker leaves for the daemon, read back with the TypeScript readers
+// the CLI still uses. Results are checked against the strict schemas, so a
+// field the worker adds or drops fails here instead of surfacing as a daemon
+// bug later.
 //
-// The native worker runs when it is built (npm run build:worker) or named by
-// TERMBRIDGE_WORKER_BIN; otherwise its half is skipped with a reason.
+// The worker under test is native/target/release/termbridge-worker (npm run
+// build:worker) or the binary named by TERMBRIDGE_WORKER_BIN.
 import { joinedOutput } from "../helpers/shell.js";
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
@@ -18,16 +19,13 @@ import { after, test } from "node:test";
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), "tb-contract-"));
 process.env.TERMBRIDGE_HOME = home;
-process.env.TERMBRIDGE_DISABLE_NATIVE = "1";
 
-const { spawnWorkerProcess, waitForWorker, workerBoot } = await import("../../apps/daemon/worker-spawn.js");
-const { launchArgs, workerEntry } = await import("../../packages/entrypoints/index.js");
+const { nativeWorkerBin, spawnWorkerProcess, waitForWorker, workerBoot } = await import("../helpers/worker-process.js");
 const { StrictWorkerSchemas, WORKER_PROTOCOL_VERSION, WorkerCapability, describeIssues, resolveWorkerConfig } = await import("../../packages/worker-protocol/index.js");
 const { encodeFrame, FrameParser, RpcErrorCode } = await import("../../packages/protocol/index.js");
 const { IPC_PROTOCOL_VERSION, PRODUCT_VERSION } = await import("../../packages/protocol/constants.js");
-const { OutputStore, logDirFor } = await import("../../packages/output-store/index.js");
-const { exitFilePath, readTerminalExit } = await import("../../packages/output-store/exit.js");
-const { checkpointPath, readScreenCheckpoint } = await import("../../packages/screen-model/checkpoint.js");
+const { OutputStore } = await import("../helpers/reference/output-store.js");
+const { logDirFor, exitFilePath, readTerminalExit, checkpointPath, readScreenCheckpoint } = await import("../helpers/reference/disk.js");
 const { readSavedRun, runDirectory } = await import("../../packages/command-runs/index.js");
 const { atomicWriteFileSync, ensureStateDirs } = await import("../../packages/fs-safe/index.js");
 const { currentAuthToken } = await import("../../packages/auth/index.js");
@@ -41,21 +39,7 @@ after(() => {
   fs.rmSync(home, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
 });
 
-type Impl = { name: "node" | "rust"; bin?: string };
-
-const nativeBin = path.resolve(process.env.TERMBRIDGE_WORKER_BIN || "native/target/release/termbridge-worker");
-const impls: Impl[] = [{ name: "node" }, { name: "rust", bin: nativeBin }];
-const originalWorkerBin = process.env.TERMBRIDGE_WORKER_BIN;
-
-function useImpl(impl: Impl): void {
-  if (impl.bin) process.env.TERMBRIDGE_WORKER_BIN = impl.bin;
-  else delete process.env.TERMBRIDGE_WORKER_BIN;
-}
-
-after(() => {
-  if (originalWorkerBin === undefined) delete process.env.TERMBRIDGE_WORKER_BIN;
-  else process.env.TERMBRIDGE_WORKER_BIN = originalWorkerBin;
-});
+const workerBin = nativeWorkerBin();
 
 type Schema = { safeParse(value: unknown): { success: true; data: unknown } | { success: false; error: Parameters<typeof describeIssues>[0] } };
 
@@ -168,11 +152,10 @@ test("the daemon writes boot files that match the contract", () => {
   assert.equal(boot.paths.watch_state_root, true, "an explicit TERMBRIDGE_HOME is watched");
 });
 
-for (const impl of impls) {
-  const skip = impl.bin && !fs.existsSync(impl.bin) ? `native worker not built (npm run build:worker): ${impl.bin}` : process.platform !== "darwin" && impl.name === "rust" ? "native worker is macOS only" : false;
+{
+  const skip = process.platform !== "darwin" ? "native worker is macOS only" : false;
 
-  test(`${impl.name} worker: every method, notification and file matches the contract`, { skip, timeout: 90000 }, async () => {
-    useImpl(impl);
+  test("worker: every method, notification and file matches the contract", { skip, timeout: 90000 }, async () => {
     const id = randomUUID();
     const spawned = spawnWorkerProcess({
       id,
@@ -189,12 +172,12 @@ for (const impl of impls) {
       // ---- identity and version ----
       const ping = conforms(methods.ping.result, await wire.result("ping", {}), "ping");
       assert.equal(ping.protocol_version, WORKER_PROTOCOL_VERSION);
-      assert.equal(ping.worker_impl, impl.name);
+      assert.equal(ping.worker_impl, "rust");
       assert.ok(ping.capabilities.includes(WorkerCapability.CONFIG_UPDATE));
       assert.ok(ping.worker_build_id, "worker_build_id is reported");
       assert.equal(ping.generation, 1);
       assert.equal(ping.pid, meta.pid);
-      if (impl.bin) assert.equal(ping.worker_build_id, execFileSync(impl.bin, ["--build-id"], { encoding: "utf8" }).trim());
+      assert.equal(ping.worker_build_id, execFileSync(workerBin, ["--build-id"], { encoding: "utf8" }).trim());
 
       const inspect = async (params: unknown = {}) => conforms(methods.inspect.result, await wire.result("inspect", params), "inspect");
       await until(async () => (await inspect()).recent_output_plain.includes("contract-ready"), "the initial command's output");
@@ -217,11 +200,10 @@ for (const impl of impls) {
       assert.equal(regex.ok, true);
       const broken = conforms(methods.search.result, await wire.result("search", { query: "(", regex: true }), "invalid regex search");
       assert.deepEqual([broken.ok, broken.code], [false, "SEARCH_FAILED"]);
-      // Known difference (native/worker/README.md): the native worker's linear-time
-      // engine has no look-around. Pinned here so neither side changes silently.
+      // The worker's linear-time regex engine has no look-around (native/worker/README.md).
+      // Pinned here so it does not change silently.
       const lookahead = conforms(methods.search.result, await wire.result("search", { query: "contract-(?=ready)", regex: true }), "look-ahead search");
-      if (impl.name === "node") assert.equal(lookahead.ok, true, "JavaScript regex supports look-ahead");
-      else assert.deepEqual([lookahead.ok, lookahead.code], [false, "SEARCH_FAILED"], "the native worker refuses look-around");
+      assert.deepEqual([lookahead.ok, lookahead.code], [false, "SEARCH_FAILED"], "the worker refuses look-around");
 
       // ---- input and notifications ----
       conforms(methods.subscribe.result, await wire.result("subscribe", {}), "subscribe");
@@ -245,7 +227,9 @@ for (const impl of impls) {
       conforms(methods["config.update"].result, await wire.result("config.update", { config: resolveWorkerConfig(loadConfig()) }), "config.update");
 
       const diagnostics = conforms(methods.diagnostics.result, await wire.result("diagnostics", {}), "diagnostics");
-      assert.equal(diagnostics.runtime.worker_impl, impl.name);
+      assert.equal(diagnostics.runtime.worker_impl, "rust");
+      assert.equal(diagnostics.config_updates, 1, "the config.update above was counted");
+      assert.deepEqual(diagnostics.retention, { max_disk_bytes: resolveWorkerConfig(loadConfig()).retention_max_disk_bytes, max_age_ms: resolveWorkerConfig(loadConfig()).retention_max_age_ms });
       assert.equal(diagnostics.runtime.worker_protocol_version, WORKER_PROTOCOL_VERSION);
       assert.equal(diagnostics.runtime.worker_build_id, ping.worker_build_id);
       // Generated into the native worker from packages/protocol/constants.ts.
@@ -329,10 +313,9 @@ for (const impl of impls) {
     }
   });
 
-  test(`${impl.name} worker: a boot file from another build is refused and never left behind`, { skip, timeout: 20000 }, async () => {
+  test("worker: a boot file from another build is refused and never left behind", { skip, timeout: 20000 }, async () => {
     ensureStateDirs();
     fs.mkdirSync(workerBootDir(), { recursive: true, mode: 0o700 });
-    const [command, args] = impl.bin ? [impl.bin, []] : [process.execPath, launchArgs(workerEntry())];
     const cases = {
       "an older boot_version": (id: string) => JSON.stringify({ ...workerBoot({ id, generation: 1, cwd: home, cols: 80, rows: 24, command: "echo secret" }), boot_version: 1 }),
       "unparsable JSON": () => "{\"command\": \"echo secret\""
@@ -341,7 +324,7 @@ for (const impl of impls) {
       const id = randomUUID();
       const file = workerBootPath(id);
       atomicWriteFileSync(file, content(id));
-      const child = spawn(command, args, { env: { ...process.env, TERMBRIDGE_WORKER_BOOT: file }, stdio: ["ignore", "ignore", "pipe"] });
+      const child = spawn(workerBin, [], { env: { ...process.env, TERMBRIDGE_WORKER_BOOT: file }, stdio: ["ignore", "ignore", "pipe"] });
       let stderr = "";
       child.stderr!.on("data", (chunk) => { stderr += chunk; });
       const code = await new Promise<number | null>((resolve) => child.once("exit", resolve));
@@ -351,8 +334,7 @@ for (const impl of impls) {
     }
   });
 
-  test(`${impl.name} worker: long-line search matches the daemon's disk search hit for hit`, { skip, timeout: 60000 }, async () => {
-    useImpl(impl);
+  test("worker: long-line search matches the TypeScript disk search hit for hit", { skip, timeout: 60000 }, async () => {
     const id = randomUUID();
     // One 180k-unit line with astral characters, and needles right at the first
     // 64k-unit window cut and inside the overlap, where byte and UTF-16 windowing
@@ -378,7 +360,7 @@ for (const impl of impls) {
         assert.equal(live.ok, true);
         const expected = await reference.search({ query, maxHits: 20 });
         assert.ok(expected.length > 0, `the reference finds ${query.slice(0, 12)}`);
-        assert.deepEqual(live.hits, expected, `${impl.name} hits for ${query.slice(0, 12)} equal the JavaScript reference`);
+        assert.deepEqual(live.hits, expected, `worker hits for ${query.slice(0, 12)} equal the JavaScript reference`);
       }
     } finally {
       try { await wire.result("shutdown", {}); } catch { /* already gone */ }

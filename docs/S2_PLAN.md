@@ -189,7 +189,7 @@ rg "apps/daemon|apps/worker|node-pty|@xterm/headless|TERMBRIDGE_DAEMON_IMPL" --t
 ### P5 文档（半天）
 
 - `INSTALL.md`、`HANDOFF.md`、`TROUBLESHOOTING.md`：删 `TERMBRIDGE_DAEMON_IMPL=typescript` 相关段落；"daemon_impl 显示 typescript" 的排障项改为"找不到 libexec/termbridged"
-- `ARCHITECTURE_REVIEW.md`、`WORKER_PROTOCOL.md`、`RUST_REWRITE_REPORT.md`：`apps/daemon/*.ts` 引用改为 git history 指引
+- `archive/ARCHITECTURE_REVIEW.md`、`WORKER_PROTOCOL.md`、`archive/RUST_REWRITE_REPORT.md`：`apps/daemon/*.ts` 引用改为 git history 指引
 - `native/daemon/README.md`、`native/worker/README.md`：删 TS 对照段和 "Known differences"（已无另一实现可比）
 - `docs/WINDOWS.md`：标注"当前版本不支持，代码在 attic/"
 - `RUST_PHASE2_PLAN.md` 进度行更新；`tests/MIGRATION.md` 标记完成

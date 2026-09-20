@@ -2,9 +2,9 @@
 
 日期：2026-09-15。范围：macOS。Windows 明确不在本阶段（见第 7 节）。
 
-进度：S0 / S1 代码已落地，**本机已 `termbridge install` 为 Rust LaunchAgent**。S2 已开：`tests/MIGRATION.md` + 一批 A 类集成测试改走 `startDaemon`。尚未删 `apps/daemon` / `apps/worker`。S2 的逐步执行清单见 [S2_PLAN.md](S2_PLAN.md)（2026-09-16 功能面核对结论：Rust 与 TS 1:1，无需再迁功能）。
+进度：S0 / S1 / S2 已完成（2026-09-16）。`apps/daemon`、`apps/worker`、`node-pty` 已删除，Rust 是唯一实现；TS 端最后版本在 tag `pre-s2`。S2 的执行清单见 [S2_PLAN.md](S2_PLAN.md)，测试迁移明细见 [tests/MIGRATION.md](../tests/MIGRATION.md)，**TS vs Rust 的最终对照见 [TS_VS_RUST.md](TS_VS_RUST.md)**。下文各节保留为当时的计划；其中提到的 `TERMBRIDGE_DAEMON_IMPL=typescript` 回退在 S2 后已不存在。
 
-上一阶段（[RUST_REWRITE_REPORT.md](RUST_REWRITE_REPORT.md)）交付了 `termbridged` 和 `termbridge-worker`，但它们是**可选**实现：`TERMBRIDGE_DAEMON_BIN` 不设就还是 Node。现在仓库里有两套 daemon、两套 worker、两套测试路径。2026-09-15 修的 6 个问题里有 3 个（祖先目录 chmod、adopt 竞态、sweep_orphans）是"TS 对了、Rust 抄漏了"这一类，说明双实现本身就是缺陷来源。
+上一阶段（[RUST_REWRITE_REPORT.md](archive/RUST_REWRITE_REPORT.md)）交付了 `termbridged` 和 `termbridge-worker`，但它们是**可选**实现：`TERMBRIDGE_DAEMON_BIN` 不设就还是 Node。现在仓库里有两套 daemon、两套 worker、两套测试路径。2026-09-15 修的 6 个问题里有 3 个（祖先目录 chmod、adopt 竞态、sweep_orphans）是"TS 对了、Rust 抄漏了"这一类，说明双实现本身就是缺陷来源。
 
 本阶段的目标只有一个：**让 Rust 成为 macOS 上唯一的 daemon / worker / MCP 实现，把 TS 的对应代码删掉。** 不新增功能。
 
@@ -162,7 +162,7 @@ S2 之后，运行时唯一剩下的 Node 进程就是 `termbridge-mcp`：Codex 
 |---|---|
 | 观察期发现 Rust daemon 在真实环境有 conformance 测不到的问题（如本次 chmod） | 这正是观察期的目的；每发现一个，先在 `daemon.conformance.test.ts` 加黑盒用例再修 |
 | S2 测试迁移时，某些 TS 内部断言在黑盒下无法表达 | 优先扩展 `terminal.diagnostics` 的返回而不是保留白盒测试；实在不行的记入 MIGRATION.md 的 C 类并说明原因 |
-| 删掉 TS daemon 后失去"参照实现" | `golden/ts-daemon.json` + `golden/mcp-tools.json` 就是参照；行为疑问查 git history |
+| 删掉 TS daemon 后失去"参照实现" | `golden/ts-daemon.json` 就是参照（从未生成 `mcp-tools.json`）；行为疑问查 git history |
 | `rmcp` API 不稳定 | 只用 stdio transport 和 `tools/list`、`tools/call` 两个基本能力，锁定小版本 |
 | Node 依赖移除后 `codex-app-server` 仍需要 Node | S3.2a 把它隔离成独立进程，不阻塞主线 |
 
@@ -171,4 +171,4 @@ S2 之后，运行时唯一剩下的 Node 进程就是 `termbridge-mcp`：Codex 
 1. `termbridge install` 在一台没有装过 TermBridge 的 Mac 上执行后，`pgrep -fl node` 中没有 termbridge 相关进程；`pgrep -fl termbridge` 只有 `termbridged`、`termbridge-worker`、`termbridged mcp`。
 2. 仓库中 `apps/` 只剩 `cli` 和（如果走 S3.2a）`codex-mcp`；`native/` 是 daemon、worker、MCP 的唯一实现。
 3. 四套测试（`cargo test`、`npm test`、`test:integration`、`test:conformance`）全绿，且不再有 `:rust` / `:both` 变体，因为只有一种实现。
-4. `docs/RUST_REWRITE_REPORT.md` 第 3 节的基准用新的默认安装重跑一遍，数字写进本文件的附录。
+4. `docs/archive/RUST_REWRITE_REPORT.md` 第 3 节的基准用新的默认安装重跑一遍，数字写进本文件的附录。

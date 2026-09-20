@@ -1,4 +1,4 @@
-//! Project task plans from `.termbridge.json` (packages/project-tasks) and
+//! Project task plans from `.termbridge.json` (formerly packages/project-tasks, removed in S2) and
 //! service readiness probes (FeatureService.taskReady).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -463,6 +463,7 @@ fn http_ok(url: &Url) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn javascript_key_order_puts_indexes_first() {
@@ -476,5 +477,145 @@ mod tests {
         assert_eq!((url.host.as_str(), url.port, url.path.as_str(), url.credentials), ("127.0.0.1", 8080, "/health", false));
         assert_eq!(parse_url("http://[::1]/").unwrap().host, "[::1]");
         assert!(parse_url("http://user:pw@localhost/").unwrap().credentials);
+    }
+
+    /// A fresh project directory; the caller removes it when done.
+    fn project() -> PathBuf {
+        let root = std::env::temp_dir().join(format!("tb-task-plan-{}-{}", std::process::id(), termbridge_common::paths::random_hex(4)));
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    fn write(root: &Path, tasks: Value, groups: Value) {
+        std::fs::write(root.join(".termbridge.json"), serde_json::to_string(&json!({ "version": 1, "tasks": tasks, "groups": groups })).unwrap()).unwrap();
+    }
+
+    fn load(root: &Path, group: Option<&str>, tasks: Option<&[String]>) -> Result<TaskPlan, String> {
+        load_task_plan(&root.display().to_string(), group, tasks)
+    }
+
+    fn error_of(root: &Path, group: Option<&str>) -> String {
+        match load(root, group, None) {
+            Ok(plan) => panic!("plan unexpectedly loaded with order {:?}", plan.order),
+            Err(error) => error,
+        }
+    }
+
+    #[test]
+    fn task_plans_include_dependencies_once_preserve_order_and_resolve_env_references_explicitly() {
+        let root = project();
+        write(
+            &root,
+            json!({
+                "compile": { "command": "build" },
+                "api": { "command": "serve", "type": "service", "depends_on": ["compile"], "ready": { "type": "port", "port": 1234 }, "env": { "PORT": "1234", "TOKEN": { "from_env": "TB_TEST_API_TOKEN" } } },
+                "web": { "command": "web", "depends_on": ["compile", "api"] }
+            }),
+            json!({ "dev": ["web", "api"] }),
+        );
+        let plan = load(&root, Some("dev"), None).unwrap();
+        assert_eq!(plan.order, ["compile", "api", "web"]);
+        assert_eq!(plan.group.as_deref(), Some("dev"));
+        assert_eq!(plan.tasks.len(), 3);
+        assert_eq!(plan.project_root, std::fs::canonicalize(&root).unwrap().display().to_string());
+        assert_eq!(plan.tasks["compile"].cwd, plan.project_root);
+        assert_eq!(plan.digest, crate::layout::sha256_hex(&std::fs::read_to_string(root.join(".termbridge.json")).unwrap()));
+        std::env::remove_var("TB_TEST_API_TOKEN");
+        let missing = task_environment(&plan.tasks["api"]).unwrap_err();
+        assert!(missing.contains("Missing environment reference"), "{missing}");
+        std::env::set_var("TB_TEST_API_TOKEN", "secret fixture");
+        let environment = task_environment(&plan.tasks["api"]).unwrap();
+        std::env::remove_var("TB_TEST_API_TOKEN");
+        assert_eq!(environment, BTreeMap::from([("PORT".to_string(), "1234".to_string()), ("TOKEN".to_string(), "secret fixture".to_string())]));
+        let unknown = error_of(&root, Some("missing"));
+        assert!(unknown.contains("Unknown task group"), "{unknown}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn invalid_plans_fail_before_execution() {
+        let root = project();
+        let cases = [
+            (json!({ "a": { "command": "a", "depends_on": ["b"] }, "b": { "command": "b", "depends_on": ["a"] } }), "cycle"),
+            (json!({ "a": { "command": "a", "depends_on": ["missing"] } }), "Unknown task dependency"),
+            (json!({ "a": { "command": "a", "cwd": ".." } }), "inside the project"),
+            (json!({ "a": { "command": "a", "env": { "TERMBRIDGE_HOME": "evil" } } }), "reserved"),
+            (json!({ "a": { "command": " " } }), "nonempty"),
+            (json!({ "a": { "command": "中".repeat(30000) } }), "64 KiB"),
+            (json!({ "a": { "command": "echo a\u{0}b" } }), "NUL"),
+            (json!({ "a": { "command": "echo a", "env": { "VALUE": "a\u{0}b" } } }), "NUL"),
+            (json!({ "a": { "command": "a", "type": "service", "ready": { "type": "http", "url": "https://example.com/" } } }), "loopback"),
+            (json!({ "a": { "command": "a", "ready": { "type": "port", "port": 80 } } }), "only for services"),
+        ];
+        for (tasks, expected) in cases {
+            write(&root, tasks, json!({}));
+            let error = error_of(&root, None);
+            assert!(error.contains(expected), "expected /{expected}/, got: {error}");
+        }
+        // A symlink that points out of the project is caught after resolution.
+        std::os::unix::fs::symlink(root.parent().unwrap(), root.join("outside")).unwrap();
+        write(&root, json!({ "a": { "command": "a", "cwd": "outside" } }), json!({}));
+        let error = error_of(&root, None);
+        assert!(error.contains("inside the project"), "{error}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_plan_schema_is_strict_and_selection_is_a_group_or_task_names() {
+        let root = project();
+        let file = root.join(".termbridge.json");
+        let missing = error_of(&root, None);
+        assert!(missing.contains("ENOENT"), "{missing}");
+        std::fs::write(&file, r#"{"version":2,"tasks":{"a":{"command":"a"}}}"#).unwrap();
+        assert!(error_of(&root, None).contains("version"));
+        std::fs::write(&file, "{").unwrap();
+        assert!(error_of(&root, None).starts_with("SyntaxError"));
+        write(&root, json!({ "a": { "command": "a", "bogus": 1 } }), json!({}));
+        assert!(error_of(&root, None).contains("Unrecognized key"));
+        write(&root, json!({}), json!({}));
+        assert!(error_of(&root, None).contains("Expected 1–30 project tasks"));
+        write(&root, json!({ "bad name": { "command": "a" } }), json!({}));
+        assert!(error_of(&root, None).contains("Invalid key in record"));
+        write(&root, json!({ "a": { "command": "a" } }), json!({ "g": [] }));
+        assert!(error_of(&root, None).contains("1 to 30 task names"));
+        write(&root, json!({ "a": { "command": "a", "type": "batch" } }), json!({}));
+        assert!(error_of(&root, None).contains("tasks.a.type"));
+        write(&root, json!({ "a": { "command": "a", "ready": { "type": "port", "port": 0 } } }), json!({}));
+        assert!(error_of(&root, None).contains("tasks.a.ready.port"));
+        write(&root, json!({ "a": { "command": "a" }, "b": { "command": "b" } }), json!({ "g": ["a"] }));
+        let both = load(&root, Some("g"), Some(&["b".to_string()])).err().unwrap_or_default();
+        assert!(both.contains("not both"), "{both}");
+        assert_eq!(load(&root, None, Some(&["b".to_string()])).unwrap().order, ["b"]);
+        assert_eq!(load(&root, Some("g"), None).unwrap().order, ["a"]);
+        assert_eq!(load(&root, Some(""), Some(&[])).unwrap().order, ["a", "b"], "empty selections mean every task");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn omitted_fields_take_their_defaults_and_literals_are_masked_in_the_plan_view() {
+        let root = project();
+        write(
+            &root,
+            json!({
+                "a": { "command": "a" },
+                "svc": { "command": "s", "type": "service", "ready": { "type": "log", "pattern": "ready" }, "env": { "K": "v", "R": { "from_env": "HOME" } }, "keep_awake": true }
+            }),
+            json!({}),
+        );
+        let plan = load(&root, None, None).unwrap();
+        assert_eq!(plan.order, ["a", "svc"]);
+        assert!(plan.group.is_none());
+        let a = &plan.tasks["a"];
+        assert_eq!((a.kind.as_str(), a.timeout_ms, a.keep_awake, a.depends_on.is_empty(), a.env.is_empty(), a.ready.is_none()), ("command", 300_000, None, true, true, true));
+        assert_eq!(a.cwd, plan.project_root);
+        let svc = &plan.tasks["svc"];
+        assert_eq!((svc.kind.as_str(), svc.keep_awake, svc.ready.as_ref().map(|r| r.timeout_ms)), ("service", Some(true), Some(30_000)));
+        let view = plan.masked_json();
+        assert_eq!(view["order"], json!(["a", "svc"]));
+        assert_eq!(view["tasks"]["svc"]["env"], json!({ "K": "<literal>", "R": { "from_env": "HOME" } }));
+        assert_eq!(view["tasks"]["svc"]["ready"], json!({ "type": "log", "pattern": "ready", "timeout_ms": 30000 }));
+        assert_eq!(view["tasks"]["a"]["timeout_ms"], json!(300000));
+        assert_eq!(view["group"], Value::Null);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -1,4 +1,4 @@
-//! terminal.read results (apps/daemon/read-format.ts) and tb1 cursors.
+//! terminal.read results (formerly apps/daemon/read-format.ts, removed in S2) and tb1 cursors.
 
 use serde_json::Value;
 

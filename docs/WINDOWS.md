@@ -1,4 +1,6 @@
-# TermBridge — Windows 使用说明
+# TermBridge — Windows 使用说明（历史）
+
+> **当前版本不支持 Windows。** daemon / worker 只有 macOS 上的 Rust 实现。PowerShell、ConPTY、原生 Codex 标签捕获的最后可运行代码在 [attic/](../attic/README.md)。下文是历史使用说明，仓库路径和启动命令可能已失效。
 
 给 Codex 用的本机终端桥。两件事：
 

@@ -9,8 +9,6 @@ import { startDaemon, stopDaemon, type DaemonProcess } from "../helpers/daemon-p
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), "tb-command-runs-"));
 process.env.TERMBRIDGE_HOME = home;
-process.env.TERMBRIDGE_DISABLE_NATIVE = "1";
-
 const { DaemonClient } = await import("../../packages/ipc-client/index.js");
 const { readSavedRun } = await import("../../packages/command-runs/index.js");
 const { killHomeWorkers } = await import("../helpers/cleanup.js");
@@ -121,7 +119,7 @@ test("zsh prompt hooks still execute after a failed tracked command", { skip: pr
     await h.finish(prepared.run!);
     const failed = await h.start("false"); assert.equal((await h.finish(failed.run!)).exit_code, 1);
     const deadline = Date.now() + 3000;
-    const { OutputStore } = await import("../../packages/output-store/index.js");
+    const { OutputStore } = await import("../helpers/reference/output-store.js");
     const store = OutputStore.open(h.id, 1)!;
     try {
       let hits = [];

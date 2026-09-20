@@ -89,14 +89,16 @@ pub async fn kill_tree(pid: i32, hangup: bool) {
 }
 
 thread_local! {
-    static INDEPENDENCE: RefCell<Option<(i64, u64, Value)>> = const { RefCell::new(None) };
+    static INDEPENDENCE: RefCell<Option<(libc::pid_t, u64, Value)>> = const { RefCell::new(None) };
 }
 
-/// Ancestors of `pid` (nearest first) and whether any looks like Codex or
-/// termbridge-mcp. Cached for 30 s.
-pub async fn independence_report(pid: i64) -> Value {
+/// This daemon's ancestors (nearest first) and whether any looks like Codex
+/// or termbridge-mcp. Reparenting invalidates the 30 s cache immediately.
+pub async fn independence_report() -> Value {
+    let pid = std::process::id() as i64;
+    let parent = unsafe { libc::getppid() };
     let now = termbridge_common::util::now_ms();
-    if let Some(cached) = INDEPENDENCE.with(|c| c.borrow().as_ref().filter(|(p, at, _)| *p == pid && now.saturating_sub(*at) < 30_000).map(|(_, _, v)| v.clone())) {
+    if let Some(cached) = INDEPENDENCE.with(|c| c.borrow().as_ref().filter(|(p, at, _)| *p == parent && now.saturating_sub(*at) < 30_000).map(|(_, _, v)| v.clone())) {
         return cached;
     }
     let forbidden_name = Regex::new(r"(?i)^(codex|chatgpt|termbridge-mcp)(\.exe)?$").expect("static regex");
@@ -130,6 +132,30 @@ pub async fn independence_report(pid: i64) -> Value {
     }
     let ancestry: Vec<Value> = chain.into_iter().map(|(p, pp, name, cmd)| Value::Object(obj! { "pid" => p, "ppid" => pp, "name" => name, "cmd" => cmd })).collect();
     let value = Value::Object(obj! { "independent" => independent, "reason" => reason, "ancestry" => ancestry });
-    INDEPENDENCE.with(|c| *c.borrow_mut() = Some((pid, now, value.clone())));
+    INDEPENDENCE.with(|c| *c.borrow_mut() = Some((parent, now, value.clone())));
     value
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn independence_cache_is_reused_while_the_parent_is_unchanged() {
+        let parent = unsafe { libc::getppid() };
+        let cached = serde_json::json!({ "independent": false, "reason": "cached ancestor" });
+        INDEPENDENCE.with(|c| *c.borrow_mut() = Some((parent, crate::util::now_ms(), cached.clone())));
+        assert_eq!(independence_report().await, cached);
+    }
+
+    #[tokio::test]
+    async fn a_changed_parent_invalidates_the_independence_cache_without_waiting() {
+        let parent = unsafe { libc::getppid() };
+        let cached = serde_json::json!({ "independent": false, "reason": "previous parent" });
+        INDEPENDENCE.with(|c| *c.borrow_mut() = Some((parent + 1, crate::util::now_ms(), cached.clone())));
+        let refreshed = independence_report().await;
+        assert_ne!(refreshed, cached);
+        assert_eq!(refreshed["ancestry"][0]["pid"], std::process::id());
+        assert_eq!(refreshed["ancestry"][0]["ppid"], parent);
+    }
 }

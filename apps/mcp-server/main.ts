@@ -33,6 +33,9 @@ function createServer(): McpServer {
   );
   const session = new IpcSession();
   let ready: Promise<void> | null = null;
+  // A persistent stdio connection can outlive the daemon. Only the next tool
+  // call starts it again; an in-flight request is never replayed.
+  session.onClose = () => { ready = null; };
 
   function ensureReady(): Promise<void> {
     if (!ready) {

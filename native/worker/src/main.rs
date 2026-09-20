@@ -1,7 +1,7 @@
-//! TermBridge per-terminal worker, a drop-in replacement for
-//! apps/worker/main.ts. Both implement packages/worker-protocol: the daemon
-//! spawns either with the same boot file, talks to it over the same framed
-//! JSON-RPC socket, and reads the same journal, checkpoint, exit and meta files.
+//! TermBridge per-terminal worker (formerly apps/worker/main.ts, removed in
+//! S2). It implements packages/worker-protocol: the daemon spawns it with a
+//! boot file, talks to it over a framed JSON-RPC socket, and reads the journal,
+//! checkpoint, exit and meta files it writes.
 
 mod boot;
 mod lifecycle;

@@ -9,8 +9,8 @@ import { after, test } from "node:test";
 const home = fs.mkdtempSync(`${os.tmpdir()}/tb-flush-`);
 process.env.TERMBRIDGE_HOME = home;
 
-const { spawnWorkerProcess, waitForWorker } = await import("../../apps/daemon/worker-spawn.js");
-const { WorkerClient } = await import("../../apps/daemon/worker-client.js");
+const { spawnWorkerProcess, waitForWorker } = await import("../helpers/worker-process.js");
+const { WorkerClient } = await import("../helpers/worker-client.js");
 const { processExists } = await import("../../packages/process-control/index.js");
 const { killHomeWorkers } = await import("../helpers/cleanup.js");
 

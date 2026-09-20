@@ -1,5 +1,4 @@
 import { joinedOutput } from "../helpers/shell.js";
-import { onlyWorker } from "../helpers/worker-impl.js";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -10,20 +9,14 @@ import { after, test } from "node:test";
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), "tb-posix-"));
 process.env.TERMBRIDGE_HOME = home;
-const diagnosticsSink = process.env.TERMBRIDGE_DIAGNOSTICS_FILE
-  || path.resolve("review-artifacts/isolated-diagnostics.jsonl");
-fs.mkdirSync(path.dirname(diagnosticsSink), { recursive: true });
-process.env.TERMBRIDGE_DIAGNOSTICS_FILE = diagnosticsSink;
-const { spawnWorkerProcess, waitForWorker } = await import("../../apps/daemon/worker-spawn.js");
-const { WorkerClient } = await import("../../apps/daemon/worker-client.js");
+const { spawnWorkerProcess, waitForWorker } = await import("../helpers/worker-process.js");
+const { WorkerClient } = await import("../helpers/worker-client.js");
 const { processExists } = await import("../../packages/process-control/index.js");
 const { quotePosixArg } = await import("../../packages/platform/index.js");
-const { sendCtrlC, spawnManagedPty } = await import("../../packages/terminal-core/index.js");
-const { stripAnsi } = await import("../../packages/protocol/index.js");
-const { interruptForegroundGroup, processStartTime, terminalProcessGroups } =
-  await import("../../packages/process-control/index.js");
+const { terminalProcessGroups } = await import("../../packages/process-control/index.js");
+const { diagnosticsPath } = await import("../../packages/diagnostics/index.js");
 const { killHomeWorkers } = await import("../helpers/cleanup.js");
-const { readTerminalExit } = await import("../../packages/output-store/exit.js");
+const { readTerminalExit } = await import("../helpers/reference/disk.js");
 
 // recent_output only reflects output that already reached the disk segment, so
 // every wait here is bounded by the worker's write chain, not by the shell. Under
@@ -226,20 +219,26 @@ test("a managed zsh uses TERMBRIDGE_ZDOTDIR instead of the host ZDOTDIR", {
   process.env.TERMBRIDGE_SHELL = "/bin/zsh";
   process.env.ZDOTDIR = host;
   process.env.TERMBRIDGE_ZDOTDIR = isolated;
+  const id = randomUUID();
+  spawnWorkerProcess({ id, generation: 1, cwd: home, cols: 80, rows: 24, command: `printf 'zdot-%s\\n' "$ZDOTDIR"; ${joinedOutput("zdot-", "done")}` });
+  const meta = await waitForWorker(id, 10000, 1);
+  const client = new WorkerClient(meta.pipe);
   let output = "";
-  const { pty } = spawnManagedPty({
-    cwd: home, cols: 80, rows: 24,
-    initialCommand: `printf 'zdot-%s\\n' "$ZDOTDIR"`
-  });
-  pty.onData((data: string) => { output += data; });
   try {
+    await client.connect();
     await until(
-      async () => output.includes(`zdot-${isolated}`),
-      () => `managed shell did not use TERMBRIDGE_ZDOTDIR; tail=${JSON.stringify(output.slice(-200))}`
+      async () => {
+        output = (await client.request<{ recent_output_plain: string }>("inspect")).recent_output_plain;
+        return output.includes("zdot-done");
+      },
+      () => `managed shell never ran its initial command; tail=${JSON.stringify(output.slice(-200))}`
     );
+    assert.ok(output.includes(`zdot-${isolated}`), `managed shell did not use TERMBRIDGE_ZDOTDIR; tail=${JSON.stringify(output.slice(-200))}`);
     assert.equal(output.includes("HOST_ZSHRC_LEAK"), false, "host ZDOTDIR leaked into the managed shell");
   } finally {
-    try { pty.kill(); } catch { /* already gone */ }
+    try { await client.request("shutdown"); } catch { /* already exited */ }
+    client.close();
+    killHomeWorkers();
     if (previousZdotdir === undefined) delete process.env.ZDOTDIR;
     else process.env.ZDOTDIR = previousZdotdir;
     if (previousTbZdotdir === undefined) delete process.env.TERMBRIDGE_ZDOTDIR;
@@ -250,37 +249,37 @@ test("a managed zsh uses TERMBRIDGE_ZDOTDIR instead of the host ZDOTDIR", {
 
 // A soft stop signals the terminal's foreground process group -- but only when
 // a job actually holds it, because signalling an idle zsh at its prompt leaves
-// it unable to read the next command. The shell also owns the terminal while it
-// is forking; that window is the deferred-handoff case below.
+// it unable to read the next command.
 test("a soft stop signals the foreground job's group and leaves an idle shell alone", {
   skip: process.platform !== "darwin", timeout: 60000
 }, async () => {
-  process.env.TERMBRIDGE_SHELL = "/bin/zsh";
-  let output = "";
-  const { pty } = spawnManagedPty({ cwd: home, cols: 100, rows: 24, initialCommand: "export PS1='tb-test> '" });
-  const startedAt = processStartTime(pty.pid);
-  pty.onData((data: string) => { output += data; });
+  const { meta, client } = await startManagedShell("/bin/zsh");
+  const prompt = async () => (await client.request<{ recent_output_plain: string }>("inspect")).recent_output_plain;
   try {
-    await until(async () => output.includes("tb-test> "), "shell never reached its prompt");
-    const idle = terminalProcessGroups(pty.pid);
+    const idle = terminalProcessGroups(meta.ptyPid!);
     assert.ok(idle, "the shell's process groups are readable");
     assert.equal(idle.foreground, idle.own, "an idle shell owns its own terminal");
-    assert.equal(interruptForegroundGroup(pty.pid, startedAt), false, "an idle shell must not be signalled");
+    // An idle shell at its prompt: the stop is a no-op and the next command still runs.
+    await client.request("stop", { force: false });
+    await client.request("send", { text: joinedOutput("idle-", "survived"), submit: true });
+    await until(async () => (await prompt()).includes("idle-survived"), "the soft stop on an idle shell broke its prompt");
 
-    pty.write("sleep 60\r");
+    await client.request("send", { text: "sleep 60", submit: true });
     await until(async () => {
-      const groups = terminalProcessGroups(pty.pid);
+      const groups = terminalProcessGroups(meta.ptyPid!);
       return Boolean(groups && groups.foreground !== groups.own);
     }, "the job never took the terminal foreground");
-    const jobGroup = terminalProcessGroups(pty.pid)!.foreground;
-    sendCtrlC(pty, startedAt);
+    const jobGroup = terminalProcessGroups(meta.ptyPid!)!.foreground;
+    await client.request("stop", { force: false });
     await until(async () => !processExists(jobGroup), "the soft stop left the foreground job running");
     await until(
-      async () => terminalProcessGroups(pty.pid)?.foreground === idle.own,
+      async () => terminalProcessGroups(meta.ptyPid!)?.foreground === idle.own,
       "the shell never took its terminal back"
     );
   } finally {
-    try { pty.kill(); } catch { /* already gone */ }
+    try { await client.request("shutdown"); } catch { /* already exited */ }
+    client.close();
+    killHomeWorkers();
   }
 });
 
@@ -352,52 +351,56 @@ test("set_keep_awake toggles the idle-sleep assertion on a live worker", {
 // `printf x; sleep 60` reaches the terminal from the shell itself, so a stop can
 // arrive while the shell still owns the foreground and the job has not forked.
 // The interrupt byte then hits the shell, and zsh goes on to wait for the child
-// it starts next: the job runs to completion and no prompt comes back. Freezing
-// the process group the instant the builtin's output lands makes that window
-// deterministic instead of a few-percent flake.
+// it starts next: the job runs to completion and no prompt comes back. The
+// shell holds that window open itself: it ignores INT while a builtin idles
+// for 400 ms, then restores the trap and forks the job, so the byte lands on
+// the shell and the job takes the terminal afterwards, deterministically.
 test("a soft stop still interrupts a job that takes the terminal after the byte is written", {
   skip: process.platform !== "darwin", timeout: 60000
 }, async () => {
-  process.env.TERMBRIDGE_SHELL = "/bin/zsh";
+  const { meta, client } = await startManagedShell("/bin/zsh");
+  const shellPid = meta.ptyPid!;
+  const diagnosticsSink = diagnosticsPath();
   let output = "";
-  const { pty } = spawnManagedPty({ cwd: home, cols: 100, rows: 24, initialCommand: "export PS1='tb-test> '" });
-  const startedAt = processStartTime(pty.pid);
-  pty.onData((data: string) => { output += data; });
   try {
-    await until(async () => output.includes("tb-test> "), "shell never reached its prompt");
-    output = "";
-    let frozen = false;
-    pty.onData((data: string) => {
-      if (frozen || !(output + data).includes("busy-started")) return;
-      frozen = true;
-      try { process.kill(-pty.pid, "SIGSTOP"); } catch { /* already gone */ }
+    client.onNotification = (note) => {
+      if (note.method === "terminal.output") output += note.params.data;
+    };
+    await client.request("subscribe", {});
+    await client.request("send", {
+      text: "printf '%s%s\\n' 'busy-' 'started'; trap '' INT; read -t 0.4 -k 1; trap - INT; sleep 45",
+      submit: true
     });
-    pty.write("printf '%s%s\\n' 'busy-' 'started'; sleep 45\r");
-    await until(async () => frozen, "the builtin's output never arrived");
+    await until(async () => output.includes("busy-started"), "the builtin's output never arrived");
 
-    const groups = terminalProcessGroups(pty.pid);
+    const groups = terminalProcessGroups(shellPid);
     assert.ok(groups, "the shell's process groups are readable");
     assert.equal(groups.foreground, groups.own, "the job must not have taken the terminal yet");
 
-    const diagOffset = fs.existsSync(diagnosticsSink) ? fs.statSync(diagnosticsSink).size : 0;
-    const pending = sendCtrlC(pty, startedAt);
-    assert.ok(pending, "a declined foreground gate must leave a deferred interrupt");
-    try { process.kill(-pty.pid, "SIGCONT"); } catch { /* already gone */ }
+    await client.request("stop", { force: false });
 
-    await until(async () => stripAnsi(output).trimEnd().endsWith("tb-test>"), "the deferred interrupt never restored the prompt");
+    await until(async () => (await client.request<{ recent_output_plain: string }>("inspect")).recent_output_plain.trimEnd().endsWith("tb-test>"), "the deferred interrupt never restored the prompt");
     const alive = execFileSync("/bin/ps", ["-axo", "pid=,ppid=,command="], { encoding: "utf8" })
-      .split("\n").filter((line) => line.trim().split(/\s+/)[1] === String(pty.pid) && line.includes("sleep 45"));
+      .split("\n").filter((line) => line.trim().split(/\s+/)[1] === String(shellPid) && line.includes("sleep 45"));
     assert.equal(alive.length, 0, "the job outlived the soft stop");
-    const added = fs.existsSync(diagnosticsSink)
-      ? fs.readFileSync(diagnosticsSink, "utf8").slice(diagOffset)
-      : "";
-    const diagRows = added.trim().split("\n").filter(Boolean).map((line) => JSON.parse(line) as { outcome?: string });
+    // The sink rotates at 1 MB, so match on the shell pid across both files
+    // rather than slicing from a byte offset. The watch records its outcome
+    // when it fires or when its window expires, so give it the window.
+    const softStopRows = () => [diagnosticsSink, `${diagnosticsSink}.1`]
+      .filter((file) => fs.existsSync(file))
+      .flatMap((file) => fs.readFileSync(file, "utf8").split("\n"))
+      .filter((line) => line.includes('"kind":"soft_stop"') && line.includes(`"shell_pid":${shellPid},`))
+      .map((line) => JSON.parse(line) as { outcome?: string });
+    await until(async () => softStopRows().length > 0, "the soft stop never recorded an outcome", 3000);
+    const diagRows = softStopRows();
     assert.ok(
       diagRows.some((row) => row.outcome === "deferred_fired"),
-      `deferred interrupt must record deferred_fired, last=${JSON.stringify(diagRows.slice(-5))}`
+      `deferred interrupt must record deferred_fired, rows=${JSON.stringify(diagRows.slice(-5))}`
     );
   } finally {
-    try { process.kill(-pty.pid, "SIGKILL"); } catch { /* already gone */ }
+    try { await client.request("shutdown"); } catch { /* already exited */ }
+    client.close();
+    killHomeWorkers();
   }
 });
 
@@ -491,14 +494,12 @@ for (const request of ["stop", "shutdown"] as const) {
 }
 
 // A shell that exits on its own is a closed terminal: what it left in its
-// session is hung up, and a job started with nohup keeps running. Only the
-// native worker can find those jobs: once the shell exits the kernel detaches
-// them from the tty, and only their session id still ties them to it.
+// session is hung up, and a job started with nohup keeps running. Once the
+// shell exits the kernel detaches those jobs from the tty, and only their
+// session id still ties them to it.
 for (const shell of ["/bin/zsh", "/bin/bash"]) {
   test(`${shell}: a shell that exits on its own hangs up the jobs it leaves behind, but not nohup'd ones`, {
-    skip: process.platform !== "darwin"
-      ? "macOS only"
-      : onlyWorker("rust", "the TypeScript worker cannot read another process's session id"),
+    skip: process.platform !== "darwin",
     timeout: 60000
   }, async () => {
     const { meta, client, pidOf, quoted } = await startManagedShell(shell);

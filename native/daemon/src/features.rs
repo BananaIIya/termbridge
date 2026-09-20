@@ -1,5 +1,5 @@
 //! Tracked commands, activity events, history, diagnostics and project task
-//! groups (apps/daemon/features.ts).
+//! groups (formerly apps/daemon/features.ts, removed in S2).
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -401,6 +401,7 @@ impl Daemon {
                     "generation" => row.generation,
                     "status" => row.status,
                     "reachable" => self.has_live(&row.id),
+                    "attach_clients" => self.listener_count(&row.id),
                     "exit_code" => row.exit_code,
                     "exit_signal" => row.exit_signal,
                     "termination_reason" => row.termination_reason,
@@ -807,5 +808,31 @@ impl Daemon {
             }
         }
         self.ticking.set(false);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::daemon::BUILD_ID;
+
+    #[test]
+    fn a_native_worker_from_a_rebuilt_binary_counts_as_a_mixed_build() {
+        let worker = json!({ "runtime": { "build_id": BUILD_ID, "worker_impl": "rust", "worker_build_id": "old" } });
+        assert!(!mixed_worker_build(&worker, Some("old")));
+        assert!(mixed_worker_build(&worker, Some("new")));
+        assert!(!mixed_worker_build(&worker, None), "no binary to compare against");
+        assert!(mixed_worker_build(&json!({ "runtime": { "build_id": "another-daemon" } }), None));
+        assert!(!mixed_worker_build(&json!({ "runtime": { "build_id": BUILD_ID, "worker_impl": "node", "worker_build_id": BUILD_ID } }), Some("new")));
+        assert!(!mixed_worker_build(&Value::Null, Some("new")));
+    }
+
+    #[test]
+    fn a_worker_without_a_build_id_is_unknown_rather_than_mixed() {
+        assert!(!mixed_worker_build(&json!({ "runtime": {} }), Some("new")));
+        assert!(!mixed_worker_build(&json!({ "runtime": { "build_id": "" } }), Some("new")));
+        assert!(!mixed_worker_build(&json!({ "pid": 7 }), Some("new")));
+        let unreported = json!({ "runtime": { "build_id": BUILD_ID, "worker_impl": "rust", "worker_build_id": "" } });
+        assert!(!mixed_worker_build(&unreported, Some("new")), "a worker that did not report its binary build is not called mixed");
     }
 }

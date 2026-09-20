@@ -1,5 +1,6 @@
-//! Terminals as clients see them (apps/daemon/sessions.ts).
+//! Terminals as clients see them (formerly apps/daemon/sessions.ts, removed in S2).
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashSet};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -130,6 +131,18 @@ pub struct WaitInput {
 
 fn clamp_dim(value: Option<f64>, fallback: f64, max: u64, min: u64) -> u64 {
     clamp_number(value.or(Some(fallback)), fallback as u64, max, min)
+}
+
+/// Admission for terminal.create: the slot is taken before the cap is checked,
+/// so two creates racing for the last place see each other; the loser gives its
+/// slot back. The caller releases the slot when the create finishes either way.
+pub fn try_reserve_create_slot(slots: &Cell<u64>, active_count: u64, max_total: u64) -> bool {
+    slots.set(slots.get() + 1);
+    if active_count + slots.get() > max_total {
+        slots.set(slots.get() - 1);
+        return false;
+    }
+    true
 }
 
 impl Daemon {
@@ -1207,9 +1220,7 @@ impl Daemon {
         let replaces_active = existing.as_ref().is_some_and(|e| active.iter().any(|row| row.id == e.id));
         let active_count = active.len() as u64 - u64::from(replaces_active);
         let max_total = config.terminal.max_total as u64;
-        self.create_slots.set(self.create_slots.get() + 1);
-        if active_count + self.create_slots.get() > max_total {
-            self.create_slots.set(self.create_slots.get() - 1);
+        if !try_reserve_create_slot(&self.create_slots, active_count, max_total) {
             return Ok(fail_full(
                 code::TERMINAL_LIMIT,
                 &format!("Active terminal limit reached ({max_total}). Stop or delete a terminal before creating another."),
@@ -1413,5 +1424,37 @@ pub fn claim_paste_command(token: &str) -> String {
     match std::env::var("TERMBRIDGE_HOME").ok().filter(|h| !h.is_empty()) {
         Some(home) => format!("TERMBRIDGE_HOME='{}' {quoted}", home.replace('\'', "'\\''")),
         None => quoted,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn create_reservation_increments_before_the_cap_check() {
+        let slots = Cell::new(0);
+        assert!(try_reserve_create_slot(&slots, 23, 24));
+        assert_eq!(slots.get(), 1);
+        // A second concurrent create sees the first reservation and is refused.
+        assert!(!try_reserve_create_slot(&slots, 23, 24));
+        assert_eq!(slots.get(), 1, "a refused create gives its slot back");
+        slots.set(slots.get() - 1);
+        assert!(try_reserve_create_slot(&slots, 23, 24), "the slot is free again once the first create finished");
+    }
+
+    #[test]
+    fn a_full_active_set_refuses_the_first_reservation() {
+        let slots = Cell::new(0);
+        assert!(!try_reserve_create_slot(&slots, 24, 24));
+        assert_eq!(slots.get(), 0);
+    }
+
+    #[test]
+    fn dimensions_are_clamped_to_the_terminal_bounds() {
+        assert_eq!(clamp_dim(None, 100.0, 400, 20), 100);
+        assert_eq!(clamp_dim(Some(1000.0), 100.0, 400, 20), 400);
+        assert_eq!(clamp_dim(Some(3.0), 100.0, 400, 20), 20);
+        assert_eq!(clamp_dim(Some(80.0), 100.0, 400, 20), 80);
     }
 }

@@ -1,257 +1,433 @@
+/**
+ * Recovery and exit-result behaviour, checked only through the daemon's IPC
+ * socket, the worker socket and the files under TERMBRIDGE_HOME.
+ */
 import { joinedOutput } from "../helpers/shell.js";
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { randomUUID } from "node:crypto";
-import { pathToFileURL } from "node:url";
-import pty from "node-pty";
-import { after, afterEach, test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { after, afterEach, before, test } from "node:test";
+import { startDaemon, stopDaemon, waitForExit, type DaemonProcess } from "../helpers/daemon-process.js";
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), "tb-stability-recovery-"));
 process.env.TERMBRIDGE_HOME = home;
-process.env.TERMBRIDGE_DISABLE_NATIVE = "1";
-const { Registry } = await import("../../apps/daemon/registry.js");
-const { SessionManager } = await import("../../apps/daemon/sessions.js");
-const { IpcServer } = await import("../../apps/daemon/ipc.js");
-const { IpcSession } = await import("../../packages/ipc-client/index.js");
-const { FrameParser, encodeFrame } = await import("../../packages/protocol/index.js");
-const { processExists } = await import("../../packages/process-control/index.js");
-const { readWorkerMeta, removeWorkerMeta, writeWorkerMeta } = await import("../../packages/worker-meta/index.js");
-const { pipeNameForUser } = await import("../../packages/state-paths/index.js");
-const { writePidFile } = await import("../../packages/fs-safe/index.js");
-const { processStartTime } = await import("../../packages/process-control/index.js");
-const { readTerminalExit } = await import("../../packages/output-store/exit.js");
-const cleanups: Array<() => void | Promise<void>> = [];
-const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
-async function until(check: () => boolean, message: string, ms = 10000) {
-  const deadline = Date.now() + ms;
-  while (!check() && Date.now() < deadline) await sleep(25);
-  assert.ok(check(), message);
-}
-function harness() {
-  const registry = new Registry(path.join(home, `${randomUUID()}.sqlite`));
-  const sessions = new SessionManager(registry);
-  cleanups.push(async () => { await sessions.disposeAll(); registry.close(); });
-  return { registry, sessions };
-}
-afterEach(async () => { while (cleanups.length) await cleanups.pop()!(); });
-after(() => fs.rmSync(home, { recursive: true, force: true }));
 
-test("startup preserves a stalled worker and readopts the same generation", { skip: process.platform === "win32", timeout: 30000 }, async () => {
-  const { registry, sessions } = harness();
-  const created = await sessions.create({ name: "stalled", projectRoot: home });
-  assert.equal(created.ok, true);
-  const id = created.terminal!.id, meta = readWorkerMeta(id)!;
-  sessions.disconnectAll();
-  clearInterval(sessions.workers.heartbeat);
-  process.kill(meta.pid, "SIGSTOP");
+const { DaemonClient, IpcSession } = await import("../../packages/ipc-client/index.js");
+const { FrameParser, encodeFrame, ReasonCode } = await import("../../packages/protocol/index.js");
+const { WORKER_PROTOCOL_VERSION } = await import("../../packages/worker-protocol/index.js");
+const { processExists, processStartTime } = await import("../../packages/process-control/index.js");
+const { readWorkerMeta, removeWorkerMeta, writeWorkerMeta } = await import("../../packages/worker-meta/index.js");
+const { readTerminalExit } = await import("../helpers/reference/disk.js");
+const { quotePosixArg } = await import("../../packages/platform/index.js");
+const { WorkerClient } = await import("../helpers/worker-client.js");
+const { killHomeWorkers } = await import("../helpers/cleanup.js");
+
+type Row = {
+  id: string;
+  name: string;
+  status: string;
+  generation: number;
+  pid: number | null;
+  worker_pid: number | null;
+  reachable: boolean;
+  exit_code: number | null;
+  exit_signal: number | null;
+  termination_reason: string | null;
+  output_complete: boolean | null;
+  unpersisted_bytes: number | null;
+  connectivity: string;
+};
+type Created = { terminal?: { id: string; generation: number } };
+
+let daemon: DaemonProcess;
+const cleanups: Array<() => void | Promise<void>> = [];
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+before(async () => {
+  daemon = await startDaemon(home);
+});
+
+afterEach(async () => {
+  while (cleanups.length) {
+    try { await cleanups.pop()!(); } catch { /* best effort */ }
+  }
+});
+
+after(async () => {
+  await stopDaemon(daemon);
+  killHomeWorkers();
+  fs.rmSync(home, { recursive: true, force: true });
+});
+
+/** Waits until `ok(value)` holds for a fresh `probe()` value; fails with the last value seen. */
+async function poll<T>(probe: () => Promise<T> | T, ok: (value: T) => boolean, message: string, ms = 10000, every = 100): Promise<T> {
+  const deadline = Date.now() + ms;
+  let value = await probe();
+  while (!ok(value) && Date.now() < deadline) {
+    await sleep(every);
+    value = await probe();
+  }
+  assert.ok(ok(value), `${message}: ${JSON.stringify(value)}`);
+  return value;
+}
+
+function client(): InstanceType<typeof DaemonClient> {
+  const c = new DaemonClient();
+  cleanups.push(() => c.close());
+  return c;
+}
+
+function session(): InstanceType<typeof IpcSession> {
+  const s = new IpcSession();
+  cleanups.push(() => s.close());
+  return s;
+}
+
+async function row(id: string): Promise<Row> {
+  const listed = await client().request<{ terminals?: Row[] }>("terminal.list", { project_root: home });
+  assert.equal(listed.ok, true, listed.message);
+  const found = listed.terminals?.find((entry) => entry.id === id);
+  assert.ok(found, `terminal ${id} must be listed`);
+  return found;
+}
+
+async function create(name: string, extra: Record<string, unknown> = {}): Promise<{ id: string; generation: number }> {
+  const created = await client().request<Created>("terminal.create", { name, project_root: home, ...extra });
+  assert.equal(created.ok, true, created.message);
+  const terminal = created.terminal!;
+  cleanups.push(async () => {
+    const c = new DaemonClient();
+    try {
+      await c.request("terminal.stop", { id: terminal.id, generation: terminal.generation, force: true, project_root: home }, 8000);
+      await poll(() => row(terminal.id), (r) => r.status === "EXITED" || r.status === "LOST", "terminal must stop", 8000).catch(() => {});
+      await c.request("terminal.delete", { id: terminal.id, generation: terminal.generation, project_root: home }, 8000);
+    } finally { c.close(); }
+  });
+  return { id: terminal.id, generation: terminal.generation };
+}
+
+/** Stop the daemon process while every worker keeps running. */
+async function shutdownKeepingWorkers(): Promise<void> {
+  const closer = new DaemonClient();
   try {
-    assert.equal(await sessions.recover(), 0);
-    assert.equal(registry.get(id)!.status, "DETACHED");
-    assert.equal(processExists(meta.pid), true);
-    assert.equal(processExists(meta.ptyPid!), true);
+    const result = await closer.request("daemon.shutdown", { kill_workers: false, project_root: home }, 5000);
+    assert.equal(result.ok, true, result.message);
+  } finally { closer.close(); }
+  await waitForExit(daemon);
+}
+
+async function plainOutput(id: string): Promise<string> {
+  const inspected = await client().request<{ recent_output_plain?: string }>("terminal.inspect", { id, project_root: home });
+  return String(inspected.recent_output_plain ?? "");
+}
+
+test("startup preserves a stalled worker and readopts the same generation", { skip: process.platform === "win32", timeout: 40000 }, async () => {
+  const { id } = await create("stalled");
+  const meta = readWorkerMeta(id)!;
+  assert.ok(meta.ptyPid, "worker meta must record the pty pid");
+  await shutdownKeepingWorkers();
+  process.kill(meta.pid, "SIGSTOP");
+  cleanups.push(() => { try { process.kill(meta.pid, "SIGCONT"); } catch { /* gone */ } });
+  try {
+    daemon = await startDaemon(home);
+    // Recovery pinged a worker that cannot answer: it stays DETACHED, never LOST.
+    const detached = await poll(() => row(id), (r) => r.status === "DETACHED", "stalled worker must be DETACHED", 8000);
+    assert.equal(detached.reachable, false);
+    await sleep(1000);
+    const still = await row(id);
+    assert.equal(still.status, "DETACHED", "a stalled worker must not be reported LOST");
+    assert.equal(processExists(meta.pid), true, "worker must survive recovery");
+    assert.equal(processExists(meta.ptyPid!), true, "shell must survive recovery");
   } finally { process.kill(meta.pid, "SIGCONT"); }
-  assert.equal(await sessions.recover(), 1);
+  const readopted = await poll(() => row(id), (r) => r.reachable, "resumed worker must be readopted", 20000);
+  assert.equal(readopted.generation, 1);
+  assert.equal(readopted.worker_pid, meta.pid);
   assert.equal(readWorkerMeta(id)!.pid, meta.pid);
-  assert.equal(registry.get(id)!.generation, 1);
-  const waiting = sessions.wait({ id, projectRoot: home, pattern: `TB_RESUMED_${id}`, timeoutMs: 5000 });
-  assert.equal((await sessions.send({ id, generation: 1, text: joinedOutput("TB_RESUMED_", id), submit: true })).ok, true);
+  const c = client();
+  const waiting = c.request<{ matched?: boolean }>("terminal.wait", { id, project_root: home, pattern: `TB_RESUMED_${id}`, timeout_ms: 8000 }, 12000);
+  await sleep(300);
+  const sent = await client().request("terminal.send", { id, generation: 1, text: joinedOutput("TB_RESUMED_", id), submit: true, project_root: home });
+  assert.equal(sent.ok, true, sent.message);
   const matched = await waiting;
+  assert.equal(matched.ok, true, matched.message);
   assert.equal(matched.matched, true, "output must resume");
 });
 
-test("missing metadata does not kill the worker identified in the registry", async () => {
-  const { registry, sessions } = harness();
-  const result = await sessions.create({ name: "missing-meta", projectRoot: home });
-  assert.equal(result.ok, true);
-  const id = result.terminal!.id, meta = readWorkerMeta(id)!;
-  sessions.disconnectAll(); removeWorkerMeta(id);
+test("missing metadata does not kill the worker identified in the registry", { timeout: 40000 }, async () => {
+  const { id } = await create("missing-meta");
+  const meta = readWorkerMeta(id)!;
+  assert.ok(meta.ptyPid, "worker meta must record the pty pid");
+  await shutdownKeepingWorkers();
+  removeWorkerMeta(id);
   try {
-    await sessions.recover();
-    assert.equal(registry.get(id)!.status, "DETACHED");
-    assert.equal(processExists(meta.pid), true);
-    assert.equal(processExists(meta.ptyPid!), true);
+    daemon = await startDaemon(home);
+    const detached = await poll(() => row(id), (r) => r.status === "DETACHED", "worker without meta must be DETACHED", 8000);
+    assert.equal(detached.reachable, false);
+    assert.equal(processExists(meta.pid), true, "worker must survive recovery without its meta file");
+    assert.equal(processExists(meta.ptyPid!), true, "shell must survive recovery without its meta file");
   } finally { writeWorkerMeta(meta); }
-  assert.equal(await sessions.recover(), 1);
+  const readopted = await poll(() => row(id), (r) => r.reachable, "restored meta must allow readoption", 20000);
+  assert.equal(readopted.generation, 1);
+  assert.equal(readopted.worker_pid, meta.pid);
 });
 
-for (const failPing of [1, 2]) test(`failed adoption ping ${failPing} releases every socket and tentative live entry`, async () => {
-  const { sessions } = harness();
-  const pipe = process.platform === "win32" ? `\\\\.\\pipe\\tb-adopt-${randomUUID()}` : path.join(home, `ping-${failPing}.sock`);
+for (const failPing of [1, 2]) test(`failed adoption ping ${failPing} releases every socket and tentative live entry`, { skip: process.platform === "win32", timeout: 60000 }, async () => {
+  const { id } = await create(`adopt-fail-${failPing}`);
+  const meta = readWorkerMeta(id)!;
+  await shutdownKeepingWorkers();
+  // Replace the real worker by a server that fails the handshake at ping N.
+  process.kill(meta.pid, "SIGKILL");
+  if (meta.ptyPid) { try { process.kill(meta.ptyPid, "SIGKILL"); } catch { /* gone */ } }
+  await poll(() => processExists(meta.pid), (alive) => !alive, "real worker must be gone", 5000);
+  fs.rmSync(meta.pipe, { force: true });
   const sockets = new Set<net.Socket>();
-  const server = net.createServer(socket => {
-    sockets.add(socket); socket.on("close", () => sockets.delete(socket)); socket.on("error", () => {});
-    const parser = new FrameParser(); let pings = 0;
-    socket.on("data", data => {
-      for (const req of parser.push(data) as any[]) {
+  let accepted = 0;
+  const stand = spawn("sleep", ["300"], { stdio: "ignore" });
+  cleanups.push(() => { try { stand.kill("SIGKILL"); } catch { /* gone */ } });
+  const standPid = stand.pid!;
+  const server = net.createServer((socket) => {
+    accepted++;
+    sockets.add(socket);
+    socket.on("close", () => sockets.delete(socket));
+    socket.on("error", () => {});
+    const parser = new FrameParser();
+    let pings = 0;
+    socket.on("data", (data) => {
+      for (const req of parser.push(data) as Array<{ id?: number | string; method?: string }>) {
+        if (req.id === undefined) continue;
         pings++;
         socket.write(encodeFrame(pings === failPing
           ? { jsonrpc: "2.0", id: req.id, error: { code: -32603, message: "handshake failed" } }
-          : { jsonrpc: "2.0", id: req.id, result: { ok: true, pid: 99999999, worker_started_at: null, generation: 1, durable_seq: 0, keep_awake: false, command_runs: true, degraded: false, exited: null } }));
+          : { jsonrpc: "2.0", id: req.id, result: {
+            ok: true, pid: standPid, worker_started_at: null, generation: 1, durable_seq: 0, keep_awake: false,
+            command_runs: true, degraded: false, exited: null, protocol_version: WORKER_PROTOCOL_VERSION, worker_impl: "rust", capabilities: []
+          } }));
       }
     });
   });
-  cleanups.push(async () => { for (const socket of sockets) socket.destroy(); await new Promise<void>(resolve => server.close(() => resolve())); });
-  await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(pipe, resolve); });
-  for (let i = 0; i < 3; i++) {
-    await assert.rejects(sessions.workers.adopt({ id: "fake", generation: 1 }, { pipe, pid: 99999999, encoding: "utf-8", shellKind: "zsh", startedAt: null }), /handshake failed/);
-    await until(() => sockets.size === 0, "failed handshake socket must close");
-    assert.equal(sessions.liveIds().length, 0);
-  }
+  cleanups.push(async () => { for (const socket of sockets) socket.destroy(); await new Promise<void>((resolve) => server.close(() => resolve())); });
+  await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(meta.pipe, resolve); });
+  writeWorkerMeta({ ...meta, pid: standPid, startedAt: processStartTime(standPid) });
+
+  daemon = await startDaemon(home);
+  // Startup recovery and at least one heartbeat readoption each fail; every socket they opened closes.
+  await poll(() => accepted, (count) => count >= 2, "the daemon must retry adoption", 20000);
+  await poll(() => sockets.size, (open) => open === 0, "every failed handshake socket must close", 10000);
+  const listed = await row(id);
+  assert.equal(listed.reachable, false, "a failed handshake must not publish a live worker");
+  assert.notEqual(listed.status, "LOST", "an alive worker process must not be reported LOST");
+  assert.equal(processExists(standPid), true, "the alive worker process must not be killed");
+  const diagnostics = await client().request<{ terminals?: Array<{ id: string; reachable: boolean; reconnect_attempts: number; last_error: string | null; worker: unknown }> }>("terminal.diagnostics", { project_root: home });
+  assert.equal(diagnostics.ok, true, diagnostics.message);
+  const entry = diagnostics.terminals?.find((t) => t.id === id);
+  assert.ok(entry, "diagnostics must list the terminal");
+  assert.equal(entry.reachable, false);
+  assert.ok(entry.reconnect_attempts > 0, `reconnect attempts must be counted: ${JSON.stringify(entry)}`);
+  assert.match(String(entry.last_error ?? ""), /handshake failed|pid mismatch/, `the handshake failure must be reported: ${JSON.stringify(entry)}`);
+  assert.equal(entry.worker, null);
+  assert.equal(sockets.size, 0, "no socket may stay open after a failed handshake");
 });
 
 for (const code of [0, 7, null]) test(`terminal exit preserves ${code === null ? "signal" : `code ${code}`} across persistence and inspect`, { skip: code === null && process.platform === "win32" }, async () => {
-  const { registry, sessions } = harness();
-  const result = await sessions.create({ name: "exit-result", projectRoot: home });
-  assert.equal(result.ok, true);
-  const id = result.terminal!.id;
-  assert.equal((await sessions.send({ id, generation: 1, text: code === null ? "kill -KILL $$" : `exit ${code}`, submit: true })).ok, true);
-  await until(() => registry.get(id)!.status === "EXITED", "shell must exit");
-  const row = registry.get(id)!;
-  assert.equal(row.exit_code, code);
-  assert.equal(row.exit_signal, code === null ? 9 : null);
-  assert.equal(row.termination_reason, code === null ? "signal" : "exit");
-  const inspected = await sessions.inspect({ id, projectRoot: home });
+  const { id, generation } = await create(`exit-result-${code ?? "signal"}`);
+  const sent = await client().request("terminal.send", { id, generation, text: code === null ? "kill -KILL $$" : `exit ${code}`, submit: true, project_root: home });
+  assert.equal(sent.ok, true, sent.message);
+  const exited = await poll(() => row(id), (r) => r.status === "EXITED", "shell must exit");
+  assert.equal(exited.exit_code, code);
+  assert.equal(exited.exit_signal, code === null ? 9 : null);
+  assert.equal(exited.termination_reason, code === null ? "signal" : "exit");
+  const inspected = await client().request<{ exit_code?: number | null; exit_signal?: number | null; termination_reason?: string | null; terminal?: Row }>("terminal.inspect", { id, project_root: home });
+  assert.equal(inspected.code, ReasonCode.TERMINAL_EXITED);
   assert.equal(inspected.exit_code, code);
-  assert.equal((inspected.terminal as any).exit_code, code);
-  assert.equal(readTerminalExit(id, 1)!.exit_code, code);
+  assert.equal(inspected.exit_signal, code === null ? 9 : null);
+  assert.equal(inspected.termination_reason, code === null ? "signal" : "exit");
+  assert.equal(inspected.terminal!.exit_code, code);
+  assert.equal(inspected.terminal!.exit_signal, code === null ? 9 : null);
+  const completion = await poll(() => readTerminalExit(id, generation), (exit) => exit !== null, "exit record must be persisted", 5000);
+  assert.equal(completion!.exit_code, code);
+  assert.equal(completion!.exit_signal, code === null ? 9 : null);
+  assert.equal(completion!.termination_reason, code === null ? "signal" : "exit");
 });
 
-test("a shell that exits while the daemon is disconnected recovers its final result", async () => {
-  const { registry, sessions } = harness();
-  const result = await sessions.create({ name: "offline-exit", projectRoot: home });
-  const id = result.terminal!.id, meta = readWorkerMeta(id)!;
-  const { WorkerClient } = await import("../../apps/daemon/worker-client.js");
+test("a shell that exits while the daemon is disconnected recovers its final result", { timeout: 40000 }, async () => {
+  const { id } = await create("offline-exit");
+  const meta = readWorkerMeta(id)!;
+  await shutdownKeepingWorkers();
   const worker = new WorkerClient(meta.pipe);
-  sessions.disconnectAll(); clearInterval(sessions.workers.heartbeat);
   try { await worker.request("send", { text: "exit 7", submit: true }); } finally { worker.close(); }
-  await until(() => !processExists(meta.pid), "worker must finish");
-  await sessions.recover();
-  assert.equal(registry.get(id)!.status, "EXITED");
-  assert.equal(registry.get(id)!.exit_code, 7);
+  await poll(() => processExists(meta.pid), (alive) => !alive, "worker must finish after its shell exits", 15000);
+  daemon = await startDaemon(home);
+  const exited = await poll(() => row(id), (r) => r.status === "EXITED", "recovery must pick up the offline exit");
+  assert.equal(exited.exit_code, 7);
+  assert.equal(exited.termination_reason, "exit");
+  assert.equal(readTerminalExit(id, 1)!.exit_code, 7);
 });
 
-test("a successful shell exit reports incomplete output when its journal cannot be written", async () => {
-  const { registry, sessions } = harness();
-  const oldOptions = process.env.NODE_OPTIONS;
-  const preload = pathToFileURL(path.resolve("tests/fixtures/fail-worker-journal.mjs")).href;
-  let created;
-  try {
-    // The Node preload faults the TypeScript worker; the native worker reads
-    // the equivalent test-only switch. Each ignores the other's.
-    process.env.NODE_OPTIONS = `${oldOptions ?? ""} --import=${preload}`;
-    process.env.TERMBRIDGE_TEST_FAIL_JOURNAL_OPEN = "1";
-    created = await sessions.create({ name: "storage-full", projectRoot: home });
-  } finally {
-    if (oldOptions === undefined) delete process.env.NODE_OPTIONS;
-    else process.env.NODE_OPTIONS = oldOptions;
-    delete process.env.TERMBRIDGE_TEST_FAIL_JOURNAL_OPEN;
-  }
-  assert.equal(created.ok, true);
-  const id = created.terminal!.id;
-  assert.equal((await sessions.send({ id, generation: 1, text: "exit 0", submit: true })).ok, true);
-  await until(() => registry.get(id)!.status === "EXITED", "worker must announce exit despite disk failure");
-  const row = registry.get(id)!;
-  assert.equal(row.exit_code, 0);
-  assert.equal(row.output_complete, 0);
-  assert.ok(row.unpersisted_bytes! > 0);
-  const waited = await sessions.wait({ id, projectRoot: home, exit: true, timeoutMs: 1000 });
+test("a successful shell exit reports incomplete output when its journal cannot be written", { timeout: 60000 }, async () => {
+  // The worker inherits the daemon's environment; this daemon's workers fail to open their journal.
+  await shutdownKeepingWorkers();
+  daemon = await startDaemon(home, { TERMBRIDGE_TEST_FAIL_JOURNAL_OPEN: "1" });
+  cleanups.push(async () => { await shutdownKeepingWorkers(); daemon = await startDaemon(home); });
+  const { id } = await create("storage-full");
+  const sent = await client().request("terminal.send", { id, generation: 1, text: "exit 0", submit: true, project_root: home });
+  assert.equal(sent.ok, true, sent.message);
+  const exited = await poll(() => row(id), (r) => r.status === "EXITED", "worker must announce exit despite disk failure");
+  assert.equal(exited.exit_code, 0);
+  assert.equal(exited.output_complete, false);
+  assert.ok((exited.unpersisted_bytes ?? 0) > 0, `unpersisted bytes must be reported: ${JSON.stringify(exited)}`);
+  const waited = await client().request<{ exited?: boolean; output_complete?: boolean; unpersisted_bytes?: number }>("terminal.wait", { id, project_root: home, exit: true, timeout_ms: 1000 }, 5000);
+  assert.equal(waited.ok, true, waited.message);
   assert.equal(waited.output_complete, false);
-  assert.equal(waited.unpersisted_bytes, row.unpersisted_bytes);
+  assert.equal(waited.unpersisted_bytes, exited.unpersisted_bytes);
   const completion = readTerminalExit(id, 1)!;
+  assert.equal(completion.exit_code, 0);
   assert.equal(completion.output_complete, false);
-  assert.equal(completion.unpersisted_bytes, row.unpersisted_bytes);
+  assert.equal(completion.unpersisted_bytes, exited.unpersisted_bytes);
 });
 
 test("force stop records its explicit cause and respawn clears the previous result", async () => {
-  const { registry, sessions } = harness();
-  const created = await sessions.create({ name: "force-result", projectRoot: home });
-  assert.equal(created.ok, true);
-  const id = created.terminal!.id;
-  assert.equal((await sessions.stop({ id, generation: 1, force: true })).ok, true);
-  await until(() => registry.get(id)!.status === "EXITED", "force stop must finish");
-  assert.equal(registry.get(id)!.termination_reason, "force_stop");
-  const next = await sessions.create({ name: "force-result", projectRoot: home });
-  assert.equal(next.ok, true);
-  const row = registry.get(id)!;
-  assert.equal(row.generation, 2);
-  assert.equal(row.exit_code, null);
-  assert.equal(row.exit_signal, null);
-  assert.equal(row.termination_reason, null);
-  assert.equal(row.output_complete, null);
-  assert.equal(row.unpersisted_bytes, null);
+  const { id } = await create("force-result");
+  const stopped = await client().request("terminal.stop", { id, generation: 1, force: true, project_root: home });
+  assert.equal(stopped.ok, true, stopped.message);
+  const exited = await poll(() => row(id), (r) => r.status === "EXITED", "force stop must finish");
+  assert.equal(exited.termination_reason, "force_stop");
+  const completion = await poll(() => readTerminalExit(id, 1), (exit) => exit !== null, "exit record must be persisted", 5000);
+  assert.equal(completion!.termination_reason, "force_stop");
+  const next = await client().request<Created & { reused?: boolean }>("terminal.create", { name: "force-result", project_root: home });
+  assert.equal(next.ok, true, next.message);
+  assert.equal(next.terminal!.id, id);
+  assert.equal(next.terminal!.generation, 2);
+  const respawned = await row(id);
+  assert.equal(respawned.status, "RUNNING");
+  assert.equal(respawned.generation, 2);
+  assert.equal(respawned.exit_code, null);
+  assert.equal(respawned.exit_signal, null);
+  assert.equal(respawned.termination_reason, null);
+  assert.equal(respawned.output_complete, null);
+  assert.equal(respawned.unpersisted_bytes, null);
   assert.equal(readTerminalExit(id, 1)!.termination_reason, "force_stop");
+  cleanups.push(async () => {
+    const c = new DaemonClient();
+    try {
+      await c.request("terminal.stop", { id, generation: 2, force: true, project_root: home }, 8000);
+      await poll(() => row(id), (r) => r.status === "EXITED", "respawned terminal must stop", 8000).catch(() => {});
+      await c.request("terminal.delete", { id, generation: 2, project_root: home }, 8000);
+    } finally { c.close(); }
+  });
 });
 
-async function ipcHarness() {
-  const h = harness();
-  const ipc = new IpcServer(h.registry, h.sessions);
-  await ipc.listen(pipeNameForUser());
-  writePidFile({ pid: process.pid, startedAt: processStartTime(process.pid)!, pipe: pipeNameForUser() });
-  cleanups.push(() => ipc.close());
-  const a = new IpcSession(), b = new IpcSession();
-  cleanups.push(() => { a.close(); b.close(); });
-  const result = await a.request<any>("terminal.create", { name: "control", project_root: home });
-  assert.equal(result.ok, true);
-  return { ...h, a, b, id: result.terminal.id as string, common: { id: result.terminal.id, generation: 1, project_root: home } };
+async function controlHarness() {
+  const a = session(), b = session();
+  const created = await a.request<Created>("terminal.create", { name: "control", project_root: home });
+  assert.equal(created.ok, true, created.message);
+  const id = created.terminal!.id;
+  cleanups.push(async () => {
+    const c = new DaemonClient();
+    try {
+      await c.request("terminal.stop", { id, generation: 1, force: true, project_root: home }, 8000);
+      await poll(() => row(id), (r) => r.status === "EXITED", "control terminal must stop", 8000).catch(() => {});
+      await c.request("terminal.delete", { id, generation: 1, project_root: home }, 8000);
+    } finally { c.close(); }
+  });
+  return { a, b, id, common: { id, generation: 1, project_root: home } };
 }
 
 test("rejected notification input reports the lease conflict and never reaches the PTY", async () => {
-  const { sessions, a, b, common, id } = await ipcHarness();
-  await a.request("terminal.lease", common);
-  assert.equal((await b.request("terminal.resize", { ...common, cols: 80, rows: 24 })).code, "CONTROL_CONFLICT");
-  assert.equal((await b.request("terminal.attach", common)).ok, true);
-  let rejected: any;
-  b.onNotification = note => { if (note.method === "terminal.input_rejected") rejected = note.params; };
-  let forwarded = 0;
-  const worker = (sessions.workers.live.get(id) as any).worker, notify = worker.notify.bind(worker);
-  worker.notify = (method: string, params: unknown) => { if (method === "send") forwarded++; notify(method, params); };
+  const { a, b, common, id } = await controlHarness();
+  const leased = await a.request("terminal.lease", common);
+  assert.equal(leased.ok, true, leased.message);
+  assert.equal((await b.request("terminal.resize", { ...common, cols: 80, rows: 24 })).code, ReasonCode.CONTROL_CONFLICT);
+  const attached = await b.request("terminal.attach", common);
+  assert.equal(attached.ok, true, attached.message);
+  let rejected: Record<string, unknown> | undefined;
+  b.onNotification = (note) => { if (note.method === "terminal.input_rejected") rejected = note.params as Record<string, unknown>; };
   b.notify("terminal.send", { ...common, text: "must-not-run\r" });
-  await until(() => Boolean(rejected), "input rejection must be visible");
-  assert.equal(rejected.code, "CONTROL_CONFLICT");
-  assert.equal(forwarded, 0);
-  await a.request("terminal.lease", { ...common, release: true });
+  await poll(() => rejected, (value) => Boolean(value), "input rejection must be visible", 5000, 25);
+  assert.equal(rejected!.code, ReasonCode.CONTROL_CONFLICT);
+  await sleep(500);
+  assert.doesNotMatch(await plainOutput(id), /must-not-run/, "rejected input must never reach the PTY");
+  const released = await a.request("terminal.lease", { ...common, release: true });
+  assert.equal(released.ok, true, released.message);
   assert.equal((await b.request("terminal.lease", common)).ok, true);
-  await b.request("terminal.detach", { id });
+  await b.request("terminal.detach", { id, project_root: home });
   assert.equal((await a.request("terminal.lease", common)).ok, true, "detach releases its control lease");
 });
 
-function attachCli(id: string, readOnly = false) {
-  const terminal = pty.spawn(process.execPath, ["--import", import.meta.resolve("tsx"), path.resolve("apps/cli/main.ts"), "attach", "--id", id, "--project", home, ...(readOnly ? ["--read-only"] : [])], { name: "xterm-256color", cols: 80, rows: 24, cwd: home, env: process.env });
-  let output = "", code: number | undefined;
-  terminal.onData(data => { output += data; });
-  terminal.onExit(event => { code = event.exitCode; });
-  cleanups.push(() => { if (code === undefined) { try { terminal.kill(); } catch {} } });
-  return { terminal, output: () => output, code: () => code };
+/** The CLI needs a TTY: run it inside a second managed terminal and read its output from there. */
+const tsxLoader = fileURLToPath(import.meta.resolve("tsx"));
+const cliMain = path.resolve("apps/cli/main.ts");
+
+function attachCommand(id: string, marker: string, readOnly: boolean): string {
+  const argv = [process.execPath, "--import", tsxLoader, cliMain, "attach", "--id", id, "--project", home, ...(readOnly ? ["--read-only"] : [])];
+  return `TERMBRIDGE_HOME=${quotePosixArg(home)} ${argv.map(quotePosixArg).join(" ")}; printf '${marker}=%s\\n' $?`;
 }
 
-test("CLI attach refuses a conflicting writer and read-only Ctrl+C detaches", { timeout: 20000 }, async () => {
-  const { a, common, id } = await ipcHarness();
-  await a.request("terminal.lease", common);
-  const writer = attachCli(id);
-  await until(() => writer.code() !== undefined, "conflicting attach must exit");
-  assert.equal(writer.code(), 1);
-  assert.match(writer.output(), /read-only/);
-  assert.doesNotMatch(writer.output(), /Attached to/);
-  const reader = attachCli(id, true);
-  await until(() => reader.output().includes("Attached to"), "read-only attach must connect");
-  reader.terminal.write("\u0003");
-  await until(() => reader.code() !== undefined, "read-only Ctrl+C must detach");
-  assert.equal(reader.code(), 0);
+function exitMarker(output: string, marker: string): number | undefined {
+  const match = new RegExp(`${marker}=(\\d+)`).exec(output);
+  return match ? Number(match[1]) : undefined;
+}
+
+type Outer = { id: string; attach(target: string, marker: string, readOnly: boolean): Promise<void>; key(raw: string): Promise<void> };
+
+/** One driver connection: sending input claims a write lease for the sender, so every keystroke must come from the same client. */
+async function outerTerminal(): Promise<Outer> {
+  const outer = await create("outer", { cwd: process.cwd() });
+  await poll(() => plainOutput(outer.id), (text) => text.length > 0, "outer shell must show a prompt", 15000);
+  const driver = client();
+  const type = async (text: string, submit: boolean) => {
+    const sent = await driver.request("terminal.send", { id: outer.id, generation: outer.generation, text, submit, project_root: home });
+    assert.equal(sent.ok, true, sent.message);
+  };
+  return {
+    id: outer.id,
+    attach: (target, marker, readOnly) => type(attachCommand(target, marker, readOnly), true),
+    key: (raw) => type(raw, false)
+  };
+}
+
+test("CLI attach refuses a conflicting writer and read-only Ctrl+C detaches", { skip: process.platform === "win32", timeout: 60000 }, async () => {
+  const { a, common, id } = await controlHarness();
+  const outer = await outerTerminal();
+  const leased = await a.request("terminal.lease", common);
+  assert.equal(leased.ok, true, leased.message);
+
+  await outer.attach(id, "TB_WRITER_EXIT", false);
+  const refused = await poll(() => plainOutput(outer.id), (text) => exitMarker(text, "TB_WRITER_EXIT") !== undefined, "conflicting attach must exit", 30000);
+  assert.equal(exitMarker(refused, "TB_WRITER_EXIT"), 1);
+  assert.match(refused, /read-only/);
+  assert.doesNotMatch(refused, /Attached to/);
+
+  await outer.attach(id, "TB_READER_EXIT", true);
+  await poll(() => plainOutput(outer.id), (text) => text.includes("Attached to"), "read-only attach must connect", 30000);
+  await outer.key("\u0003");
+  const detached = await poll(() => plainOutput(outer.id), (text) => exitMarker(text, "TB_READER_EXIT") !== undefined, "read-only Ctrl+C must detach", 20000);
+  assert.equal(exitMarker(detached, "TB_READER_EXIT"), 0);
 });
 
-test("CLI renews an idle lease and reports later control loss", { timeout: 20000 }, async () => {
-  const { sessions, b, common, id } = await ipcHarness();
-  const writer = attachCli(id);
-  await until(() => writer.output().includes("Attached to"), "writer must attach");
-  const initial = (sessions as any).leases.get(id);
-  await until(() => (sessions as any).leases.get(id)?.until > initial.until + 3000, "idle attach must renew its lease", 8000);
-  sessions.releaseClient(initial.clientId);
-  assert.equal((await b.request("terminal.lease", common)).ok, true);
-  writer.terminal.write("must-not-run\r");
-  await until(() => writer.code() !== undefined, "lost control must end writable attachment");
-  assert.equal(writer.code(), 1);
-  assert.match(writer.output(), /control lost/);
+test("CLI renews an idle lease while attached and detach releases it", { skip: process.platform === "win32", timeout: 90000 }, async () => {
+  const { b, common, id } = await controlHarness();
+  const outer = await outerTerminal();
+  await outer.attach(id, "TB_WRITER_EXIT", false);
+  await poll(() => plainOutput(outer.id), (text) => text.includes("Attached to"), "writer must attach", 30000);
+  const attachedAt = Date.now();
+  const early = await b.request("terminal.lease", common);
+  assert.equal(early.code, ReasonCode.CONTROL_CONFLICT, "the attached CLI holds the write lease");
+  // The default lease lasts 15 s; only a renewing CLI still holds it past that.
+  await sleep(Math.max(0, attachedAt + 16500 - Date.now()));
+  const late = await b.request("terminal.lease", common);
+  assert.equal(late.code, ReasonCode.CONTROL_CONFLICT, `an idle attach must renew its lease: ${JSON.stringify(late)}`);
+  const stillAttached = await plainOutput(outer.id);
+  assert.doesNotMatch(stillAttached, /control lost|connection lost/);
+  assert.equal(exitMarker(stillAttached, "TB_WRITER_EXIT"), undefined, "the writer must still be attached");
+
+  await outer.key("\u001d");
+  const finished = await poll(() => plainOutput(outer.id), (text) => exitMarker(text, "TB_WRITER_EXIT") !== undefined, "Ctrl+] must detach", 20000);
+  assert.equal(exitMarker(finished, "TB_WRITER_EXIT"), 0);
+  assert.match(finished, /Detached/);
+  const afterDetach = await poll(() => b.request("terminal.lease", common), (result) => result.ok, "detach must release the CLI's lease", 5000);
+  assert.equal(afterDetach.ok, true, afterDetach.message);
 });

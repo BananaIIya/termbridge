@@ -99,19 +99,7 @@ export function defaultStateRoot(): string {
   return path.join(os.homedir(), ".local", "share", "termbridge");
 }
 
-let pinnedStateRoot: string | null = null;
-
-/**
- * A worker's state root is whatever its boot file says, not what its
- * environment would derive. Pinned once at startup; every path computed in the
- * process afterwards (private-dir guards, diagnostics) agrees with the daemon's.
- */
-export function pinStateRoot(root: string): void {
-  pinnedStateRoot = path.resolve(root);
-}
-
 export function stateRoot(): string {
-  if (pinnedStateRoot) return pinnedStateRoot;
   if (process.env.TERMBRIDGE_HOME) {
     return path.resolve(process.env.TERMBRIDGE_HOME);
   }

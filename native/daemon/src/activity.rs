@@ -1,5 +1,5 @@
 //! Command runs, project activity events and task groups
-//! (apps/daemon/activity-store.ts), in the registry database.
+//! (formerly apps/daemon/activity-store.ts, removed in S2), in the registry database.
 
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{Map, Value};
@@ -249,5 +249,99 @@ mod tests {
         let mut retry = run.clone();
         retry["run_id"] = Value::from("run-2");
         assert_eq!(store.reserve_run("/project", &retry).unwrap(), run, "a retry must return the original reservation");
+    }
+
+    fn memory_store() -> Connection {
+        let db = Connection::open_in_memory().unwrap();
+        ActivityStore::ensure_schema(&db).unwrap();
+        db
+    }
+
+    #[test]
+    fn event_cursors_resume_stay_project_scoped_and_expose_expired_prefixes() {
+        let db = memory_store();
+        let store = ActivityStore { db: &db };
+        store.append("a", "run.completed", Some("t1"), Some(1), serde_json::json!({ "exit_code": 0 }));
+        store.append("b", "run.completed", Some("private"), Some(1), serde_json::json!({ "secret": "fixture" }));
+        let first = store.events("a", 0, 1);
+        let first_events = first["events"].as_array().unwrap();
+        assert_eq!(first_events.len(), 1);
+        assert_eq!(first_events[0]["terminal_id"], "t1");
+        let first_id = first_events[0]["event_id"].as_i64().unwrap();
+        let cursor = first["next_cursor"].as_str().unwrap().to_string();
+        assert_eq!(cursor, event_cursor("a", first_id));
+        let error = parse_event_cursor("b", Some(&cursor)).unwrap_err();
+        assert!(error.contains("another project"), "{error}");
+        assert_eq!(parse_event_cursor("a", Some(&cursor)).unwrap(), first_id);
+        assert!(store.events("a", first_id, 10)["events"].as_array().unwrap().is_empty());
+
+        db.execute_batch("BEGIN").unwrap();
+        for i in 0..(MAX_PROJECT_EVENTS + 2) {
+            store.append("a", "output.ready", Some("t1"), Some(1), serde_json::json!({ "latest_seq": i }));
+        }
+        db.execute_batch("COMMIT").unwrap();
+        let next = store.events("a", first_id, 2);
+        assert_eq!(next["gap"], true, "the cursor points before the retention boundary");
+        assert_eq!(next["has_more"], true);
+        assert!(next["events"].as_array().unwrap().iter().all(|event| event["event_id"].as_i64().unwrap() > first_id));
+        let kept: i64 = db.query_row("SELECT COUNT(*) FROM activity_events WHERE project_key = 'a'", [], |row| row.get(0)).unwrap();
+        assert_eq!(kept, MAX_PROJECT_EVENTS);
+        let other: i64 = db.query_row("SELECT COUNT(*) FROM activity_events WHERE project_key = 'b'", [], |row| row.get(0)).unwrap();
+        assert_eq!(other, 1, "retention is per project");
+        let end = parse_event_cursor("a", Some(&event_cursor("a", 9_007_199_254_740_991))).unwrap();
+        assert!(store.events("a", end, 1)["events"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn event_cursor_parsing_rejects_malformed_and_foreign_cursors() {
+        assert_eq!(parse_event_cursor("a", None).unwrap(), 0);
+        assert_eq!(parse_event_cursor("a", Some("")).unwrap(), 0);
+        for bad in ["tbe0:0000000000000000:1", "tbe1:short:1", "tbe1:0000000000000000:", "tbe1:0000000000000000:x1", &event_cursor("a", 1).to_uppercase(), &event_cursor("a", 9_007_199_254_740_992)] {
+            assert!(parse_event_cursor("a", Some(bad)).is_err(), "{bad} must be rejected");
+        }
+        assert!(parse_event_cursor("b", Some(&event_cursor("a", 1))).is_err());
+        assert_eq!(parse_event_cursor("a", Some(&event_cursor("a", 42))).unwrap(), 42);
+    }
+
+    fn queued(run_id: &str, operation: &str, command: &str) -> Value {
+        serde_json::json!({
+            "run_id": run_id, "operation_id": operation, "terminal_id": "t", "generation": 1, "command": command, "status": "QUEUED",
+            "created_at": 1, "started_at": null, "ended_at": null, "cwd_start": null, "cwd_end": null, "exit_code": null, "reason": null, "start_seq": 1, "end_seq": null
+        })
+    }
+
+    #[test]
+    fn duplicate_operation_keeps_the_first_reservation_and_forgetting_frees_a_queued_row() {
+        let db = memory_store();
+        let store = ActivityStore { db: &db };
+        let a = queued("run-a", "op", "true");
+        let b = queued("run-b", "op", "true");
+        assert_eq!(store.reserve_run("project", &a).unwrap()["run_id"], "run-a");
+        assert_eq!(store.reserve_run("project", &b).unwrap()["run_id"], "run-a");
+        store.forget_reservation("run-a");
+        assert_eq!(store.run("run-a"), None);
+        assert_eq!(store.reserve_run("project", &b).unwrap()["run_id"], "run-b");
+        // A run that started is history, not a reservation, and stays.
+        let mut started = b.clone();
+        started["status"] = Value::from("RUNNING");
+        store.update_run(&started);
+        store.forget_reservation("run-b");
+        assert_eq!(store.run("run-b").unwrap()["status"], "RUNNING");
+    }
+
+    #[test]
+    fn large_command_previews_are_truncated_in_lists_but_kept_in_full() {
+        let db = memory_store();
+        let store = ActivityStore { db: &db };
+        let command = "\n".repeat(65000);
+        store.reserve_run("project", &queued("run-large", "large", &command)).unwrap();
+        let preview = &store.runs("project", None, None, 10)[0];
+        assert_eq!(preview["command_truncated"], true);
+        assert_eq!(preview["command"].as_str().unwrap().len(), 4096);
+        assert_eq!(store.run_by_operation("project", "large").unwrap()["command"].as_str().unwrap(), command);
+        store.reserve_run("project", &queued("run-small", "small", "true")).unwrap();
+        let small = store.runs("project", Some("t"), Some(1), 10).into_iter().find(|run| run["run_id"] == "run-small").unwrap();
+        assert_eq!(small["command_truncated"], false);
+        assert_eq!(small["command"], "true");
     }
 }

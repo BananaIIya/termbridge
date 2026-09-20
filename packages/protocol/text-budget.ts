@@ -16,12 +16,3 @@ export function jsonTextPrefix(text: string, budget: number): string {
   }
   return text.slice(0, low);
 }
-
-export function utf8Prefix(text: string, maxBytes: number, maxLines = Number.MAX_SAFE_INTEGER): string {
-  const bytes = Buffer.from(text);
-  let end = Math.min(bytes.length, maxBytes);
-  while (end > 0 && end < bytes.length && (bytes[end]! & 0xc0) === 0x80) end--;
-  let lines = 0;
-  for (let i = 0; i < end; i++) if (bytes[i] === 10 && ++lines >= maxLines) { end = i + 1; break; }
-  return bytes.subarray(0, end).toString("utf8");
-}

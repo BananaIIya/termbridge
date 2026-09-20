@@ -21,7 +21,7 @@ use crate::runs;
 use crate::util::{mono_ms, now_ms, CatchUnwind};
 use crate::wire::{
     self, ConfigUpdateParams, DiagnosticsResult, Exited, Incoming, InspectParams, InspectResult, KeepAwakeResult, NoParams, PingResult, ReadEvent,
-    ReadParams, ReadResult, ResizeParams, ResizeResult, RpcError, Run, RunGetParams, RunGetResult, RunParams, RunResult, Runtime, SearchParams,
+    ReadParams, ReadResult, ResizeParams, ResizeResult, RetentionQuotas, RpcError, Run, RunGetParams, RunGetResult, RunParams, RunResult, Runtime, SearchParams,
     SearchResult, SendParams, SendResult, SetKeepAwakeParams, StopParams, StopResult, ACK,
 };
 use crate::worker::{groups_json, with_worker_later, Shared, SoftStopBefore, Teardown, Worker, DEGRADED};
@@ -343,6 +343,8 @@ fn dispatch(shared: &Shared, client: u64, id: &Value, method: &str, raw: Option<
                 command_integration,
                 latest_seq: w.store.durable_seq,
                 memory_bytes: procs::resident_bytes(std::process::id() as i32),
+                config_updates: w.config_updates,
+                retention: RetentionQuotas { max_disk_bytes: w.config.retention_max_disk_bytes.get(), max_age_ms: w.config.retention_max_age_ms.get() },
             })
         }
         "set_keep_awake" => {
@@ -354,7 +356,9 @@ fn dispatch(shared: &Shared, client: u64, id: &Value, method: &str, raw: Option<
             // Only the retention quotas apply to a running worker: the next prune
             // reads them. The rest were spawn-time and stay as they were.
             let params: ConfigUpdateParams = wire::params(method, raw)?;
-            shared.borrow_mut().config = params.config;
+            let mut w = shared.borrow_mut();
+            w.config = params.config;
+            w.config_updates += 1;
             now(id, ACK)
         }
         "read" => {

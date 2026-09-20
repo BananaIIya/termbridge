@@ -12,4 +12,4 @@ node dist/apps/cli/main.js uninstall
 
 默认保留状态与日志。需要删除它们时使用 `uninstall --purge`。若设置过 `TERMBRIDGE_HOME`，卸载时使用相同的目录。可以手工从 `~/.zshrc` 移除为 TermBridge 添加的 PATH 行。
 
-Windows 使用相同的 CLI，卸载对应的 Scheduled Task。见 [WINDOWS.md](WINDOWS.md)。
+Windows 当前不支持。历史卸载步骤见 [WINDOWS.md](WINDOWS.md)。

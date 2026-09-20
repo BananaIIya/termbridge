@@ -12,16 +12,10 @@ import { holdIdleSleepAssertion, killProcessTreeAsync, processMatchesStartAsync,
 import { defaultStateRoot, launchAgentLabel, launchAgentPlistPath, pipeNameForUser, prepareSocketDirectory, workerPipeName } from "../../packages/state-paths/index.js";
 import { excludeVolatileStateFromBackups, includeVolatileStateInBackups } from "../../packages/fs-safe/index.js";
 import { isPathAllowed, normalizePath } from "../../packages/project-scope/index.js";
-import { resolveShell } from "../../packages/terminal-core/index.js";
 
 const mac = { skip: process.platform !== "darwin" };
 
-test("Mac selects executable zsh by default and supports an explicit bash", mac, () => {
-  assert.equal(resolveShell({}).executable, "/bin/zsh");
-  assert.equal(resolveShell({ TERMBRIDGE_SHELL: "/bin/bash" }).kind, "bash");
-  assert.throws(() => resolveShell({ TERMBRIDGE_SHELL: "zsh; echo nope" }));
-  assert.throws(() => resolveShell({ TERMBRIDGE_SHELL: "/missing/zsh" }));
-});
+// Shell selection (TERMBRIDGE_SHELL) is the worker's: native/common/src/shell.rs tests.
 
 test("Mac process identity is stable and refuses a different start second", mac, () => {
   const started = processStartTime(process.pid, { fresh: true });
@@ -106,31 +100,27 @@ test("installed Unix wrapper runs from another directory with spaces in state pa
   }
 });
 
-test("install copies the native daemon into libexec by default", { skip: process.platform !== "darwin" || !fs.existsSync("native/target/release/termbridged") }, () => {
+test("install copies the native daemon and worker into libexec", { skip: process.platform !== "darwin" || !fs.existsSync("native/target/release/termbridged") }, () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "tb-native-wrapper-"));
-  const saved = {
-    home: process.env.TERMBRIDGE_HOME,
-    bin: process.env.TERMBRIDGE_DAEMON_BIN,
-    impl: process.env.TERMBRIDGE_DAEMON_IMPL
-  };
+  const saved = { home: process.env.TERMBRIDGE_HOME, bin: process.env.TERMBRIDGE_DAEMON_BIN };
   process.env.TERMBRIDGE_HOME = path.join(root, "state dir");
   delete process.env.TERMBRIDGE_DAEMON_BIN;
-  delete process.env.TERMBRIDGE_DAEMON_IMPL;
   try {
     const bin = writeBinWrappers();
     assert.match(execFileSync(path.join(bin, "termbridged"), ["--version"], { cwd: "/tmp", encoding: "utf8" }), /termbridged 0\.1\.0 \(rust/);
-    const libexec = path.join(process.env.TERMBRIDGE_HOME, "libexec", "termbridged");
-    assert.equal(fs.existsSync(libexec), true);
+    const libexec = path.join(process.env.TERMBRIDGE_HOME, "libexec");
+    assert.equal(fs.existsSync(path.join(libexec, "termbridged")), true);
+    assert.equal(fs.existsSync(path.join(libexec, "termbridge-worker")), true, "the worker travels with the daemon");
     assert.match(fs.readFileSync(path.join(bin, "termbridged"), "utf8"), /libexec/);
     for (const name of ["termbridge", "termbridge-mcp"]) {
       assert.doesNotMatch(fs.readFileSync(path.join(bin, name), "utf8"), /TERMBRIDGE_DAEMON_BIN/);
     }
-    process.env.TERMBRIDGE_DAEMON_IMPL = "typescript";
-    assert.doesNotMatch(fs.readFileSync(path.join(writeBinWrappers(), "termbridged"), "utf8"), /libexec|termbridged'? "\$@"$/);
+    // A missing binary is a loud install failure, not a silent Node fallback.
+    process.env.TERMBRIDGE_DAEMON_BIN = path.join(root, "nope");
+    assert.throws(() => writeBinWrappers(), /TERMBRIDGE_DAEMON_BIN is not an executable file/);
   } finally {
     if (saved.home === undefined) delete process.env.TERMBRIDGE_HOME; else process.env.TERMBRIDGE_HOME = saved.home;
     if (saved.bin === undefined) delete process.env.TERMBRIDGE_DAEMON_BIN; else process.env.TERMBRIDGE_DAEMON_BIN = saved.bin;
-    if (saved.impl === undefined) delete process.env.TERMBRIDGE_DAEMON_IMPL; else process.env.TERMBRIDGE_DAEMON_IMPL = saved.impl;
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
