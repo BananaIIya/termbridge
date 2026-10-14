@@ -170,11 +170,14 @@ pub struct PtyIo {
     /// The reader stops while an exit path drains the journal.
     pub reader_hold: bool,
     pub eof: bool,
+    pub reader_failed: bool,
     pub eof_wake: Rc<Notify>,
     pub first_output: Rc<Notify>,
     /// False until the initial command line is typed; sends queue until then.
     pub accepts_send: bool,
     pub queued_sends: Vec<SendParams>,
+    pub queued_send_bytes: usize,
+    pub input_error: Option<String>,
     /// When and how much input this worker last typed, so a Ctrl+C byte is not
     /// written while the shell may still be reading that line (see `send_ctrl_c`).
     pub last_input_at: u64,
@@ -189,10 +192,13 @@ impl PtyIo {
             read_resume: Rc::new(Notify::new()),
             reader_hold: false,
             eof: false,
+            reader_failed: false,
             eof_wake: Rc::new(Notify::new()),
             first_output: Rc::new(Notify::new()),
             accepts_send: false,
             queued_sends: Vec::new(),
+            queued_send_bytes: 0,
+            input_error: None,
             last_input_at: 0,
             last_input_bytes: 0,
         }
@@ -207,6 +213,67 @@ impl PtyIo {
         let needed = 25 + (self.last_input_bytes as u64 / 100).min(175);
         needed.saturating_sub(now.saturating_sub(self.last_input_at))
     }
+
+    pub fn pending_input_bytes(&self) -> usize {
+        self.write_queue.len() + self.queued_send_bytes
+    }
+
+    pub fn output_complete(&self, pending: u64, dropped: u64) -> bool {
+        self.eof && !self.reader_failed && pending == 0 && dropped == 0
+    }
+
+    fn check_input_capacity(&self, bytes: usize) -> Result<(), InputError> {
+        if let Some(error) = &self.input_error {
+            return Err(InputError { code: "WORKER_UNREACHABLE", message: format!("PTY input is unavailable: {error}") });
+        }
+        if self.pending_input_bytes().saturating_add(bytes) > MAX_PENDING_INPUT_BYTES {
+            return Err(InputError { code: "RESOURCE_EXHAUSTED", message: format!("PTY input queue is full (limit {MAX_PENDING_INPUT_BYTES} bytes); this input was not accepted") });
+        }
+        Ok(())
+    }
+
+    fn write_input(&mut self, bytes: &[u8], mut write: impl FnMut(&[u8]) -> std::io::Result<usize>) -> Result<(), InputError> {
+        self.check_input_capacity(bytes.len())?;
+        let mut rest = bytes;
+        if self.write_queue.is_empty() {
+            while !rest.is_empty() {
+                let error = match write(rest) {
+                    Ok(0) => std::io::Error::new(std::io::ErrorKind::WriteZero, "PTY write returned zero"),
+                    Ok(n) => { rest = &rest[n..]; continue; }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(error) => error,
+                };
+                let written = bytes.len() - rest.len();
+                self.input_error = Some(error.to_string());
+                return Err(InputError {
+                    code: if written == 0 { "WORKER_UNREACHABLE" } else { "INPUT_UNCONFIRMED" },
+                    message: format!("PTY write failed after {written}/{} bytes: {error}; inspect output before retrying", bytes.len()),
+                });
+            }
+        }
+        self.write_queue.extend(rest.iter().copied());
+        if !rest.is_empty() {
+            self.write_wake.notify_one();
+        }
+        Ok(())
+    }
+
+    pub fn fail_queued_input(&mut self, message: &str) {
+        if self.pending_input_bytes() > 0 {
+            self.input_error = Some(format!("{} accepted input bytes remain unwritten: {message}", self.pending_input_bytes()));
+            diag::record("input_failed", json!({ "pending_input_bytes": self.pending_input_bytes(), "error": self.input_error }));
+        }
+    }
+}
+
+/// Includes both pre-start sends and bytes waiting for PTY writability.
+const MAX_PENDING_INPUT_BYTES: usize = 1024 * 1024;
+
+#[derive(Debug)]
+pub struct InputError {
+    pub code: &'static str,
+    pub message: String,
 }
 
 // ---- clients -------------------------------------------------------------------
@@ -525,7 +592,9 @@ impl Worker {
 
     fn after_durable(&mut self, event: &Event) {
         let seq = self.store.durable_seq;
-        self.runs.seq_hint = seq;
+        let mut changed = Vec::new();
+        self.runs.observe_durable(&event.bytes, seq, &mut changed);
+        self.broadcast_runs(changed);
         self.screen.write(&event.bytes, seq);
         self.schedule_checkpoint();
         if self.clients.any_body() {
@@ -620,32 +689,16 @@ impl Worker {
 
     // ---- input path ----------------------------------------------------
 
-    pub fn pty_write(&mut self, bytes: &[u8]) -> Result<(), String> {
-        let Some(master) = self.shell.master.clone() else { return Err("worker PTY is not ready".into()) };
+    pub fn pty_write(&mut self, bytes: &[u8]) -> Result<(), InputError> {
+        let Some(master) = self.shell.master.clone() else { return Err(InputError { code: "WORKER_UNREACHABLE", message: "worker PTY is not ready".into() }) };
         if bytes != b"\x03" {
             self.io.last_input_at = mono_ms();
             self.io.last_input_bytes = bytes.len();
         }
-        let mut rest = bytes;
-        if self.io.write_queue.is_empty() {
-            while !rest.is_empty() {
-                match pty::write_nonblocking(master.get_ref().as_raw_fd(), rest) {
-                    Ok(n) => rest = &rest[n..],
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
-                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                    // The shell side is gone; node-pty drops such writes too.
-                    Err(_) => return Ok(()),
-                }
-            }
-        }
-        if !rest.is_empty() {
-            self.io.write_queue.extend(rest.iter().copied());
-            self.io.write_wake.notify_one();
-        }
-        Ok(())
+        self.io.write_input(bytes, |rest| pty::write_nonblocking(master.get_ref().as_raw_fd(), rest))
     }
 
-    pub fn send_submit(&mut self, text: &str) -> Result<(), String> {
+    pub fn send_submit(&mut self, text: &str) -> Result<(), InputError> {
         if text.ends_with('\r') || text.ends_with('\n') {
             self.pty_write(text.as_bytes())
         } else {
@@ -672,7 +725,17 @@ impl Worker {
         if let Some(invalid) = crate::protocol::invalid_input_text(&params.text, params.submit) {
             return (false, Some("INVALID_ARGUMENT"), invalid);
         }
+        let bytes = params.text.len() + usize::from(params.submit && !params.text.ends_with(['\r', '\n']));
+        if let Err(error) = self.io.check_input_capacity(bytes) {
+            return (false, Some(error.code), error.message);
+        }
         if !self.io.accepts_send {
+            // Leave room for the bootstrap line that releases these sends, and
+            // bound per-message allocation overhead for very small inputs.
+            if self.io.queued_sends.len() >= 1024 || self.io.pending_input_bytes() + bytes > MAX_PENDING_INPUT_BYTES - 4096 {
+                return (false, Some("RESOURCE_EXHAUSTED"), "Shell startup input queue is full; this input was not accepted".into());
+            }
+            self.io.queued_send_bytes += bytes;
             self.io.queued_sends.push(params);
             return (true, None, "Input queued until the shell is ready".into());
         }
@@ -685,15 +748,20 @@ impl Worker {
         self.broadcast_runs(changed);
         let result = if params.submit { self.send_submit(&params.text) } else { self.pty_write(params.text.as_bytes()) };
         match result {
-            Ok(()) => (true, None, "Input written".into()),
-            Err(message) => (false, Some("INVALID_ARGUMENT"), message),
+            Ok(()) => (true, None, if self.io.write_queue.is_empty() { "Input written" } else { "Input queued for PTY; execution is not confirmed" }.into()),
+            Err(error) => (false, Some(error.code), error.message),
         }
     }
 
     pub fn flush_queued_sends(&mut self) {
         self.io.accepts_send = true;
         for params in std::mem::take(&mut self.io.queued_sends) {
-            self.apply_send(params);
+            self.io.queued_send_bytes -= params.text.len() + usize::from(params.submit && !params.text.ends_with(['\r', '\n']));
+            let (ok, _, message) = self.apply_send(params);
+            if !ok {
+                self.io.input_error = Some(message.clone());
+                diag::record("input_failed", json!({ "id": self.id, "generation": self.generation, "error": message }));
+            }
         }
     }
 
@@ -952,6 +1020,59 @@ pub fn merge(target: &mut Value, extra: Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn write_failures_report_zero_or_partial_delivery() {
+        for errno in [libc::EIO, libc::EBADF] {
+            let mut io = PtyIo::new();
+            let error = io.write_input(b"command", |_| Err(std::io::Error::from_raw_os_error(errno))).unwrap_err();
+            assert_eq!(error.code, "WORKER_UNREACHABLE");
+            assert!(error.message.contains("0/7 bytes"));
+        }
+        let mut io = PtyIo::new();
+        let mut calls = 0;
+        let error = io.write_input(b"command", |_| {
+            calls += 1;
+            match calls {
+                1 => Err(std::io::Error::from(std::io::ErrorKind::Interrupted)),
+                2 => Ok(3),
+                _ => Err(std::io::Error::from_raw_os_error(libc::EIO)),
+            }
+        }).unwrap_err();
+        assert_eq!(error.code, "INPUT_UNCONFIRMED");
+        assert!(error.message.contains("3/7 bytes"));
+        assert_eq!(io.write_input(b"retry", |_| panic!("failed PTY must refuse new input")).unwrap_err().code, "WORKER_UNREACHABLE");
+        assert!(PtyIo::new().write_input(b"x", |_| Ok(0)).is_err());
+    }
+
+    #[test]
+    fn backpressure_bounds_all_pending_input_and_preserves_order() {
+        let mut io = PtyIo::new();
+        io.queued_send_bytes = MAX_PENDING_INPUT_BYTES / 2;
+        let chunk = vec![b'a'; 65536];
+        for _ in 0..8 {
+            io.write_input(&chunk, |_| Err(std::io::Error::from(std::io::ErrorKind::WouldBlock))).unwrap();
+        }
+        assert_eq!(io.pending_input_bytes(), MAX_PENDING_INPUT_BYTES);
+        assert_eq!(io.write_input(b"x", |_| panic!("must reject before writing")).unwrap_err().code, "RESOURCE_EXHAUSTED");
+        assert_eq!(io.write_queue.len(), MAX_PENDING_INPUT_BYTES / 2);
+        io.write_queue.drain(..65536);
+        io.write_input(b"tail", |_| panic!("must enqueue behind prior accepted input")).unwrap();
+        assert!(io.write_queue.iter().rev().take(4).copied().eq(b"liat".iter().copied()));
+        assert!(io.check_input_capacity(MAX_PENDING_INPUT_BYTES).is_err());
+    }
+
+    #[test]
+    fn empty_pump_does_not_prove_reader_completion() {
+        let mut io = PtyIo::new();
+        assert!(!io.output_complete(0, 0), "reader can still hold an unhanded final batch");
+        io.eof = true;
+        assert!(io.output_complete(0, 0));
+        assert!(!io.output_complete(1, 0));
+        assert!(!io.output_complete(0, 1));
+        io.reader_failed = true;
+        assert!(!io.output_complete(0, 0));
+    }
 
     /// A Ctrl+C byte right behind a typed line reaches zsh while it is still
     /// reading that line; the tty flushes the rest and zsh shows no prompt until

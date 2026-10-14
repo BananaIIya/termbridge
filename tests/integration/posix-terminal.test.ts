@@ -137,10 +137,9 @@ for (const shell of ["/bin/zsh", "/bin/bash"]) {
   });
 }
 
-// macOS enables neither zsh's HIST_IGNORE_SPACE nor bash's
-// HISTCONTROL=ignorespace, so an interactive shell records every line it reads
-// into the user's history file. The initial command therefore travels in the
-// environment and only a fixed literal is ever typed.
+// The managed shell keeps a private HISTFILE and ignores leading spaces, so the
+// wrapper line and the initial command stay out of the user's history. The
+// command text still travels in the environment and is unset before it runs.
 for (const shell of ["/bin/zsh", "/bin/bash"]) {
   test(`${shell}: the initial command never reaches the shell history file`, {
     skip: process.platform !== "darwin", timeout: 60000
@@ -170,10 +169,17 @@ for (const shell of ["/bin/zsh", "/bin/bash"]) {
       await client.connect();
       // The command still takes effect in the interactive session...
       await client.request("send", { text: `printf '%s%s\\n' 'carried-' "$TB_SECRET"`, submit: true });
+      let shown = "";
+      let raw = "";
       await until(async () => {
-        const result = await client.request<{ recent_output: string }>("inspect");
-        return result.recent_output.includes(`carried-${secret}`);
+        const result = await client.request<{ recent_output: string; recent_output_plain: string }>("inspect");
+        shown = result.recent_output_plain;
+        raw = result.recent_output;
+        return shown.includes(`carried-${secret}`);
       }, "initial command never took effect in the shell session");
+      assert.match(raw, /\$ export TB_SECRET=/, "the initial command was not echoed on screen");
+      assert.doesNotMatch(shown, /\$ export TB_SECRET=/, "plain output leaves the echoed command out");
+      assert.doesNotMatch(shown, /tb_init=|TERMBRIDGE_INTEGRATION=/);
       // The environment is cleared before eval runs, so nothing the initial
       // command starts inherits the command text -- readable through
       // /proc/<pid>/environ on Linux, and by the process itself anywhere.
@@ -183,17 +189,25 @@ for (const shell of ["/bin/zsh", "/bin/bash"]) {
       const childEnv = fs.readFileSync(childEnvFile, "utf8");
       assert.ok(!childEnv.includes("TERMBRIDGE_INITIAL_COMMAND"), "the initial command survived in a child's environment");
       assert.ok(!childEnv.includes("tb_init"), "the initial command's shell copy was exported");
+      assert.ok(!childEnv.includes("TERMBRIDGE_INTEGRATION="), "the integration script path leaked into a child's environment");
 
-      // ...and a clean exit is what makes the shell flush its history file.
+      // ...and a clean exit is what makes the shell flush its private history file.
       await client.request("send", { text: "exit", submit: true });
+      const { runDirectory } = await import("../../packages/command-runs/index.js");
+      const privateHist = path.join(runDirectory(id, 1), "shell_history");
       await until(
-        async () => fs.existsSync(histFile) && fs.readFileSync(histFile, "utf8").includes("exit"),
-        "shell never flushed its history file"
+        async () => fs.existsSync(privateHist) && fs.readFileSync(privateHist, "utf8").includes("exit"),
+        "shell never flushed its private history file"
       );
-      const history = fs.readFileSync(histFile, "utf8");
-      assert.ok(!history.includes(secret), `initial command leaked its value into ${histFile}`);
-      // What the shell recorded names the variable; it never contains its value.
-      assert.match(history, /\$TERMBRIDGE_INITIAL_COMMAND/);
+      const history = fs.readFileSync(privateHist, "utf8");
+      assert.ok(!history.includes(secret), `initial command leaked its value into ${privateHist}`);
+      assert.ok(!history.includes("TERMBRIDGE_INITIAL_COMMAND"), history);
+      assert.ok(!history.includes("tb_init"), history);
+      assert.ok(!history.includes("TERMBRIDGE_INTEGRATION"), `the bootstrap line reached ${privateHist}: ${history}`);
+      if (fs.existsSync(histFile)) {
+        const leaked = fs.readFileSync(histFile, "utf8");
+        assert.ok(!leaked.includes(secret) && !leaked.includes("tb_init"), leaked);
+      }
     } finally {
       try { await client.request("shutdown"); } catch { /* already exited */ }
       client.close();

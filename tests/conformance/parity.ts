@@ -209,8 +209,11 @@ async function scenario(): Promise<Step[]> {
  * `config_updates` / `retention` (worker diagnostics) and `attach_clients`
  * (terminal.diagnostics) were added in S2 so the black-box tests can observe
  * a config push and attach listener cleanup without daemon internals.
+ * `cursor` (send) and `output_cursor` / `output` / `output_truncated`
+ * (wait_run) let an agent read what its input or command produced without a
+ * second inspect.
  */
-const ALLOWED_EXTRA = new Set(["daemon_impl", "worker_impl", "config_updates", "retention", "attach_clients"]);
+const ALLOWED_EXTRA = new Set(["daemon_impl", "worker_impl", "config_updates", "retention", "attach_clients", "pending_input_bytes", "input_error", "cursor", "output_cursor", "output", "output_truncated"]);
 
 /**
  * Known value-type drift: a still-starting zsh killed by `terminal.delete`

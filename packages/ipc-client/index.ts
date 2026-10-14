@@ -101,7 +101,7 @@ export async function ensureDaemonRunning(client?: DaemonClient): Promise<void> 
 export class IpcSession {
   private socket: net.Socket | null = null;
   private connecting: { socket: net.Socket; promise: Promise<void> } | null = null;
-  private pending = new Map<string | number, { socket: net.Socket; resolve: (value: JsonRpcResponse) => void }>();
+  private pending = new Map<string | number, { socket: net.Socket; resolve: (value: JsonRpcResponse) => void; reject: (error: Error) => void }>();
   private nextId = 1;
   onNotification: ((note: JsonRpcNotification) => void) | null = null;
   /** Called when the active transport connection is lost (daemon restart, pipe error). */
@@ -181,11 +181,7 @@ export class IpcSession {
         }
         for (const [id, pending] of this.pending) {
           if (pending.socket !== socket) continue;
-          pending.resolve({
-            jsonrpc: "2.0",
-            id,
-            error: { code: -32000, message: "IPC closed" }
-          });
+          pending.reject(new Error("IPC closed"));
           this.pending.delete(id);
         }
       });
@@ -235,9 +231,10 @@ export class IpcSession {
       client_id: this.clientId
     };
     let raw: JsonRpcResponse;
+    let deliveryAttempted = false;
     try {
       raw = await new Promise<JsonRpcResponse>((resolve, reject) => {
-        const entry = { socket, resolve };
+        const entry = { socket, resolve, reject: (error: Error) => { clearTimeout(timer); reject(error); } };
         const timer = setTimeout(() => {
           if (this.pending.get(id) === entry) this.pending.delete(id);
           reject(new Error("IPC timeout"));
@@ -248,7 +245,9 @@ export class IpcSession {
         };
         this.pending.set(id, entry);
         try {
-          socket.write(encodeFrame(payload));
+          const frame = encodeFrame(payload);
+          deliveryAttempted = true;
+          socket.write(frame);
         } catch (error) {
           clearTimeout(timer);
           this.pending.delete(id);
@@ -257,6 +256,11 @@ export class IpcSession {
       });
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
+      if (deliveryAttempted && ["terminal.send", "terminal.run", "tasks.start"].includes(method)) {
+        return failResult(ReasonCode.INPUT_UNCONFIRMED,
+          `${message}. The request may have executed; inspect its state before retrying.`,
+          { delivery: "unconfirmed", ...(typeof params.operation_id === "string" ? { operation_id: params.operation_id } : {}) }) as unknown as ToolResult<T>;
+      }
       return failResult(ReasonCode.DAEMON_UNAVAILABLE, message) as ToolResult<T>;
     }
     if ("error" in raw) {

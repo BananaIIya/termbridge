@@ -40,7 +40,7 @@ impl Daemon {
         let git = detect_git_roots(&project.display);
         let independent = crate::procs::independence_report().await;
         let is_independent = independent["independent"].as_bool().unwrap_or(false);
-        let listed = self.list(&project.display);
+        let listed = self.list(&project.display, false);
         let (bytes, segments) = crate::disk::disk_usage();
         let config = self.config();
         let env: std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString> = std::env::vars_os().collect();
@@ -149,7 +149,7 @@ impl Daemon {
         }
         let lost: Vec<_> = scoped_rows.iter().filter(|row| row.status == crate::state::LOST).collect();
         if !lost.is_empty() {
-            findings.push(Finding { id: "lost_terminals", ok: false, code: code::STALE_REGISTRY, message: format!("{} terminal record(s) are LOST after a worker or PTY exit", lost.len()) });
+            findings.push(Finding { id: "lost_terminals", ok: false, code: code::STALE_REGISTRY, message: format!("{} LOST terminal record(s) are still in the registry. Run termbridge prune, or call terminal_prune, to remove them.", lost.len()) });
         }
 
         let blocking = findings
@@ -160,12 +160,8 @@ impl Daemon {
             .or_else(|| findings.iter().find(|f| !f.ok && !f.id.starts_with("orphan_")));
 
         let mut recoveries: Vec<Value> = listed["recoveries"].as_array().cloned().unwrap_or_default();
-        if !lost.is_empty() && !recoveries.iter().any(|r| r["action"].as_str() == Some("create")) {
-            let mut recovery = obj! { "action" => "create", "tool" => "terminal_create", "history_recoverable" => false };
-            if let Some(command) = self.registry.last_command(&lost[0].id, None) {
-                recovery.insert("suggested_command".into(), Value::from(command));
-            }
-            recoveries.push(Value::Object(recovery));
+        if !lost.is_empty() && !recoveries.iter().any(|r| r["action"].as_str() == Some("prune")) {
+            recoveries.push(Value::Object(obj! { "action" => "prune", "tool" => "terminal_prune", "history_recoverable" => false }));
         }
         let healthy = is_independent && listening && db_ok && registry_writable && dead == 0 && lost.is_empty();
         let transitions: Vec<Value> = self.states.recent_transitions(200).into_iter().filter(|t| t["id"].as_str().is_some_and(|id| scoped_ids.contains(id))).collect();

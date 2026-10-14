@@ -99,6 +99,8 @@ impl Screen {
             let keep_to = if cursor.line.0 == i as i32 { cursor.column.0 } else { 0 };
             visible.push(row_text(&grid[Line(i as i32)], columns, keep_to));
         }
+        let cursor_y = cursor.line.0.max(0) as usize;
+        trim_trailing_blank_rows(&mut visible, cursor_y);
         let history = grid.history_size().min(SNAPSHOT_SCROLLBACK_LINES);
         let mut scrollback = Vec::with_capacity(history);
         for i in (1..=history).rev() {
@@ -117,6 +119,17 @@ impl Screen {
         self.cached = Some((self.version, self.cols, self.rows, value.clone()));
         value
     }
+}
+
+/// Drop unused rows under the cursor. A 40-row grid otherwise serializes a
+/// full page of empty strings on every inspect.
+fn trim_trailing_blank_rows(visible: &mut Vec<String>, cursor_y: usize) {
+    if visible.is_empty() {
+        return;
+    }
+    let last_text = visible.iter().rposition(|row| !row.is_empty()).unwrap_or(0);
+    let keep = last_text.max(cursor_y).saturating_add(1).min(visible.len());
+    visible.truncate(keep);
 }
 
 fn blank(cell: &Cell) -> bool {
@@ -172,6 +185,16 @@ mod tests {
         let mut screen = Screen::new(20, 2, 1000);
         screen.write("中文ok\r\n".as_bytes(), 1);
         assert_eq!(screen.snapshot().visible[0], "中文ok");
+    }
+
+    #[test]
+    fn trailing_blank_rows_below_the_cursor_are_omitted() {
+        let mut screen = Screen::new(20, 10, 100);
+        screen.write(b"hi\r\n", 1);
+        let snap = screen.snapshot();
+        assert!(snap.visible.len() < 10, "{:?}", snap.visible);
+        assert_eq!(snap.visible[0], "hi");
+        assert!(snap.visible.len() > snap.cursor.y, "the cursor row stays addressable");
     }
 
     #[test]

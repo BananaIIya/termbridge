@@ -127,7 +127,6 @@ pub struct Store {
     current_file: Option<PathBuf>,
     handle: Option<File>,
     current_size: u64,
-    jsonl_tail: bool,
     closed: bool,
     write_degraded: bool,
     index_degraded: bool,
@@ -155,18 +154,15 @@ impl Store {
             current_file: None,
             handle: None,
             current_size: 0,
-            jsonl_tail: false,
             closed: false,
             write_degraded: false,
             index_degraded: false,
             index_dirty_at: None,
         };
         store.hydrate_memory();
-        if let Some(last) = store.index.segments.last() {
-            let file = store.log_dir.join(&last.file);
-            store.jsonl_tail = !is_binary_segment(&file);
-            store.current_file = Some(file);
-        }
+        // A new writer always starts a fresh segment. The previous writer may
+        // have left a torn tail; appending behind it would hide later records.
+        // Preserve the old bytes for readers/recovery, without truncating them.
         Ok(store)
     }
 
@@ -193,7 +189,6 @@ impl Store {
             current_file: None,
             handle: None,
             current_size: 0,
-            jsonl_tail: false,
             closed: true,
             write_degraded: false,
             index_degraded: false,
@@ -276,7 +271,7 @@ impl Store {
     }
 
     fn ensure_writable_segment(&mut self) -> io::Result<()> {
-        if self.current_file.is_none() || self.jsonl_tail {
+        if self.current_file.is_none() {
             self.open_new_segment()?;
         }
         if self.index.segments.last().map(|s| s.bytes >= self.max_segment_bytes).unwrap_or(false) {
@@ -318,7 +313,6 @@ impl Store {
         handle.write_all_at(BIN_MAGIC, 0)?;
         self.handle = Some(handle);
         self.current_size = BIN_MAGIC.len() as u64;
-        self.jsonl_tail = false;
         let now = now_ms();
         self.index.segments.push(SegmentMeta {
             file: file.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
@@ -659,16 +653,6 @@ fn record_position(positions: &mut Vec<Position>, seq: u64, offset: u64) {
     }
 }
 
-fn is_binary_segment(file: &Path) -> bool {
-    let Ok(mut handle) = File::open(file) else { return true };
-    let mut magic = [0u8; 4];
-    match handle.read(&mut magic) {
-        Ok(0) => true,
-        Ok(4) => &magic == BIN_MAGIC,
-        _ => true,
-    }
-}
-
 fn visit_segment_file(file: &Path, from_seq: u64, positions: Option<&[Position]>, f: &mut dyn FnMut(Event) -> ControlFlow<()>) -> ControlFlow<()> {
     let Ok(handle) = File::open(file) else { return ControlFlow::Continue(()) };
     let size = handle.metadata().map(|m| m.len()).unwrap_or(0);
@@ -1000,6 +984,7 @@ impl StoreView {
                 *stopped = true;
             }
         };
+        let mut parser = crate::ansi::AnsiStripper::default();
         visit_events(self.events.iter(), &self.segments, &self.log_dir, self.latest_seq, start, &mut |event| {
             if pending.is_empty() && carry.is_empty() {
                 seq = event.seq;
@@ -1009,7 +994,7 @@ impl StoreView {
             let mut buf = std::mem::take(&mut carry);
             buf.extend_from_slice(&event.bytes);
             let split = utf8_complete_prefix(&buf);
-            pending.push_str(&String::from_utf8_lossy(&buf[..split]));
+            pending.push_str(&parser.push(&String::from_utf8_lossy(&buf[..split])));
             carry = buf[split..].to_vec();
             let mut head = 0usize;
             while head < pending.len() {
@@ -1049,7 +1034,7 @@ impl StoreView {
             return;
         }
         if !carry.is_empty() {
-            pending.push_str(&String::from_utf8_lossy(&carry));
+            pending.push_str(&parser.push(&String::from_utf8_lossy(&carry)));
         }
         if !pending.is_empty() {
             push(seq, ts, &pending, offset, &mut stopped);
@@ -1137,6 +1122,47 @@ mod tests {
         if let Err(panic) = outcome {
             std::panic::resume_unwind(panic);
         }
+    }
+
+    #[test]
+    fn reopening_a_torn_segment_preserves_it_and_keeps_new_records_readable() {
+        with_home(|dir| {
+            let mut store = Store::open(dir, 64, 1024 * 1024).unwrap();
+            store.append(b"first\n", None).unwrap();
+            let segment = store.current_file.clone().unwrap();
+            store.close();
+            let mut torn = fs::read(&segment).unwrap();
+            torn.extend_from_slice(&2u32.to_le_bytes());
+            torn.extend_from_slice(&1u64.to_le_bytes());
+            torn.extend_from_slice(&1000u32.to_le_bytes());
+            torn.extend_from_slice(b"partial");
+            fs::write(&segment, &torn).unwrap();
+            let reader = Store::open_read_only(dir).unwrap();
+            assert_eq!(reader.read(1, 0, 1024, 100).events.len(), 1);
+            assert_eq!(fs::read(&segment).unwrap(), torn, "a reader never repairs live files");
+            let mut writer = Store::open(dir, 64, 1024 * 1024).unwrap();
+            assert_eq!(writer.append(b"second\n", None).unwrap().seq, 2);
+            writer.close();
+            assert_eq!(fs::read(&segment).unwrap(), torn, "recovery retains the damaged segment");
+            let reader = Store::open_read_only(dir).unwrap();
+            let events = reader.read(1, 0, 1024, 100).events;
+            assert_eq!(events.iter().map(|e| e.seq).collect::<Vec<_>>(), [1, 2]);
+            assert_eq!(&*events[1].bytes, b"second\n");
+        });
+    }
+
+    #[test]
+    fn search_ignores_osc_payloads_across_records() {
+        with_home(|dir| {
+            let mut store = Store::open(dir, 1024, 1024).unwrap();
+            store.append(b"\x1b]0;FAKE_READY", None).unwrap();
+            store.append(b"\x07real \x1b[3", None).unwrap();
+            store.append(b"1mREADY\x1b[0m\n", None).unwrap();
+            let view = store.view();
+            let deadline = Instant::now() + std::time::Duration::from_secs(1);
+            assert!(view.search("FAKE_READY", None, None, 10, deadline).unwrap().is_empty());
+            assert_eq!(view.search("real READY", None, None, 10, deadline).unwrap().len(), 1);
+        });
     }
 
     #[test]

@@ -69,7 +69,7 @@ function createServer(): McpServer {
     {
       title: "Inspect TermBridge terminal",
       description:
-        "First tool for checking a terminal. Reads TermBridge sessions and visible Codex native tabs. Returns the visible screen, a short scrollback tail, and recent plain output; use terminal_read for older history. Keep using built-in exec/shell for this chat.",
+        "First tool for a managed zsh or bash session in this project. Returns status, the visible screen, a short scrollback tail, and recent plain output. Use terminal_read with next_cursor for older output. macOS has no native tab capture; if nothing is managed, use the built-in shell or terminal_create.",
       inputSchema: z.object({
         id: optionalId,
         name: z.string().optional().describe("Terminal name in the current project"),
@@ -84,7 +84,7 @@ function createServer(): McpServer {
     "terminal_list",
     {
       title: "List TermBridge terminals",
-      description: "List TermBridge sessions and visible Codex native tabs for a project. Prefer terminal_inspect when you just want status.",
+      description: "List managed zsh/bash sessions for one project. macOS has no native tab list. Prefer terminal_inspect when you just want one terminal's status.",
       inputSchema: z.object({ project_root: projectRoot }),
       annotations: { readOnlyHint: true, openWorldHint: false }
     },
@@ -95,7 +95,7 @@ function createServer(): McpServer {
     "terminal_create",
     {
       title: "Create TermBridge terminal",
-      description: "Create a persistent shell terminal (zsh on macOS, PowerShell on Windows) that survives this chat. Use for servers, simulations, and watches.",
+      description: "Create a persistent zsh or bash session that survives this chat. Use for servers, simulations, and watches.",
       inputSchema: z.object({
         name: z.string().describe("Stable name inside the project, e.g. simulation"),
         project_root: projectRoot,
@@ -136,7 +136,7 @@ function createServer(): McpServer {
     "terminal_send",
     {
       title: "Write to TermBridge terminal",
-      description: "Write raw interactive input to a TermBridge-managed session. Use terminal_run when a command needs a tracked exit result. Codex native tabs are read-only. Must pass the current generation from inspect.",
+      description: "Write raw input to a managed session. Returns cursor, the read position from before the write; pass it to terminal_wait so output that arrives before wait is not missed. Use terminal_run when you need a tracked exit code. Pass the current generation from inspect.",
       inputSchema: z.object({
         id: z.string(),
         generation: z.number().int(),
@@ -206,7 +206,7 @@ function createServer(): McpServer {
     {
       title: "Wait for TermBridge output",
       description:
-        "Block until new output after the current end (or after cursor), a pattern in that new output, or process exit. Already-visible text is not rematched unless you pass a cursor from before it. Max 30s.",
+        "Block until new output after the current end (or after cursor), a pattern in that new output, or process exit. Already-visible text is not rematched unless you pass a cursor from before it. terminal_send returns that cursor. Max 30s.",
       inputSchema: z.object({
         id: optionalId,
         name: z.string().optional(),
@@ -229,7 +229,7 @@ function createServer(): McpServer {
     "terminal_search",
     {
       title: "Search TermBridge output",
-      description: "Search retained output for a substring or regex. For native tabs this includes console scrollback, not just the visible screen.",
+      description: "Search the retained output of a managed session for a substring or regex.",
       inputSchema: z.object({
         id: optionalId,
         name: z.string().optional(),
@@ -248,7 +248,7 @@ function createServer(): McpServer {
     {
       title: "Prepare nested terminal claim",
       description:
-        "When the user can see a native Codex terminal that TermBridge cannot read, prepare a one-time paste command. It starts a nested managed shell. Prior output is not imported.",
+        "Prepare a one-time paste command that starts a nested managed shell in a terminal the user already has open. Earlier scrollback is not imported. macOS cannot read a Codex tab's screen.",
       inputSchema: z.object({
         name: z.string().describe("Name for the new managed terminal, e.g. simulation"),
         project_root: projectRoot,

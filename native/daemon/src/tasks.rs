@@ -2,13 +2,13 @@
 //! service readiness probes (FeatureService.taskReady).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use serde_json::{Map, Value};
 use termbridge_common::store::Store;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::obj;
 
@@ -386,6 +386,9 @@ pub fn load_task_plan(project: &str, group: Option<&str>, tasks: Option<&[String
             if !loopback {
                 return Err(format!("Task {key}: HTTP readiness must use a loopback URL without credentials"));
             }
+            if parsed.as_ref().is_some_and(|u| u.scheme == "https") {
+                return Err(format!("Task {key}: HTTPS readiness is not supported; use an HTTP, port, or log readiness check"));
+            }
         }
         if entry.kind == "command" && entry.ready.is_some() {
             return Err(format!("Task {key}: readiness conditions are only for services; commands wait for exit code 0"));
@@ -422,38 +425,48 @@ pub async fn task_ready(task: &ProjectTask, id: &str, generation: u64) -> bool {
         }
         ReadyKind::Http(url) => {
             let Some(url) = parse_url(url) else { return false };
-            if url.scheme != "http" {
-                // TLS is not available without a TLS stack; https readiness never passes.
-                return false;
-            }
-            let probe = tokio::task::spawn_blocking(move || http_ok(&url));
-            tokio::time::timeout(Duration::from_millis(1100), probe).await.is_ok_and(|r| r.unwrap_or(false))
+            http_ok(&url).await
         }
     }
 }
 
 /// GET without redirects: a 2xx status within one second.
-fn http_ok(url: &Url) -> bool {
-    let host = url.host.trim_start_matches('[').trim_end_matches(']');
-    let Ok(addresses) = (host, url.port).to_socket_addrs() else { return false };
+async fn http_ok(url: &Url) -> bool {
+    tokio::time::timeout(Duration::from_millis(1000), http_probe(url)).await.unwrap_or(false)
+}
+
+async fn http_probe(url: &Url) -> bool {
+    if url.scheme != "http" {
+        return false;
+    }
+    // Plans only permit these hosts. Use literal addresses so DNS cannot add
+    // an uncancellable blocking lookup outside the request's total deadline.
+    let addresses: Vec<SocketAddr> = match url.host.as_str() {
+        "localhost" => vec![([127, 0, 0, 1], url.port).into(), (std::net::Ipv6Addr::LOCALHOST, url.port).into()],
+        "127.0.0.1" => vec![([127, 0, 0, 1], url.port).into()],
+        "[::1]" => vec![(std::net::Ipv6Addr::LOCALHOST, url.port).into()],
+        _ => return false,
+    };
     for address in addresses {
-        let Ok(mut stream) = TcpStream::connect_timeout(&address, Duration::from_millis(1000)) else { continue };
-        let _ = stream.set_read_timeout(Some(Duration::from_millis(1000)));
-        let _ = stream.set_write_timeout(Some(Duration::from_millis(1000)));
+        let Ok(mut stream) = tokio::net::TcpStream::connect(address).await else { continue };
         let authority = if url.port == 80 { url.host.clone() } else { format!("{}:{}", url.host, url.port) };
         let request = format!("GET {} HTTP/1.1\r\nHost: {authority}\r\nAccept: */*\r\nConnection: close\r\n\r\n", url.path);
-        if stream.write_all(request.as_bytes()).is_err() {
+        if stream.write_all(request.as_bytes()).await.is_err() {
             return false;
         }
         let mut head = Vec::new();
         let mut buf = [0u8; 256];
         while !head.windows(2).any(|w| w == b"\r\n") && head.len() < 4096 {
-            match stream.read(&mut buf) {
-                Ok(0) | Err(_) => break,
+            match stream.read(&mut buf).await {
+                Ok(0) | Err(_) => return false,
                 Ok(n) => head.extend_from_slice(&buf[..n]),
             }
         }
-        let line = String::from_utf8_lossy(&head);
+        let Some(end) = head.windows(2).position(|w| w == b"\r\n") else { return false };
+        let line = String::from_utf8_lossy(&head[..end]);
+        if !line.starts_with("HTTP/1.0 ") && !line.starts_with("HTTP/1.1 ") {
+            return false;
+        }
         let status = line.split_whitespace().nth(1).and_then(|s| s.parse::<u16>().ok()).unwrap_or(0);
         return (200..300).contains(&status);
     }
@@ -498,6 +511,59 @@ mod tests {
         match load(root, group, None) {
             Ok(plan) => panic!("plan unexpectedly loaded with order {:?}", plan.order),
             Err(error) => error,
+        }
+    }
+
+    #[test]
+    fn https_readiness_is_rejected_before_any_task_starts() {
+        let root = project();
+        write(&root, json!({ "api": { "command": "serve", "type": "service", "ready": { "type": "http", "url": "https://localhost:8443/health" } } }), json!({ "dev": ["api"] }));
+        assert!(error_of(&root, Some("dev")).contains("HTTPS readiness is not supported"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn http_deadline_closes_slow_connections_on_every_retry() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = parse_url(&format!("http://127.0.0.1:{}/health", listener.local_addr().unwrap().port())).unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..3 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = [0; 1024];
+                assert!(socket.read(&mut buf).await.unwrap() > 0);
+                socket.write_all(b"HTTP/1.1 200 ").await.unwrap();
+                let mut interval = tokio::time::interval(Duration::from_millis(25));
+                loop {
+                    tokio::select! {
+                        result = socket.read(&mut buf) => {
+                            assert!(matches!(result, Ok(0)) || result.is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionReset), "timeout must close the client socket");
+                            break;
+                        }
+                        _ = interval.tick() => { if socket.write_all(b"x").await.is_err() { break; } }
+                    }
+                }
+            }
+        });
+        for _ in 0..3 {
+            let start = std::time::Instant::now();
+            assert!(!http_ok(&url).await);
+            assert!(start.elapsed() < Duration::from_secs(2));
+        }
+        tokio::time::timeout(Duration::from_secs(1), server).await.unwrap().unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn http_requires_a_complete_success_status_line() {
+        for (line, expected) in [("HTTP/1.1 204 No Content\r\n\r\n", true), ("HTTP/1.1 503 Unavailable\r\n\r\n", false), ("HTTP/1.1 200", false)] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = parse_url(&format!("http://127.0.0.1:{}/", listener.local_addr().unwrap().port())).unwrap();
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                assert!(socket.read(&mut [0; 1024]).await.unwrap() > 0);
+                socket.write_all(line.as_bytes()).await.unwrap();
+            });
+            assert_eq!(http_ok(&url).await, expected, "{line:?}");
+            server.await.unwrap();
         }
     }
 

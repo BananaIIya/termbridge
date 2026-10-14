@@ -117,7 +117,7 @@ test("respawning a stopped terminal cannot bypass max_total", async () => {
 });
 
 /** A terminal created with `command` whose worker is then SIGKILLed: the daemon
- *  marks it LOST and doctor suggests the generation's command for recovery. */
+ *  marks it LOST and doctor suggests pruning the record. */
 async function loseAfter(via: Client, project: string, name: string, command: string, marker: string): Promise<string> {
   fs.mkdirSync(project, { recursive: true });
   const created = await via.request<any>("terminal.create", { name, command, project_root: project });
@@ -138,11 +138,19 @@ test("doctor recovery and lifecycle diagnostics use the same project scope", { t
   const denied = await scopedClient.request<any>("terminal.doctor", { project_root: a });
   assert.doesNotMatch(JSON.stringify(denied), /SYNTHETIC_PRIVATE_B/);
   assert.ok(!JSON.stringify(denied).includes(foreign), `doctor for A leaked B's terminal: ${JSON.stringify(denied)}`);
-  await loseAfter(scopedClient, a, "local", outputCommand("LEGITIMATE_A"), "LEGITIMATE_A");
+  const local = await loseAfter(scopedClient, a, "local", outputCommand("LEGITIMATE_A"), "LEGITIMATE_A");
   const allowed = await scopedClient.request<any>("terminal.doctor", { project_root: a });
-  assert.match(JSON.stringify(allowed.recoveries), /LEGITIMATE_A/);
+  assert.ok(allowed.recoveries.some((recovery: any) => recovery.action === "prune" && recovery.tool === "terminal_prune"), JSON.stringify(allowed.recoveries));
   assert.doesNotMatch(JSON.stringify(allowed), /SYNTHETIC_PRIVATE_B/);
   assert.ok(!JSON.stringify(allowed).includes(foreign), `doctor for A leaked B's terminal: ${JSON.stringify(allowed)}`);
+  const pruned = await scopedClient.request<any>("terminal.prune", { project_root: a, keep_logs: true });
+  assert.deepEqual(pruned.removed.map((row: any) => row.id), [local], "prune stays inside project A");
+  const history = await scopedClient.request<any>("terminal.history", { id: local, project_root: a });
+  assert.equal(history.ok, true, "kept logs stay readable after prune");
+  const healed = await scopedClient.request<any>("terminal.doctor", { project_root: a });
+  assert.ok(!healed.findings.some((finding: any) => finding.id === "lost_terminals"), JSON.stringify(healed.findings));
+  const stillLost = await scopedClient.request<any>("terminal.doctor", { project_root: b });
+  assert.ok(stillLost.findings.some((finding: any) => finding.id === "lost_terminals"), "B's record is untouched");
 });
 
 test("wait scans all existing pages including partial event cursors", { timeout: 60000 }, async () => {

@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import os from "node:os";
+import { execFileSync } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
@@ -7,6 +9,7 @@ import { test } from "node:test";
 import {
   grokMcpConfigBlock,
   grokSkillMarkdown,
+  installLibexec,
   localMarketplace,
   pluginManifest,
   portableMcpConfig,
@@ -17,6 +20,37 @@ import {
   windowsCmdWrapper
 } from "../../apps/cli/install.js";
 import { DEFAULT_CONFIG } from "../../packages/config/index.js";
+
+test("native reinstall preserves open executable images and launches the new version", { skip: process.platform === "win32" }, () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "tb-reinstall-"));
+  const previous = process.env.TERMBRIDGE_HOME;
+  process.env.TERMBRIDGE_HOME = path.join(root, "state");
+  const descriptors: number[] = [];
+  const names = ["termbridged", "termbridge-worker"];
+  const script = (version: string) => `#!/bin/sh\nprintf '%s\\n' '${version}'\n`;
+  try {
+    const source = path.join(root, "source");
+    fs.mkdirSync(source);
+    for (const name of names) fs.writeFileSync(path.join(source, name), script("old"));
+    const installed = path.dirname(installLibexec(path.join(source, names[0]!)));
+    for (const name of names) {
+      assert.equal(execFileSync(path.join(installed, name), { encoding: "utf8" }).trim(), "old");
+      descriptors.push(fs.openSync(path.join(installed, name), "r"));
+      fs.writeFileSync(path.join(source, name), script("new"));
+    }
+    installLibexec(path.join(source, names[0]!));
+    for (const [index, name] of names.entries()) {
+      assert.equal(fs.readFileSync(descriptors[index]!, "utf8"), script("old"), "existing executable images must not be overwritten");
+      assert.equal(execFileSync(path.join(installed, name), { encoding: "utf8" }).trim(), "new");
+      assert.equal(fs.statSync(path.join(installed, name)).mode & 0o777, 0o755);
+    }
+    assert.deepEqual(fs.readdirSync(installed).sort(), names.slice().sort());
+  } finally {
+    for (const fd of descriptors) fs.closeSync(fd);
+    if (previous === undefined) delete process.env.TERMBRIDGE_HOME; else process.env.TERMBRIDGE_HOME = previous;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
 
 test("stripTomlPrefix removes spaced tables and inline TermBridge blocks", () => {
   const source = `

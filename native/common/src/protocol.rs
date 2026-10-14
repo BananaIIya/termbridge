@@ -58,9 +58,7 @@ impl FrameParser {
 }
 
 pub fn strip_ansi(input: &str) -> String {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| Regex::new(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[@-Z\\-_]").expect("static regex"));
-    re.replace_all(input, "").into_owned()
+    crate::ansi::AnsiStripper::default().push(input)
 }
 
 /// Returns an error message when `text` is not legal PTY input.

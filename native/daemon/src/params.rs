@@ -162,7 +162,7 @@ pub fn method_spec(method: &str) -> Option<MethodSpec> {
     let spec = |write: bool, generation: Generation| Some(MethodSpec { write, generation });
     match method {
         "ping" | "health" | "terminal.list" | "terminal.inspect" | "terminal.read" | "terminal.detach" | "terminal.wait" | "terminal.search" | "terminal.claim_complete" | "terminal.wait_run" | "terminal.runs" | "terminal.events" | "terminal.history" | "terminal.history_read" | "terminal.history_search" | "terminal.diagnostics" | "terminal.doctor" | "tasks.plan" | "tasks.status" | "ui.status" | "audit.list" | "daemon.shutdown" => spec(false, Generation::None),
-        "terminal.create" | "terminal.claim_prepare" | "terminal.run" | "tasks.start" | "tasks.stop" => spec(true, Generation::None),
+        "terminal.create" | "terminal.claim_prepare" | "terminal.run" | "terminal.prune" | "tasks.start" | "tasks.stop" => spec(true, Generation::None),
         "terminal.send" | "terminal.stop" | "terminal.delete" | "terminal.resize" => spec(true, Generation::Required),
         "terminal.attach" => spec(true, Generation::Optional),
         "terminal.lease" => spec(true, Generation::Lease),

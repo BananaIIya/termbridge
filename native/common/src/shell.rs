@@ -25,7 +25,14 @@ pub fn resolve_shell(env: &BTreeMap<OsString, OsString>) -> Result<ShellLaunch, 
     if unsafe { libc::access(c_exe.as_ptr(), libc::X_OK) } != 0 {
         return Err(format!("EACCES: permission denied, access '{executable}'"));
     }
-    Ok(ShellLaunch { executable, args: vec!["-il".into()], kind })
+    // zsh records a line before the command runs. The option has to be on
+    // before rc files return, and again after them: see the worker's zsh shim.
+    let args = if kind == "zsh" {
+        vec!["-il".into(), "-o".into(), "histignorespace".into()]
+    } else {
+        vec!["-il".into()]
+    };
+    Ok(ShellLaunch { executable, args, kind })
 }
 
 #[cfg(test)]
@@ -45,9 +52,10 @@ mod tests {
         let default = resolve_shell(&env(None)).unwrap();
         assert_eq!(default.executable, "/bin/zsh");
         assert_eq!(default.kind, "zsh");
-        assert_eq!(default.args, ["-il"], "interactive login shell, like a terminal emulator");
+        assert_eq!(default.args, ["-il", "-o", "histignorespace"], "interactive login zsh that ignores a leading space");
         let bash = resolve_shell(&env(Some("/bin/bash"))).unwrap();
         assert_eq!(bash.kind, "bash");
+        assert_eq!(bash.args, ["-il"]);
         assert_eq!(resolve_shell(&env(Some("  /bin/bash  "))).unwrap().executable, "/bin/bash", "whitespace is trimmed");
         assert_eq!(resolve_shell(&env(Some(""))).unwrap().executable, "/bin/zsh", "an empty override means the default");
     }

@@ -17,7 +17,8 @@ export async function runExtensionCommand(client: DaemonClient, command: string,
   const common = { project_root: project };
   if (command === "run") {
     const operation = option("--operation-id") ?? randomUUID();
-    const result = await client.request<{ run?: CommandRun }>("terminal.run", { ...common, id: required("--id"), generation: Number(required("--generation")), command: required("--command"), operation_id: operation }, 15000);
+    const target = await resolveRunTarget(client, project);
+    const result = await client.request<{ run?: CommandRun }>("terminal.run", { ...common, id: target.id, generation: target.generation, command: required("--command"), operation_id: operation }, 15000);
     // Expose the identity even when the transport response was lost.
     if (!result.ok || !result.run || !flag("--wait")) print({ ...result, operation_id: operation });
     else await waitForRun(client, result.run.run_id, project);
@@ -58,6 +59,21 @@ export async function runExtensionCommand(client: DaemonClient, command: string,
     return true;
   }
   return false;
+}
+
+async function resolveRunTarget(client: DaemonClient, project: string): Promise<{ id: string; generation: number }> {
+  const id = option("--id");
+  const name = option("--name");
+  const generationText = option("--generation");
+  if (!id && !name) throw new Error("--id or --name is required");
+  const supplied = generationText ? Number(generationText) : undefined;
+  if (id && supplied && Number.isInteger(supplied) && supplied >= 1) return { id, generation: supplied };
+  const inspected = await client.request<{ message?: string; terminal?: { id?: string; generation?: number } }>("terminal.inspect", { project_root: project, id, name });
+  const terminal = inspected.terminal;
+  if (!terminal?.id || !terminal.generation) throw new Error(inspected.message || "terminal not found");
+  const generation = supplied ?? terminal.generation;
+  if (!Number.isInteger(generation) || generation < 1) throw new Error("--generation must be a positive integer");
+  return { id: terminal.id, generation };
 }
 
 async function waitForRun(client: DaemonClient, runId: string, project: string, override?: number) {
@@ -167,7 +183,7 @@ function notify(event: ActivityEvent): void {
 }
 
 export const EXTENSIONS_HELP = `
-  termbridge run --id ID --generation N --command CMD [--operation-id KEY] [--wait]
+  termbridge run (--id ID|--name NAME) [--generation N] --command CMD [--operation-id KEY] [--wait]
   termbridge wait-run --run-id ID [--timeout 30000]
   termbridge run-status --run-id ID
   termbridge runs [--id ID] [--generation N]

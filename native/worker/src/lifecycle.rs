@@ -21,7 +21,7 @@ use tokio::signal::unix::{signal, SignalKind};
 use crate::diag;
 use crate::paths;
 use crate::procs::{self, Identity};
-use crate::pty::{self, RUN_INITIAL_COMMAND_POSIX};
+use crate::pty;
 use crate::util::{mono_ms, now_ms, Utf8Stream};
 use crate::wire::{self, TerminalExit};
 use crate::worker::{with_worker_later, Phase, Shared, Teardown, Worker, SHELL_PID};
@@ -133,6 +133,7 @@ async fn sleep_ms(ms: u64) {
 struct ReaderQueue {
     data: Vec<u8>,
     eof: bool,
+    failed: bool,
 }
 
 struct ReaderShared {
@@ -152,7 +153,7 @@ const HANDOFF_BYTES: usize = 32 * 1024;
 /// screen parse stall the shell; a dedicated thread keeps draining the master
 /// while the loop processes whatever has accumulated, in one batch.
 pub async fn pty_reader(shared: Shared, fd: Rc<AsyncFd<std::os::fd::OwnedFd>>) {
-    let reader = Arc::new(ReaderShared { queue: std::sync::Mutex::new(ReaderQueue { data: Vec::new(), eof: false }), ready: tokio::sync::Notify::new(), hold: AtomicBool::new(false), stop: AtomicBool::new(false) });
+    let reader = Arc::new(ReaderShared { queue: std::sync::Mutex::new(ReaderQueue { data: Vec::new(), eof: false, failed: false }), ready: tokio::sync::Notify::new(), hold: AtomicBool::new(false), stop: AtomicBool::new(false) });
     let dup = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
     let thread = if dup >= 0 {
         let thread_reader = reader.clone();
@@ -169,6 +170,7 @@ pub async fn pty_reader(shared: Shared, fd: Rc<AsyncFd<std::os::fd::OwnedFd>>) {
     let Some(thread) = thread else {
         eprintln!("worker could not start the pty reader thread");
         reader.queue.lock().map(|mut q| q.eof = true).ok();
+        shared.borrow_mut().io.reader_failed = true;
         return finish_reader(&shared, Utf8Stream::default());
     };
     let mut decoder = Utf8Stream::default();
@@ -195,6 +197,9 @@ pub async fn pty_reader(shared: Shared, fd: Rc<AsyncFd<std::os::fd::OwnedFd>>) {
         let eof = {
             let mut queue = reader.queue.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             std::mem::swap(&mut queue.data, &mut batch);
+            if queue.failed {
+                shared.borrow_mut().io.reader_failed = true;
+            }
             queue.eof
         };
         if !batch.is_empty() {
@@ -366,6 +371,7 @@ fn read_master(fd: i32, reader: Arc<ReaderShared>) {
         Ok(watch) => watch,
         Err(error) => {
             eprintln!("worker pty reader cannot watch the terminal: {error}");
+            reader.queue.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).failed = true;
             mark_eof(&reader);
             unsafe { libc::close(fd) };
             return;
@@ -429,7 +435,10 @@ fn read_master(fd: i32, reader: Arc<ReaderShared>) {
             }
             Err(error) if matches!(error.raw_os_error(), Some(libc::EINTR | libc::EAGAIN)) => {}
             // EIO: every slave fd is closed.
-            Err(_) => {
+            Err(error) => {
+                if error.raw_os_error() != Some(libc::EIO) {
+                    reader.queue.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).failed = true;
+                }
                 mark_eof(&reader);
                 break;
             }
@@ -446,7 +455,7 @@ pub async fn pty_writer(shared: Shared, fd: Rc<AsyncFd<std::os::fd::OwnedFd>>) {
             (w.io.write_queue.is_empty(), w.io.write_wake.clone(), w.io.eof)
         };
         if eof {
-            shared.borrow_mut().io.write_queue.clear();
+            shared.borrow_mut().io.fail_queued_input("PTY closed");
             return;
         }
         if empty {
@@ -457,7 +466,10 @@ pub async fn pty_writer(shared: Shared, fd: Rc<AsyncFd<std::os::fd::OwnedFd>>) {
         }
         let mut guard = match fd.writable().await {
             Ok(guard) => guard,
-            Err(_) => return,
+            Err(error) => {
+                shared.borrow_mut().io.fail_queued_input(&error.to_string());
+                return;
+            }
         };
         let result = guard.try_io(|inner| {
             let mut w = shared.borrow_mut();
@@ -465,6 +477,7 @@ pub async fn pty_writer(shared: Shared, fd: Rc<AsyncFd<std::os::fd::OwnedFd>>) {
             let chunk = front.len().min(64 * 1024);
             let slice = front[..chunk].to_vec();
             match pty::write_nonblocking(inner.get_ref().as_raw_fd(), &slice) {
+                Ok(0) => Err(std::io::Error::new(std::io::ErrorKind::WriteZero, "PTY write returned zero")),
                 Ok(n) => {
                     w.io.write_queue.drain(..n);
                     Ok(n)
@@ -475,8 +488,9 @@ pub async fn pty_writer(shared: Shared, fd: Rc<AsyncFd<std::os::fd::OwnedFd>>) {
         match result {
             Ok(Ok(_)) | Err(_) => {}
             Ok(Err(error)) if error.kind() == std::io::ErrorKind::Interrupted => {}
-            Ok(Err(_)) => {
-                shared.borrow_mut().io.write_queue.clear();
+            Ok(Err(error)) => {
+                shared.borrow_mut().io.fail_queued_input(&error.to_string());
+                return;
             }
         }
     }
@@ -493,8 +507,9 @@ pub async fn initial_command(shared: Shared) {
         _ = wake.notified() => sleep_ms(5).await,
         _ = sleep_ms(2500) => {}
     }
+    let line = format!("{}\r", shared.borrow().runs.bootstrap);
     let mut w = shared.borrow_mut();
-    let _ = w.pty_write(RUN_INITIAL_COMMAND_POSIX.as_bytes());
+    let _ = w.pty_write(line.as_bytes());
     w.flush_queued_sends();
 }
 
@@ -744,7 +759,7 @@ async fn wait_for_finalize(shared: &Shared, ms: u64) {
     let _ = tokio::time::timeout(Duration::from_millis(ms), notified).await;
 }
 
-async fn flush_until_idle(shared: &Shared, ms: u64) {
+async fn flush_until_idle(shared: &Shared, ms: u64, require_eof: bool) {
     let deadline = mono_ms() + ms;
     let was_closed = {
         let mut w = shared.borrow_mut();
@@ -763,7 +778,7 @@ async fn flush_until_idle(shared: &Shared, ms: u64) {
                 w.pump.pending_bytes()
             }
         };
-        if pending == 0 || mono_ms() >= deadline {
+        if (pending == 0 && (!require_eof || shared.borrow().io.eof)) || mono_ms() >= deadline {
             break;
         }
         sleep_ms(15).await;
@@ -782,20 +797,15 @@ pub async fn finalize_exit(shared: Shared, code: Option<i64>, sig: i32) {
         }
         w.cancel_pending_interrupt();
         w.cancel_checkpoint_timer();
-        // Keep the reader running until EOF (or a short bound). Holding first
+        // Keep the reader running throughout the drain budget. Holding first
         // parks the reader thread and the event-loop consumer, so bytes still
         // queued after the shell exits are never flushed.
         w.io.reader_hold = false;
         w.io.read_resume.notify_one();
     }
-    wait_for_eof(&shared, 200).await;
-    if !shared.borrow().io.eof {
-        tokio::task::yield_now().await;
-        sleep_ms(10).await;
-    }
-    shared.borrow_mut().io.reader_hold = true;
     arm_watchdog(10_000, "finalize");
-    flush_until_idle(&shared, 2500).await;
+    flush_until_idle(&shared, 2500, true).await;
+    shared.borrow_mut().io.reader_hold = true;
     {
         let mut w = shared.borrow_mut();
         w.flush_seq_note();
@@ -803,6 +813,8 @@ pub async fn finalize_exit(shared: Shared, code: Option<i64>, sig: i32) {
         w.pump.closed = true;
         let pending = w.pump.pending_bytes() as u64;
         let dropped = w.pump.dropped_bytes();
+        let output_complete = w.io.output_complete(pending, dropped);
+        let output_unread = !w.io.eof || w.io.reader_failed;
         if pending > 0 {
             eprintln!("worker exited with {pending} unpersisted output bytes ({})", w.pump.last_error().unwrap_or("flush budget exhausted"));
         }
@@ -824,7 +836,8 @@ pub async fn finalize_exit(shared: Shared, code: Option<i64>, sig: i32) {
             exit_code: code,
             exit_signal: (sig != 0).then_some(sig),
             termination_reason: reason,
-            output_complete: pending + dropped == 0,
+            output_complete,
+            output_unread,
             unpersisted_bytes: pending + dropped,
         };
         diag::record(
@@ -836,7 +849,8 @@ pub async fn finalize_exit(shared: Shared, code: Option<i64>, sig: i32) {
                 "announced": true,
                 "exit_code": code,
                 "exit_signal": if sig != 0 { Value::from(sig) } else { Value::Null },
-                "output_complete": pending + dropped == 0,
+                "output_complete": output_complete,
+                "output_unread": output_unread,
                 "unpersisted_bytes": pending + dropped,
                 "dropped_bytes": dropped,
                 "store_error": w.pump.last_error(),
@@ -910,7 +924,7 @@ pub async fn on_sigterm(shared: Shared) {
         w.io.reader_hold = true;
     }
     arm_watchdog(12_000, "sigterm");
-    flush_until_idle(&shared, 1500).await;
+    flush_until_idle(&shared, 1500, false).await;
     {
         // Read again while the shell hangs up: it writes to the terminal on the
         // way out, and a held reader would stall it until the grace period ends.

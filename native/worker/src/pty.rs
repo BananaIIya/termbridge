@@ -7,45 +7,132 @@ use std::ffi::{CString, OsString};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::PermissionsExt;
 
-use regex::Regex;
-
+pub use termbridge_common::runs::quote_posix;
 pub use termbridge_common::shell::{resolve_shell, ShellLaunch};
 
-/// The one line typed into the interactive shell to run the initial command.
-/// The command text itself travels in the environment and never reaches the
-/// shell history file.
-pub const RUN_INITIAL_COMMAND_POSIX: &str =
-    " tb_init=\"$TERMBRIDGE_INITIAL_COMMAND\"; unset TERMBRIDGE_INITIAL_COMMAND; eval \"$tb_init\"; unset tb_init\r";
+fn denied_env(name: &str) -> bool {
+    ["TERM_PROGRAM", "TERM_SESSION_ID", "TMUX", "STY", "ZDOTDIR", "GIT_ASKPASS", "VIRTUAL_ENV", "__CFBundleIdentifier"].contains(&name)
+        || ["ITERM_", "VSCODE_", "CURSOR_", "XPC_", "CONDA_"].iter().any(|prefix| name.starts_with(prefix))
+}
 
-fn deny_pattern() -> Regex {
-    Regex::new(r"^(TERM_PROGRAM|TERM_SESSION_ID|ITERM_|TMUX|STY|ZDOTDIR|VSCODE_|CURSOR_|GIT_ASKPASS|XPC_|VIRTUAL_ENV|CONDA_|__CFBundleIdentifier)(=|$)")
-        .expect("static regex")
+fn owned_zdotdir(home: &str, directory: &str) -> bool {
+    // Resolve symlinks and `..` before comparing components. A missing directory
+    // cannot supply shell configuration; explicit overrides are handled separately.
+    match (std::fs::canonicalize(home), std::fs::canonicalize(directory)) {
+        (Ok(home), Ok(directory)) => directory.starts_with(home),
+        _ => {
+            let home = std::path::Path::new(home);
+            let directory = std::path::Path::new(directory);
+            home.is_absolute() && directory.is_absolute()
+                && !home.components().chain(directory.components()).any(|part| matches!(part, std::path::Component::ParentDir))
+                && directory.starts_with(home)
+        }
+    }
 }
 
 /// Host-session variables that would make the managed shell impersonate the
 /// user's GUI terminal. A TermBridge-owned ZDOTDIR is the one exception.
 pub fn sanitize_env(source: &BTreeMap<OsString, OsString>) -> BTreeMap<OsString, OsString> {
-    let deny = deny_pattern();
     let mut env = BTreeMap::new();
     for (key, value) in source {
         let name = key.to_string_lossy();
-        // The key is tested alone, so `(=|$)` makes every alternative an exact
-        // name match, as in the TypeScript worker.
-        if deny.is_match(&name) {
+        if denied_env(&name) {
             continue;
         }
         env.insert(key.clone(), value.clone());
     }
     let get = |k: &str| source.get(&OsString::from(k)).map(|v| v.to_string_lossy().to_string()).filter(|v| !v.is_empty());
     let zdotdir = get("TERMBRIDGE_ZDOTDIR").or_else(|| match (get("TERMBRIDGE_HOME"), get("ZDOTDIR")) {
-        (Some(home), Some(z)) if z.starts_with(&home) => Some(z),
+        (Some(home), Some(z)) if owned_zdotdir(&home, &z) => Some(z),
         _ => None,
     });
     if let Some(z) = zdotdir {
         env.insert("ZDOTDIR".into(), z.into());
     }
     env
+}
+
+fn ensure_ignorespace(existing: &str) -> String {
+    if existing.split(':').any(|part| part == "ignorespace" || part == "ignoreboth") {
+        existing.to_string()
+    } else if existing.is_empty() {
+        "ignorespace".into()
+    } else {
+        format!("ignorespace:{existing}")
+    }
+}
+
+/// Config directory the managed zsh should behave as, before the history shim
+/// takes ZDOTDIR. `TERMBRIDGE_ZDOTDIR` wins; a host ZDOTDIR is kept only when
+/// it lives under TERMBRIDGE_HOME.
+pub fn user_zdot(env: &BTreeMap<OsString, OsString>) -> Option<std::path::PathBuf> {
+    let get = |key: &str| env.get(&OsString::from(key)).map(|value| value.to_string_lossy().into_owned()).filter(|value| !value.is_empty());
+    if let Some(dir) = get("TERMBRIDGE_ZDOTDIR") {
+        return Some(std::path::PathBuf::from(dir));
+    }
+    match (get("TERMBRIDGE_HOME"), get("ZDOTDIR")) {
+        (Some(home), Some(dir)) if owned_zdotdir(&home, &dir) => Some(std::path::PathBuf::from(dir)),
+        _ => None,
+    }
+}
+
+/// Startup files that load the user's zsh config, then point HISTFILE at a
+/// private file and turn HIST_IGNORE_SPACE back on. /etc/zshrc would otherwise
+/// set HISTFILE to the user's ~/.zsh_history after the command-line option.
+pub fn install_zsh_startup(dir: &std::path::Path, user_zdot: Option<&std::path::Path>, hist_file: &std::path::Path) -> io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    let shim = quote_posix(&dir.to_string_lossy());
+    let hist = quote_posix(&hist_file.to_string_lossy());
+    let user = user_zdot.map(|path| path.to_string_lossy().into_owned());
+    std::fs::write(dir.join(".zshenv"), source_user_then_restore(&user, ".zshenv", &shim))?;
+    std::fs::write(dir.join(".zprofile"), source_user_then_restore(&user, ".zprofile", &shim))?;
+    std::fs::write(dir.join(".zshrc"), source_user(&user, ".zshrc"))?;
+    std::fs::write(dir.join(".zlogin"), zlogin(&user, &hist))?;
+    for name in [".zshenv", ".zprofile", ".zshrc", ".zlogin"] {
+        let _ = std::fs::set_permissions(dir.join(name), std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+fn source_user(user: &Option<String>, name: &str) -> String {
+    match user {
+        Some(dir) => {
+            let file = quote_posix(&format!("{dir}/{name}"));
+            let dir = quote_posix(dir);
+            format!("if [[ -r {file} ]]; then\n  ZDOTDIR={dir}\n  source {file}\nfi\n")
+        }
+        None => format!("if [[ -r \"$HOME/{name}\" ]]; then\n  unset ZDOTDIR\n  source \"$HOME/{name}\"\nfi\n"),
+    }
+}
+
+/// /etc/zshrc runs after .zprofile and sets HISTFILE from ZDOTDIR. Put the shim
+/// back so that assignment is not the user's history file.
+fn source_user_then_restore(user: &Option<String>, name: &str, shim: &str) -> String {
+    format!("{}ZDOTDIR={shim}\n", source_user(user, name))
+}
+
+fn zlogin(user: &Option<String>, hist: &str) -> String {
+    format!(
+        "\
+{source}setopt HIST_IGNORE_SPACE
+HISTSIZE=2000
+SAVEHIST=1000
+HISTFILE={hist}
+case ${{HISTCONTROL-}} in
+  *ignorespace*|*ignoreboth*) ;;
+  '') HISTCONTROL=ignorespace ;;
+  *) HISTCONTROL=ignorespace:$HISTCONTROL ;;
+esac
+{restore}",
+        source = source_user(user, ".zlogin"),
+        restore = match user {
+            Some(dir) => format!("ZDOTDIR={}\n", quote_posix(dir)),
+            None => "unset ZDOTDIR\n".to_string(),
+        },
+    )
 }
 
 fn is_utf8_locale(value: &str) -> bool {
@@ -59,7 +146,22 @@ pub fn managed_env(base: &BTreeMap<OsString, OsString>, launch: &ShellLaunch, in
     env.insert("COLORTERM".into(), "truecolor".into());
     env.insert("TERM_PROGRAM".into(), "termbridge".into());
     env.insert("SHELL_SESSIONS_DISABLE".into(), "1".into());
-    env.insert("TERMBRIDGE_INITIAL_COMMAND".into(), initial_command.into());
+    env.remove(&OsString::from("TERMBRIDGE_INITIAL_COMMAND"));
+    if !initial_command.is_empty() {
+        env.insert("TERMBRIDGE_INITIAL_COMMAND".into(), initial_command.into());
+    }
+    // Bash reads HISTCONTROL from the environment before the first line.
+    // zsh's /etc/zshrc overwrites HISTFILE; the startup shim sets it back
+    // after the user's rc files and before that line is read.
+    let histcontrol = env.get(&OsString::from("HISTCONTROL")).map(|value| value.to_string_lossy().into_owned()).unwrap_or_default();
+    env.insert("HISTCONTROL".into(), ensure_ignorespace(&histcontrol).into());
+    if let Some(hist) = env.get(&OsString::from("TERMBRIDGE_HISTFILE")).cloned() {
+        env.insert("HISTFILE".into(), hist);
+    }
+    if let Some(shim) = env.get(&OsString::from("TERMBRIDGE_ZSH_SHIM")).cloned() {
+        env.insert("ZDOTDIR".into(), shim);
+        env.remove(&OsString::from("TERMBRIDGE_ZSH_SHIM"));
+    }
     env.remove(&OsString::from("TERMBRIDGE_COMMAND"));
     env.remove(&OsString::from("TERMBRIDGE_EXTRA_ENV"));
     // Spawn plumbing for this worker only; nothing the shell should inherit.
@@ -423,3 +525,15 @@ mod tests {
         assert_eq!(zdotdir(&both).as_deref(), Some("/tmp/explicit-zdot"), "the explicit one wins over the nested one");
     }
 }
+    #[test]
+    fn host_prefixes_and_directory_component_boundaries_are_respected() {
+        for name in ["VSCODE_IPC_HOOK_CLI", "ITERM_SESSION_ID", "CONDA_PREFIX", "XPC_SERVICE_NAME", "CURSOR_TRACE_ID"] {
+            assert!(denied_env(name), "{name}");
+        }
+        for name in ["MY_VSCODE_TOKEN", "CONDA", "VSCODEX", "TERM_PROGRAM_CUSTOM", "PATH"] {
+            assert!(!denied_env(name), "{name}");
+        }
+        assert!(owned_zdotdir("/tmp/termbridge", "/tmp/termbridge/dot-zsh"));
+        assert!(!owned_zdotdir("/tmp/termbridge", "/tmp/termbridge-other/dot-zsh"));
+        assert!(!owned_zdotdir("/tmp/termbridge", "/tmp/termbridge/../outside"));
+    }

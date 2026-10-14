@@ -14,7 +14,11 @@ termbridge run-status --project . --run-id RUN_ID
 termbridge runs --project . --id ID
 ```
 
-记录包含 `run_id`、`operation_id`、终端 / generation、命令、状态、开始 / 结束时间、开始 / 结束时的实际 cwd，以及退出码。工作目录通过 shell 集成读取；`cd` 会影响后续命令。命令完成后 shell 可以继续存活。`start_seq` / `end_seq` 是观察到的持久输出边界，文件标记和 PTY 输出经不同通道到达，不能用它们保证精确切出命令独占的输出。
+记录包含 `run_id`、`operation_id`、终端 / generation、命令、状态、开始 / 结束时间、开始 / 结束时的实际 cwd，以及退出码。工作目录通过 shell 集成读取；`cd` 会影响后续命令。命令完成后 shell 可以继续存活。正常命令的 `COMPLETED` 要等到 PTY 中的结束标记落盘，`end_seq` 指向包含该标记的日志记录，因此覆盖此前的前台输出。`start_seq` / `end_seq` 仍可能包含提示符或同时写入的后台输出，不保证精确切出命令独占的文本。
+
+受管 shell 会在屏幕上用暗色显示 `$ 命令` 这一行，方便 attach 的人看到跑的是什么。这一行夹在两个 OSC 标记之间，plain 输出、`search`、`wait` 和任务的 `log` 就绪检查都会跳过它，所以只会匹配命令自己打印的内容。`wait_run` 返回的 `output` 取自回显之后的开始标记和结束标记之间，是这次命令自己的输出（保留末尾 8 KiB）；`output_cursor` 指向 `start_seq`，可以从头分页读取。
+
+`send` 回执区分已写入 PTY 和等待写入的队列；两者均不代表命令执行完成。请求已经发出却丢失回执时，返回 `INPUT_UNCONFIRMED`，应先检查输出或用原 `operation_id` 查询。累计待写输入上限为 1 MiB，超限请求在写入前返回 `RESOURCE_EXHAUSTED`；`diagnostics` 中的 `pending_input_bytes` 和 `input_error` 可查看后续交付情况。
 
 状态：`QUEUED`、`RUNNING`、`COMPLETED`、`INTERRUPTED`、`REJECTED`、`UNCERTAIN`。`COMPLETED` 还需检查 `exit_code === 0`；强制停止或 Worker 丢失可返回 `INTERRUPTED` 和未知退出码。`UNCERTAIN` 表示发送确认不明确，继续查询原记录，不能据此判断命令没有执行。等待超时只结束等待，命令继续运行。
 
@@ -66,9 +70,11 @@ termbridge tasks stop --project . --group-id GROUP_ID
 |---|---|---|
 | `log` | 该 generation 的日志包含字面字符串 | `{"type":"log","pattern":"Listening","timeout_ms":30000}` |
 | `port` | IPv4 回环端口可建立 TCP 连接 | `{"type":"port","port":3000}` |
-| `http` | 回环 HTTP(S) URL 返回 2xx，不跟随重定向 | `{"type":"http","url":"http://127.0.0.1:3000/health"}` |
+| `http` | 回环 HTTP URL 返回完整的 2xx 状态行，不跟随重定向；每次探测总时限为 1 秒 | `{"type":"http","url":"http://127.0.0.1:3000/health"}` |
 
 服务检查默认 30 秒，最大 5 分钟。没有 `ready` 时只确认命令已进入 `RUNNING`；生产性检查建议指定条件。端口 / HTTP 检查不能证明响应者就是当前进程，应使用独占开发端口。日志匹配包括终端保留输出，不是应用健康的长期保证。
+
+HTTPS readiness 当前不受支持，计划校验会明确拒绝；可改用 HTTP、port 或 log 检查。任务组初始记录保存并回读成功后才会调度。后续关键状态保存失败会停止推进，状态查询保留控制标识并显示 `NEEDS_ATTENTION`；存储恢复后保存该状态，不自动重放任务。
 
 任务组全是短命令时结束为 `COMPLETED`；服务就绪为 `READY`，随后服务退出会将组标记 `FAILED`。超时 / 启动失败保留已创建的终端用于诊断，未启动的依赖不执行。`tasks stop` 逆序强制停止该组创建的原 generation；不会停止普通终端，发现 generation 被替换则返回 `NEEDS_ATTENTION`。命令超时不会偷偷终止进程，需要显式停止该组。
 
@@ -91,13 +97,13 @@ termbridge events --project . --watch --cursor-file ./events.cursor.json --notif
 ## 诊断页面与导出
 
 ```sh
-termbridge ui --project . --port 4318
+termbridge ui --project . --port 17890
 termbridge diagnostics --live --project .
 termbridge diagnostics --bundle --project .
 termbridge diagnostics --output ./termbridge-diagnostics.json --project .
 ```
 
-打开 `http://127.0.0.1:4318/`。页面每 2 秒刷新，显示 daemon / Worker 的加载时构建指纹、版本兼容性、存储状态、待落盘 / 丢弃字节数、重连次数、最近重连错误、命令结果、任务组、事件及历史 generation。
+打开 `http://127.0.0.1:17890/`。页面每 2 秒刷新，显示 daemon / Worker 的加载时构建指纹、版本兼容性、存储状态、待落盘 / 丢弃字节数、重连次数、最近重连错误、命令结果、任务组、事件及历史 generation。
 
 构建指纹比较进程启动时加载的代码。新旧进程混用会显示 `Mixed builds detected`，旧 Worker 无诊断接口显示 `Some builds unavailable`。查看历史日志不会重启旧进程。页面仅提供本地只读接口。
 
@@ -114,6 +120,8 @@ termbridge history export --project . --id ID --generation 1 --format html --out
 ```
 
 历史读取使用独立的 `tbh1:` 游标，可读取旧 generation；普通实时 `tb1:` 游标依然拒绝跨 generation 使用。读取结果包含 `gap`、`truncated`、`next_cursor` 和 `done`。日志保留策略已经清除的内容无法恢复。`delete --keep-logs` 后仍可用原终端 ID 读取历史。
+
+实时和历史分页会把未结束控制序列的解析状态带入下一页，plain 输出不会回显 OSC 标题或链接载荷。调用方应原样保存并传回 `next_cursor`，不要自行删减其字段。
 
 CLI 遍历该 generation 的保留日志，纯文本去掉 ANSI 样式，HTML 转义终端内容。导出默认上限 50 MiB，超过时清理临时文件并失败，可显式增加 `--max-bytes`。有日志缺口时插入可见标记。默认不覆盖已有文件。页面的 Save displayed text 仅保存当前显示页 / 搜索结果，整份导出使用 CLI。
 

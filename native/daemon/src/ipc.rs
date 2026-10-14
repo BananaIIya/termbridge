@@ -543,7 +543,8 @@ impl Daemon {
                     env: None,
                 })
                 .await?,
-            "terminal.list" => self.list(project),
+            "terminal.list" => self.list(project, crate::params::flag(p.get("all"))),
+            "terminal.prune" => self.prune(project, crate::params::flag(p.get("all")), crate::params::flag(p.get("keep_logs")), client).await,
             "terminal.inspect" => self.inspect(optional_text(p.get("id")).as_deref(), optional_text(p.get("name")).as_deref(), project).await,
             "terminal.read" => {
                 let format = match p.get("format") {

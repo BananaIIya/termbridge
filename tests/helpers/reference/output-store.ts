@@ -12,6 +12,7 @@ import path from "node:path";
 import { MAX_SEARCH_HITS, compileUserRegex } from "../../../packages/protocol/index.js";
 import { logsRoot } from "../../../packages/state-paths/index.js";
 import { WorkerSchemas } from "../../../packages/worker-protocol/index.js";
+import { AnsiStripper } from "./ansi-stripper.js";
 import { logDirFor } from "./disk.js";
 
 export { logDirFor };
@@ -216,6 +217,7 @@ export class OutputStore {
     const window = Math.max(64 * 1024, queryLength * 2);
     const overlap = Math.max(4096, queryLength);
     const seen = new Set<string>();
+    const parser = new AnsiStripper();
     const emit = (nextSeq: number, nextTs: number, text: string, at: number): { seq: number; ts: number; text: string } | null => {
       const key = `${nextSeq}:${at}`;
       if (seen.has(key)) return null;
@@ -227,7 +229,7 @@ export class OutputStore {
       // Hold incomplete UTF-8 so a code point split across records still searches.
       const buf = carry.length ? Buffer.concat([carry, event.bytes]) : event.bytes;
       const split = utf8CompletePrefix(buf);
-      pending += buf.subarray(0, split).toString("utf8");
+      pending += parser.push(buf.subarray(0, split).toString("utf8"));
       carry = split < buf.length ? Buffer.from(buf.subarray(split)) : Buffer.alloc(0);
       while (pending) {
         const end = pending.indexOf("\n");
@@ -248,7 +250,7 @@ export class OutputStore {
         } else break;
       }
     }
-    if (carry.length) pending += carry.toString("utf8");
+    if (carry.length) pending += parser.push(carry.toString("utf8"));
     if (pending) {
       const hit = emit(seq, ts, pending, offset);
       if (hit) yield hit;

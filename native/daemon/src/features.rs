@@ -18,7 +18,38 @@ use crate::results::{code, code_of, fail, fail_with, fields, is_ok, message_of, 
 use crate::scope::normalize_path;
 use crate::sessions::{store_search, CreateInput};
 use crate::tasks::{load_task_plan, task_environment, TaskPlan};
-use crate::util::{clamp_positive_int, now_ms, strip_ansi, utf16_len};
+use crate::util::{clamp_positive_int, now_ms, utf16_len};
+
+fn tail_str(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_string();
+    }
+    let mut start = text.len() - max;
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    text[start..].to_string()
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|window| window == needle)
+}
+
+/// Byte index where the run's end fence (`ESC ] 133;TermBridge;<nonce>;<run_id> BEL`) starts.
+fn end_fence(text: &str, run_id: &str) -> Option<usize> {
+    let prefix = "\x1b]133;TermBridge;";
+    let suffix = format!(";{run_id}\x07");
+    let mut from = 0;
+    while let Some(at) = text[from..].find(prefix).map(|at| at + from) {
+        let rest = &text[at..];
+        let close = rest.find('\x07')?;
+        if rest[..=close].ends_with(&suffix) {
+            return Some(at);
+        }
+        from = at + prefix.len();
+    }
+    None
+}
 
 fn operation_valid(value: &Value) -> Option<&str> {
     value.as_str().filter(|v| (1..=128).contains(&v.len()) && v.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.:-".contains(&b)))
@@ -26,6 +57,11 @@ fn operation_valid(value: &Value) -> Option<&str> {
 
 fn history_cursor(id: &str, generation: u64, seq: u64, offset: u64) -> String {
     format!("tbh1:{id}:{generation}:{seq}:{offset}")
+}
+
+fn history_cursor_with_state(id: &str, generation: u64, seq: u64, offset: u64, state: termbridge_common::ansi::ParserState) -> String {
+    let cursor = history_cursor(id, generation, seq, offset);
+    if state == 0 { cursor } else { format!("{cursor}:{state}") }
 }
 
 pub fn run_finished(run: &Value) -> bool {
@@ -54,7 +90,7 @@ impl Daemon {
             if matches!(group["status"].as_str(), Some("STARTING" | "STOPPING")) {
                 set(&mut group, "status", Value::from("NEEDS_ATTENTION"));
                 set(&mut group, "error", Value::from("Daemon restarted during task orchestration. Inspect retained runs; pending commands were not replayed."));
-                self.save_group(&mut group);
+                let _ = self.save_group(&mut group);
             }
         }
         let daemon = self.clone();
@@ -185,12 +221,83 @@ impl Daemon {
                 self.run_waiters.borrow_mut().remove(run_id);
             }
             if finished {
-                return ok(obj! { "run" => current, "finished" => true });
+                let (output, output_truncated, output_cursor) = self.run_output(&current).await;
+                return ok(obj! {
+                    "run" => current,
+                    "finished" => true,
+                    "output_cursor" => output_cursor,
+                    "output" => output,
+                    "output_truncated" => output_truncated
+                });
             }
             if done {
                 return ok_with(obj! { "run" => current, "finished" => false }, "Run is still active");
             }
         }
+    }
+
+    /// Plain output of one run, keeping only the tail. The worker prints a
+    /// start fence after the echoed command line and an end fence when the
+    /// command returns; the text between them is the run's own output. A run
+    /// from an older worker has no start fence and starts at `start_seq`.
+    /// `output_cursor` still addresses `start_seq` for paging from the start.
+    async fn run_output(self: &Rc<Self>, run: &Value) -> (String, bool, String) {
+        const TAIL: usize = 8 * 1024;
+        const RAW_LIMIT: usize = 256 * 1024;
+        let id = run["terminal_id"].as_str().unwrap_or("");
+        let run_id = run["run_id"].as_str().unwrap_or("");
+        let generation = run["generation"].as_u64().unwrap_or(1).max(1);
+        let start_seq = run["start_seq"].as_u64().unwrap_or(1).max(1);
+        let end_seq = run["end_seq"].as_u64();
+        let origin = crate::read_format::encode_cursor(id, generation, start_seq, 0);
+        let Some(row) = self.registry.get(id) else { return (String::new(), true, origin) };
+        let start_fence = format!(";{run_id};start\x07");
+        let mut raw: Vec<u8> = Vec::new();
+        let mut located = false;
+        let mut dropped = false;
+        let (mut seq, mut offset) = (start_seq, 0u64);
+        for _ in 0..512 {
+            let Ok(slice) = self.raw_slice(&row, generation, seq, offset, 256 * 1024, 5000, Some(5000)).await else {
+                dropped = true;
+                break;
+            };
+            dropped |= slice.gap;
+            let mut past_end = false;
+            for event in &slice.events {
+                if end_seq.is_some_and(|end| event.seq > end) {
+                    past_end = true;
+                    break;
+                }
+                raw.extend_from_slice(&event.bytes);
+            }
+            if !located {
+                if let Some(at) = find_bytes(&raw, start_fence.as_bytes()) {
+                    raw.drain(..at + start_fence.len());
+                    located = true;
+                }
+            }
+            if raw.len() > RAW_LIMIT {
+                raw.drain(..raw.len() - RAW_LIMIT);
+                located = true;
+                dropped = true;
+            }
+            if past_end || !slice.truncated || (slice.next_seq == seq && slice.next_offset.unwrap_or(0) == offset) {
+                break;
+            }
+            seq = slice.next_seq;
+            offset = slice.next_offset.unwrap_or(0);
+        }
+        let mut text = String::from_utf8_lossy(&raw).into_owned();
+        if let Some(end) = end_fence(&text, run_id) {
+            text.truncate(end);
+        }
+        let cols = crate::disk::read_screen_checkpoint(id, generation).and_then(|snap| snap["cols"].as_u64()).map(|cols| cols as usize);
+        let plain = termbridge_common::ansi::to_plain(&text, cols);
+        let plain = plain.trim_start_matches('\n');
+        if plain.len() > TAIL {
+            return (tail_str(plain, TAIL), true, origin);
+        }
+        (plain.to_string(), dropped, origin)
     }
 
     pub fn list_runs(&self, project: &str, params: &Obj) -> Value {
@@ -286,13 +393,18 @@ impl Daemon {
         let mut id = params.get("id").map(js_string).unwrap_or_default();
         let mut generation = params.get("generation").map(js_number_of).unwrap_or(f64::NAN);
         let (mut seq, mut offset) = (1f64, 0f64);
+        let mut ansi_state = 0;
         if let Some(cursor) = params.get("cursor").filter(|v| truthy(v)) {
             let text = js_string(cursor);
             let parts: Vec<&str> = text.split(':').collect();
             let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-            let valid = parts.len() == 5 && parts[0] == "tbh1" && !parts[1].is_empty() && parts[1].bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') && digits(parts[2]) && digits(parts[3]) && digits(parts[4]);
+            let valid = (parts.len() == 5 || parts.len() == 6) && parts[0] == "tbh1" && !parts[1].is_empty() && parts[1].bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') && digits(parts[2]) && digits(parts[3]) && digits(parts[4]);
             if !valid {
                 return fail(code::INVALID_CURSOR, "Expected a history cursor from terminal.history or history_read");
+            }
+            if parts.len() == 6 {
+                let Some(state) = parts[5].parse::<termbridge_common::ansi::ParserState>().ok().filter(|s| termbridge_common::ansi::AnsiStripper::from_state(*s).is_some()) else { return fail(code::INVALID_CURSOR, "Invalid terminal parser state") };
+                ansi_state = state;
             }
             let cursor_generation: f64 = parts[2].parse().unwrap_or(f64::NAN);
             let id_conflict = params.get("id").is_some_and(|v| truthy(v) && v.as_str() != Some(parts[1]));
@@ -343,7 +455,7 @@ impl Daemon {
                 "max_bytes cannot hold the next UTF-8 character",
                 obj! {
                     "required_bytes" => required,
-                    "next_cursor" => history_cursor(&id, generation, slice.next_seq, slice.next_offset),
+                    "next_cursor" => history_cursor_with_state(&id, generation, slice.next_seq, slice.next_offset, ansi_state),
                     "gap" => slice.gap,
                     "truncated" => slice.truncated,
                     "oldest_seq" => slice.oldest_seq,
@@ -354,12 +466,14 @@ impl Daemon {
         let raw_bytes: Vec<u8> = slice.events.iter().flat_map(|e| e.bytes.iter().copied()).collect();
         let raw = String::from_utf8_lossy(&raw_bytes).into_owned();
         let format = params.get("format").and_then(Value::as_str);
-        let mut result = obj! { "id" => id, "generation" => generation, "content" => if format == Some("ansi") { raw.clone() } else { strip_ansi(&raw) } };
+        let mut parser = termbridge_common::ansi::AnsiStripper::from_state(if slice.gap { 0 } else { ansi_state }).unwrap_or_default();
+        let plain = parser.push(&raw);
+        let mut result = obj! { "id" => id, "generation" => generation, "content" => if format == Some("ansi") { raw.clone() } else { plain } };
         if format == Some("events") {
             let events: Vec<Value> = slice.events.iter().map(|e| Value::Object(obj! { "seq" => e.seq, "ts" => e.ts, "data" => String::from_utf8_lossy(&e.bytes).into_owned() })).collect();
             result.insert("events".into(), Value::Array(events));
         }
-        result.insert("next_cursor".into(), Value::from(history_cursor(&id, generation, slice.next_seq, slice.next_offset)));
+        result.insert("next_cursor".into(), Value::from(history_cursor_with_state(&id, generation, slice.next_seq, slice.next_offset, parser.state())));
         result.insert("gap".into(), Value::Bool(slice.gap));
         result.insert("truncated".into(), Value::Bool(slice.truncated));
         result.insert("oldest_seq".into(), Value::from(slice.oldest_seq));
@@ -505,6 +619,9 @@ impl Daemon {
             Err(error) => return fail(code::INVALID_ARGUMENT, &error),
         };
         if let Some(previous) = self.registry.activity().group_by_operation(&key, &operation) {
+            if let Some(failed) = previous["group_id"].as_str().and_then(|id| self.task_group_failures.borrow().get(id).cloned()) {
+                return fail_with(code::RESOURCE_EXHAUSTED, "Task group persistence failed; inspect the existing group before retrying", obj! { "group" => failed });
+            }
             let same_selection = previous["selection"] == json!(plan.order);
             if previous["plan_digest"].as_str() == Some(plan.digest.as_str()) && same_selection {
                 return ok_with(obj! { "group" => previous }, "Existing task operation; nothing replayed");
@@ -533,11 +650,12 @@ impl Daemon {
             "tasks" => entries,
             "error" => Value::Null
         });
-        self.save_group(&mut group);
         // The orchestration's synchronous first step, visible in the reply as it is from the TypeScript daemon.
         if !plan.order.is_empty() && !self.disposed.get() {
             set(&mut group["tasks"][0], "status", Value::from("STARTING"));
-            self.save_group(&mut group);
+        }
+        if let Err(error) = self.save_group(&mut group) {
+            return fail(code::RESOURCE_EXHAUSTED, &error);
         }
         let group_id = group["group_id"].as_str().unwrap_or("").to_string();
         let cancelled = Rc::new(Cell::new(false));
@@ -558,17 +676,22 @@ impl Daemon {
     pub fn task_status(&self, project: &str, group_id: Option<&str>) -> Value {
         let key = normalize_path(project).key;
         match group_id {
-            Some(group_id) => match self.registry.activity().group(group_id).filter(|g| g["project_key"].as_str() == Some(key.as_str())) {
+            Some(group_id) => match self.task_group_failures.borrow().get(group_id).cloned().or_else(|| self.registry.activity().group(group_id)).filter(|g| g["project_key"].as_str() == Some(key.as_str())) {
                 Some(group) => ok(obj! { "group" => group }),
                 None => fail(code::NOT_FOUND, "Task group does not exist in this project"),
             },
-            None => ok(obj! { "groups" => self.registry.activity().groups(Some(&key)) }),
+            None => {
+                let groups: Vec<Value> = self.registry.activity().groups(Some(&key)).into_iter().map(|group| {
+                    group["group_id"].as_str().and_then(|id| self.task_group_failures.borrow().get(id).cloned()).unwrap_or(group)
+                }).collect();
+                ok(obj! { "groups" => groups })
+            }
         }
     }
 
     pub async fn stop_tasks(self: &Rc<Self>, project: &str, group_id: &str) -> Value {
         let key = normalize_path(project).key;
-        let Some(group) = self.registry.activity().group(group_id).filter(|g| g["project_key"].as_str() == Some(key.as_str())) else {
+        let Some(group) = self.task_group_failures.borrow().get(group_id).cloned().or_else(|| self.registry.activity().group(group_id)).filter(|g| g["project_key"].as_str() == Some(key.as_str())) else {
             return fail(code::NOT_FOUND, "Task group does not exist in this project");
         };
         if group["status"].as_str() == Some("STOPPED") {
@@ -582,9 +705,10 @@ impl Daemon {
                 done.wait().await;
             }
         }
-        let mut fresh = self.registry.activity().group(group_id).unwrap_or(group);
+        let mut fresh = self.task_group_failures.borrow().get(group_id).cloned().or_else(|| self.registry.activity().group(group_id)).unwrap_or(group);
         set(&mut fresh, "status", Value::from("STOPPING"));
-        self.save_group(&mut fresh);
+        // Stopping remains possible during a storage failure.
+        let _ = self.save_group(&mut fresh);
         let mut failures: Vec<String> = Vec::new();
         let count = fresh["tasks"].as_array().map(Vec::len).unwrap_or(0);
         for index in (0..count).rev() {
@@ -619,7 +743,9 @@ impl Daemon {
         let error = failures.join("; ");
         set(&mut fresh, "status", Value::from(if failures.is_empty() { "STOPPED" } else { "NEEDS_ATTENTION" }));
         set(&mut fresh, "error", if error.is_empty() { Value::Null } else { Value::from(error.clone()) });
-        self.save_group(&mut fresh);
+        if let Err(error) = self.save_group(&mut fresh) {
+            return fail_with(code::RESOURCE_EXHAUSTED, &error, obj! { "group" => fresh });
+        }
         if failures.is_empty() {
             ok(obj! { "group" => fresh })
         } else {
@@ -627,20 +753,34 @@ impl Daemon {
         }
     }
 
-    fn save_group(&self, group: &mut Value) {
+    fn save_group(&self, group: &mut Value) -> Result<(), String> {
         if self.disposed.get() {
-            return;
+            return Err("Task orchestration is shutting down".into());
         }
         set(group, "updated_at", Value::from(now_ms()));
         let group_id = group["group_id"].as_str().unwrap_or("").to_string();
         let project = group["project_key"].as_str().unwrap_or("").to_string();
         let activity = self.registry.activity();
         let previous = activity.group(&group_id);
-        activity.save_group(&project, group["operation_id"].as_str().unwrap_or(""), group);
+        if let Err(error) = activity.save_group(&project, group["operation_id"].as_str().unwrap_or(""), group) {
+            let error = format!("Task group persistence failed: {error}");
+            eprintln!("{group_id}: {error}");
+            // Retain control identifiers after a later state write fails. Initial
+            // reservation failures never authorize a job or create a phantom group.
+            if previous.is_some() || self.task_group_failures.borrow().contains_key(&group_id) {
+                let mut failed = group.clone();
+                set(&mut failed, "status", Value::from("NEEDS_ATTENTION"));
+                set(&mut failed, "error", Value::from(error.clone()));
+                self.task_group_failures.borrow_mut().insert(group_id, failed);
+            }
+            return Err(error);
+        }
+        self.task_group_failures.borrow_mut().remove(&group_id);
         let status = group["status"].as_str().unwrap_or("");
         if previous.as_ref().and_then(|p| p["status"].as_str()) != Some(status) {
             activity.append(&project, &format!("tasks.{}", status.to_lowercase()), None, None, json!({ "group_id": group_id, "status": status }));
         }
+        Ok(())
     }
 
     async fn execute_tasks(self: &Rc<Self>, plan: TaskPlan, mut group: Value, environments: Vec<std::collections::BTreeMap<String, String>>, cancelled: Rc<Cell<bool>>) {
@@ -657,7 +797,7 @@ impl Daemon {
                 set(active, "error", Value::from(error));
             }
         }
-        self.save_group(&mut group);
+        let _ = self.save_group(&mut group);
     }
 
     async fn execute_tasks_inner(self: &Rc<Self>, plan: &TaskPlan, group: &mut Value, environments: Vec<std::collections::BTreeMap<String, String>>, cancelled: &Cell<bool>) -> Result<(), String> {
@@ -680,7 +820,7 @@ impl Daemon {
                 }
             }
             set(&mut group["tasks"][index], "status", Value::from("STARTING"));
-            self.save_group(group);
+            self.save_group(group)?;
             let short: String = group_id.chars().take(8).collect();
             let created = self
                 .create(CreateInput {
@@ -704,7 +844,7 @@ impl Daemon {
             let generation = created["terminal"]["generation"].as_u64().unwrap_or(1);
             set(&mut group["tasks"][index], "terminal_id", Value::from(terminal_id.clone()));
             set(&mut group["tasks"][index], "generation", Value::from(generation));
-            self.save_group(group);
+            self.save_group(group)?;
             check()?;
             let params = obj! { "id" => terminal_id, "generation" => generation, "command" => task.command, "operation_id" => format!("{group_id}:{name}") };
             let accepted = Box::pin(self.run(&plan.project_root, &params, Some(&format!("tasks-{group_id}")))).await;
@@ -713,7 +853,7 @@ impl Daemon {
             };
             set(&mut group["tasks"][index], "run_id", Value::from(run_id.clone()));
             set(&mut group["tasks"][index], "status", Value::from("RUNNING"));
-            self.save_group(group);
+            self.save_group(group)?;
             let service = task.kind == "service";
             let limit = if service { task.ready.as_ref().map(|r| r.timeout_ms).unwrap_or(30000) } else { task.timeout_ms };
             let deadline = Instant::now() + Duration::from_millis(limit);
@@ -742,11 +882,11 @@ impl Daemon {
                 return Err(format!("{name}: {} timeout", if service { "readiness" } else { "command" }));
             }
             set(&mut group["tasks"][index], "status", Value::from(if service { "READY" } else { "COMPLETED" }));
-            self.save_group(group);
+            self.save_group(group)?;
         }
         let any_service = group["tasks"].as_array().is_some_and(|tasks| tasks.iter().any(|entry| entry["type"].as_str() == Some("service")));
         set(group, "status", Value::from(if any_service { "READY" } else { "COMPLETED" }));
-        self.save_group(group);
+        self.save_group(group)?;
         Ok(())
     }
 
@@ -755,6 +895,10 @@ impl Daemon {
             return;
         }
         self.ticking.set(true);
+        let failed_groups: Vec<Value> = self.task_group_failures.borrow().values().cloned().collect();
+        for mut group in failed_groups {
+            let _ = self.save_group(&mut group);
+        }
         let pending = self.registry.activity().pending_runs();
         for run in &pending {
             self.sync_run(run).await;
@@ -773,7 +917,7 @@ impl Daemon {
                     set(&mut group["tasks"][index], "error", Value::from("Service exited"));
                     set(&mut group, "status", Value::from("FAILED"));
                     set(&mut group, "error", Value::from(format!("{name}: service exited")));
-                    self.save_group(&mut group);
+                    let _ = self.save_group(&mut group);
                     break;
                 }
             }
@@ -815,6 +959,43 @@ impl Daemon {
 mod tests {
     use super::*;
     use crate::daemon::BUILD_ID;
+
+    #[test]
+    fn failed_group_reservations_never_schedule_or_announce_tasks() {
+        let root = crate::layout::init_test_home().join(format!("group-fault-{}", termbridge_common::paths::random_hex(4)));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join(".termbridge.json"), r#"{"version":1,"tasks":{"a":{"command":"echo must-not-run"}},"groups":{"dev":["a"]}}"#).unwrap();
+        let registry = Rc::new(crate::registry::Registry::open(&root.join("registry.db")).unwrap());
+        let daemon = Daemon::new(registry.clone());
+        for failure in ["RAISE(ABORT, 'storage failed')", "RAISE(IGNORE)"] {
+            registry.activity().db.execute_batch(&format!("CREATE TRIGGER fail_group BEFORE INSERT ON task_groups BEGIN SELECT {failure}; END;")).unwrap();
+            // No LocalSet exists: scheduling any background job would also panic.
+            let result = daemon.start_tasks(root.to_str().unwrap(), &obj! { "group" => "dev", "operation_id" => "op" });
+            assert_eq!(result["code"], "RESOURCE_EXHAUSTED", "{result}");
+            assert!(daemon.task_jobs.borrow().is_empty());
+            assert!(daemon.task_done.borrow().is_empty());
+            for table in ["task_groups", "terminals", "command_runs", "activity_events"] {
+                let count: i64 = registry.activity().db.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| row.get(0)).unwrap();
+                assert_eq!(count, 0, "{table}");
+            }
+            registry.activity().db.execute_batch("DROP TRIGGER fail_group").unwrap();
+        }
+        let project = normalize_path(root.to_str().unwrap()).key;
+        let mut group = json!({ "group_id": "g1", "project_key": project, "operation_id": "op", "created_at": 1, "status": "STARTING", "tasks": [{ "terminal_id": "retained-terminal" }] });
+        daemon.save_group(&mut group).unwrap();
+        registry.activity().db.execute_batch("CREATE TRIGGER fail_group BEFORE UPDATE ON task_groups BEGIN SELECT RAISE(IGNORE); END;").unwrap();
+        set(&mut group, "status", Value::from("RUNNING"));
+        assert!(daemon.save_group(&mut group).is_err());
+        let status = daemon.task_status(root.to_str().unwrap(), Some("g1"));
+        assert_eq!(status["group"]["status"], "NEEDS_ATTENTION");
+        assert_eq!(status["group"]["tasks"][0]["terminal_id"], "retained-terminal");
+        registry.activity().db.execute_batch("DROP TRIGGER fail_group").unwrap();
+        daemon.save_group(&mut group).unwrap();
+        assert!(daemon.task_group_failures.borrow().is_empty());
+        assert_eq!(registry.activity().group_by_operation(&project, "op").unwrap()["group_id"], "g1");
+        registry.close();
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn a_native_worker_from_a_rebuilt_binary_counts_as_a_mixed_build() {

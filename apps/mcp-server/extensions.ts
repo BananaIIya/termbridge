@@ -11,9 +11,13 @@ export function registerExtensionTools(server: McpServer, call: Call): void {
     annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false }
   }, args => call("terminal.run", args, 15000));
   server.registerTool("terminal_wait_run", {
-    title: "Wait for a command result", description: "Query or wait up to 30 seconds for a tracked command. Inspect run.status and run.exit_code; finished does not imply success. timeout_ms=0 returns immediately.",
+    title: "Wait for a command result", description: "Query or wait up to 30 seconds for a tracked command. Returns run.status, run.exit_code, output_cursor, and output (the plain tail). finished does not imply success. timeout_ms=0 returns immediately.",
     inputSchema: z.object({ project_root: project, run_id: z.string(), timeout_ms: z.number().int().min(0).max(30000).optional() }), annotations: { readOnlyHint: true, openWorldHint: false }
   }, args => call("terminal.wait_run", args, (args.timeout_ms ?? 5000) + 5000));
+  server.registerTool("terminal_prune", {
+    title: "Delete LOST terminals", description: "Delete LOST terminal records in this project. doctor stays unhealthy while those records remain. Their logs are deleted too unless keep_logs is true; kept logs stay readable with terminal_history. This does not stop a RUNNING session.",
+    inputSchema: z.object({ project_root: project, keep_logs: z.boolean().optional().describe("Keep output logs of the pruned terminals on disk") }), annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false }
+  }, args => call("terminal.prune", args, 30000));
   server.registerTool("terminal_runs", {
     title: "List tracked command runs", description: "List recent command records in this project, optionally by terminal and generation, including results retained across daemon restarts.",
     inputSchema: z.object({ project_root: project, id: z.string().optional(), generation: z.number().int().positive().optional(), limit: z.number().int().min(1).max(200).optional() }), annotations: { readOnlyHint: true, openWorldHint: false }

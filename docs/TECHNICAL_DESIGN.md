@@ -227,9 +227,12 @@ state/
 
 ```text
 tb1:<terminal_uuid>:<generation>:<next_seq>
+tb1:<terminal_uuid>:<generation>:<next_seq>:<byte_offset>[:<ansi_state>]
 ```
 
 `terminal_read` 返回从 `next_seq` 开始的事件，并返回新的 `next_cursor`。如果请求序号早于 `oldest_seq`，返回 `OUTPUT_GAP`，同时提供 `oldest_available_cursor`。
+
+分页可能在一条日志记录内部结束，`byte_offset` 表示续读位置；若解析器停在控制序列中间或回显的 `$ 命令` 行里，附带 0–1023 的有界解析状态 `ansi_state`。调用方应原样传回游标。plain 解析持续跨页，丢弃 OSC/DCS 等控制载荷和两个 `133;TermBridge;echo` 标记之间的回显行。plain 按终端列宽重放 `\r`，自动折行后的回车只回到折行后那一行的行首；从行中间开始的一页会先回看前面最多 16 KiB 来确定起始列，不重复输出上一页已有的内容。
 
 输出读取格式：
 

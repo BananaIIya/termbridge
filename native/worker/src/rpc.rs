@@ -16,7 +16,7 @@ use crate::diag;
 use crate::lifecycle;
 use crate::paths::tokens_equal;
 use crate::procs;
-use crate::protocol::{self, compile_user_regex, strip_ansi, FrameParser, SNAPSHOT_SCROLLBACK_LINES};
+use crate::protocol::{self, compile_user_regex, FrameParser, SNAPSHOT_SCROLLBACK_LINES};
 use crate::runs;
 use crate::util::{mono_ms, now_ms, CatchUnwind};
 use crate::wire::{
@@ -273,6 +273,7 @@ fn dispatch(shared: &Shared, client: u64, id: &Value, method: &str, raw: Option<
                 }
             }
             let recent = w.store.recent_text(8 * 1024);
+            let cols = screen.cols;
             let durable = w.store.durable_seq;
             let screen_seq = screen.version;
             let mut changed = Vec::new();
@@ -292,7 +293,7 @@ fn dispatch(shared: &Shared, client: u64, id: &Value, method: &str, raw: Option<
                 persistence_state,
                 pending_bytes: pending,
                 output_dropped_bytes: dropped,
-                output_complete: dropped == 0 && pending == 0,
+                output_complete: if w.lifecycle.is_live() { dropped == 0 && pending == 0 } else { w.io.output_complete(pending as u64, dropped) },
                 oldest_seq: w.store.oldest_seq,
                 encoding: "utf-8",
                 shell: w.shell.launch.kind.clone(),
@@ -300,7 +301,8 @@ fn dispatch(shared: &Shared, client: u64, id: &Value, method: &str, raw: Option<
                 screen_seq,
                 dropped_bytes: 0,
                 screen_stale: screen_seq < durable,
-                recent_output_plain: strip_ansi(&recent),
+                // A full 8 KiB tail was cut mid-line, at an unknown column.
+                recent_output_plain: termbridge_common::ansi::to_plain(if recent.len() + 4 >= 8 * 1024 { termbridge_common::ansi::from_first_full_line(&recent) } else { &recent }, Some(cols)),
                 recent_output: (params.include_recent_ansi != Some(false)).then_some(recent),
                 command_integration,
                 last_output_at: w.store.last_event_ts(),
@@ -339,6 +341,8 @@ fn dispatch(shared: &Shared, client: u64, id: &Value, method: &str, raw: Option<
                 worker_pid: std::process::id(),
                 pending_bytes: w.pump.pending_bytes(),
                 output_dropped_bytes: w.pump.dropped_bytes(),
+                pending_input_bytes: w.io.pending_input_bytes(),
+                input_error: w.io.input_error.clone(),
                 persistence_state,
                 command_integration,
                 latest_seq: w.store.durable_seq,
@@ -383,8 +387,9 @@ fn dispatch(shared: &Shared, client: u64, id: &Value, method: &str, raw: Option<
         }
         "send" => {
             let params: SendParams = wire::params(method, raw)?;
+            let next_seq = shared.borrow().store.latest_seq.saturating_add(1).max(1);
             let (ok, code, message) = shared.borrow_mut().apply_send(params);
-            now(id, SendResult { ok, code: code.unwrap_or(if ok { "OK" } else { "TERMINAL_EXITED" }), message })
+            now(id, SendResult { ok, code: code.unwrap_or(if ok { "OK" } else { "TERMINAL_EXITED" }), message, next_seq })
         }
         "resize" => {
             let params: ResizeParams = wire::params(method, raw)?;
@@ -520,7 +525,7 @@ async fn submit_run(shared: &Shared, run: Run) -> RunResult {
         w.cancel_pending_interrupt();
         if let Err(error) = w.send_submit(&line) {
             let mut changed = Vec::new();
-            let reply = w.runs.delivery_failed(&error, &mut changed);
+            let reply = w.runs.delivery_failed(&error.message, &mut changed);
             w.broadcast_runs(changed);
             return reply;
         }

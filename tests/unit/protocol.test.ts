@@ -61,8 +61,9 @@ test("instructions stay within 512 characters", () => {
   assert.ok(MCP_INSTRUCTIONS.length <= 512, MCP_INSTRUCTIONS.length.toString());
   assert.doesNotThrow(() => assertInstructionsBudget());
   assert.match(MCP_INSTRUCTIONS, /additive/i);
-  assert.match(MCP_INSTRUCTIONS, /native tabs/i);
+  assert.match(MCP_INSTRUCTIONS, /no native tab capture/i);
   assert.match(MCP_INSTRUCTIONS, /read-only/i);
+  assert.doesNotMatch(MCP_INSTRUCTIONS, /Windows native tabs/);
   assert.match(MCP_INSTRUCTIONS, /codex_thread_list\/read/);
   assert.doesNotMatch(MCP_INSTRUCTIONS, /Do not use the built-in chat terminal/);
 });
@@ -223,4 +224,12 @@ test("PRODUCT_VERSION is package.json's version", async () => {
   const fs = await import("node:fs");
   const manifest = JSON.parse(fs.readFileSync(new URL("../../package.json", import.meta.url), "utf8")) as { version: string };
   assert.equal(PRODUCT_VERSION, manifest.version);
+});
+test("output cursor retains bounded ANSI parser state", () => {
+  const parts = { terminalId: "t", generation: 1, nextSeq: 2, byteOffset: 0, ansiState: 4 };
+  const cursor = encodeCursor(parts);
+  assert.equal(cursor, "tb1:t:1:2:0:4");
+  assert.deepEqual(decodeCursor(cursor), { terminalId: "t", generation: 1, nextSeq: 2, ansiState: 4 });
+  assert.deepEqual(decodeCursor("tb1:t:1:2:0:8"), { terminalId: "t", generation: 1, nextSeq: 2, ansiState: 8 }, "inside an echoed command line");
+  assert.equal(decodeCursor("tb1:t:1:2:0:1024"), null);
 });

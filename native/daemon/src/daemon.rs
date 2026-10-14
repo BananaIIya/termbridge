@@ -188,6 +188,7 @@ pub struct Daemon {
     pub diagnostics_cache: RefCell<Option<(u64, String, Value)>>,
     pub task_jobs: RefCell<HashMap<String, Rc<Cell<bool>>>>,
     pub task_done: RefCell<HashMap<String, Rc<Flight<()>>>>,
+    pub task_group_failures: RefCell<HashMap<String, Value>>,
     // ipc
     pub listening: Cell<bool>,
     pub pipe: RefCell<Option<PathBuf>>,
@@ -227,6 +228,7 @@ impl Daemon {
             diagnostics_cache: RefCell::new(None),
             task_jobs: RefCell::new(HashMap::new()),
             task_done: RefCell::new(HashMap::new()),
+            task_group_failures: RefCell::new(HashMap::new()),
             listening: Cell::new(false),
             pipe: RefCell::new(None),
             shutdown_requested: RefCell::new(None),

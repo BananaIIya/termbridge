@@ -154,8 +154,22 @@ async fn run() -> i32 {
         eprintln!("worker pty spawn failed: Shell {} is not in security.allowed_shells", launch.kind);
         return 2;
     }
-    let bootstrap = shared.borrow().runs.bootstrap.clone();
-    let env = pty::managed_env(&base_env, &launch, &format!("{bootstrap}\n{}", boot.command), &boot.cwd);
+    let hist_file = boot.paths.run_dir.join("shell_history");
+    let user_zdot = pty::user_zdot(&base_env);
+    if launch.kind == "zsh" {
+        let shim = boot.paths.run_dir.join("zdot");
+        if let Err(error) = pty::install_zsh_startup(&shim, user_zdot.as_deref(), &hist_file) {
+            eprintln!("worker could not isolate shell history: {error}");
+            return 1;
+        }
+        base_env.insert("TERMBRIDGE_ZSH_SHIM".into(), shim.into());
+    }
+    if let Some(dir) = &user_zdot {
+        base_env.insert("TERMBRIDGE_USER_ZDOTDIR".into(), dir.as_os_str().to_owned());
+    }
+    base_env.insert("TERMBRIDGE_HISTFILE".into(), hist_file.into());
+    base_env.insert("TERMBRIDGE_INTEGRATION".into(), boot.paths.run_dir.join("integration.sh").into());
+    let env = pty::managed_env(&base_env, &launch, &boot.command, &boot.cwd);
     let spawned = match pty::spawn(&launch, &boot.cwd, cols, rows, &env) {
         Ok(spawned) => spawned,
         Err(error) => {

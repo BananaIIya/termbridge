@@ -56,6 +56,7 @@ test("MCP advertises the M1 tools and inspect-first instructions", async () => {
     "terminal_inspect",
     "terminal_lease",
     "terminal_list",
+    "terminal_prune",
     "terminal_read",
     "terminal_run",
     "terminal_runs",
@@ -67,7 +68,8 @@ test("MCP advertises the M1 tools and inspect-first instructions", async () => {
     "terminal_wait_run"
   ]);
   const inspect = listed.tools.find((tool) => tool.name === "terminal_inspect");
-  assert.match(inspect?.description || "", /visible Codex native tabs/);
+  assert.match(inspect?.description || "", /no native tab capture/);
+  assert.doesNotMatch(inspect?.description || "", /PowerShell|visible Codex native tabs/);
   assert.doesNotMatch(inspect?.description || "", /Do not use the built-in chat terminal/);
   assert.equal(inspect?.annotations?.readOnlyHint, true);
   const codexList = listed.tools.find((tool) => tool.name === "codex_thread_list");

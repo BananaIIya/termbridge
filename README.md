@@ -64,7 +64,7 @@ export PATH="$HOME/Library/Application Support/TermBridge/bin:$PATH"
 termbridge run --id ID --generation 1 --command 'npm run build' --operation-id build-001 --wait
 termbridge tasks plan --group demo --project .
 termbridge events --watch --cursor-file ./events.cursor.json --project .
-termbridge ui --project . --port 4318
+termbridge ui --project . --port 17890
 termbridge diagnostics --output ./diagnostics.json --project .
 termbridge history export --id ID --generation 1 --format html --output run.html --project .
 ```
@@ -76,6 +76,8 @@ termbridge history export --id ID --generation 1 --format html --output run.html
 ```sh
 termbridge doctor --project .
 termbridge list --project .
+termbridge list --all
+termbridge prune --project .
 termbridge create --name dev --project . --command 'npm run dev'
 termbridge create --name build --project . --command 'npm run build:watch' --keep-awake
 termbridge inspect --name dev --project .
@@ -85,7 +87,7 @@ termbridge search --name dev --project . --query Error
 
 `--keep-awake`（对应 MCP 的 `keep_awake`）在终端存活期间持有一个 macOS 空闲睡眠断言，长构建和 watch 不会被空闲睡眠打断。**合上盖子仍然会睡眠**，显示器也照常休眠；终端结束时断言自动释放。`inspect` 的 `keep_awake` 字段显示当前是否持有。
 
-同一项目、同一名称的活跃终端会复用。`inspect` 返回 `id`、`generation` 和 `next_cursor`。下一次按游标读取；写入必须带当前 generation：
+同一项目、同一名称的活跃终端会复用。`inspect` 返回 `id`、`generation` 和 `next_cursor`。`send`、`stop`、`delete` 可以只给 `--name`，省略的 generation 用当前这一代。`send` 会返回写入前的 cursor，交给 `wait`。
 
 ```sh
 termbridge read --project . --cursor 'tb1:ID:GENERATION:SEQ'

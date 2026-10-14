@@ -91,6 +91,10 @@ worker 仍然读取的环境变量：`TERMBRIDGE_WORKER_BOOT`、`TERMBRIDGE_WORK
 
 daemon 丢弃不合规的通知并记录诊断 `worker_protocol`，丢弃不会丢状态：输出和水位在下一次 read/ping 时补上，run 已由 worker 落盘，没收到的退出会在 worker 进程消失后从退出文件恢复。所有有序退出都会广播；只有 worker 被 SIGKILL 或关键任务崩溃（没有走到 finalize）时，daemon 才记录 LOST。
 
+退出排空期间 reader 和日志写入继续协作，直到 EOF 且队列为空，或排空预算耗尽。`output_complete` 只有在 reader 正常结束且无待写、丢弃输出时才为 true。`output_unread: true` 表示仍有数量未知的未读/未交接输出，此时 `unpersisted_bytes` 只是已知未持久化字节数的下界。旧退出文件可省略 `output_unread`。
+
+输入写入失败不会返回成功；部分写入返回 `INPUT_UNCONFIRMED`。入队回执明确标为 queued。`diagnostics` 新增可选的 `pending_input_bytes`、`input_error`，用于查询待写字节及异步写入失败。
+
 ## 6. 配置下发
 
 - boot 文件带完整的 `config`：`max_memory_bytes`、`max_segment_bytes`、`retention_max_disk_bytes`（`max_disk_mb_total / max_total`）、`retention_max_age_ms`、`scrollback_lines`、`checkpoint_interval_ms`、`allowed_shells`。换算在 `resolveWorkerConfig()` 里完成，worker 不再自己算。
@@ -103,6 +107,8 @@ daemon 丢弃不合规的通知并记录诊断 `worker_protocol`，丢弃不会�
 daemon 读这些文件的代码在 `native/common/src/store.rs`（日志）、`native/daemon/src/disk.rs`（exit、checkpoint）、`native/common/src/runs.rs`（run 记录）；`packages/worker-meta`（meta 文件）与 `packages/command-runs` 仍被 CLI 使用。测试用 `tests/helpers/reference/` 里的只读 TS 读取器（原 daemon 代码）交叉校验，不合规的文件当作不存在。
 
 这些目录归 worker 所有，daemon 对它们只读：index 落后于 segment 文件时只在内存中修复，不写回。唯一的例外是 retention 清理，它只处理没有存活 worker 的目录。
+
+writer 重新打开日志目录时使用新分段，避免在撕裂记录后追加。已有分段保持原样，读端不截断文件。
 
 | 文件 | 格式 |
 |---|---|

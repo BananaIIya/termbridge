@@ -200,9 +200,14 @@ impl<'a> ActivityStore<'a> {
         event_cursor(project, max.unwrap_or(0))
     }
 
-    pub fn save_group(&self, project: &str, operation: &str, record: &Value) {
-        let Ok(text) = serde_json::to_string(record) else { return };
-        let _ = self.db.execute("INSERT INTO task_groups VALUES (?,?,?,?,?) ON CONFLICT(group_id) DO UPDATE SET record = excluded.record", params![record["group_id"].as_str(), project, operation, record["created_at"].as_i64(), text]);
+    pub fn save_group(&self, project: &str, operation: &str, record: &Value) -> Result<(), String> {
+        let text = serde_json::to_string(record).map_err(|error| error.to_string())?;
+        self.db.execute("INSERT INTO task_groups VALUES (?,?,?,?,?) ON CONFLICT(group_id) DO UPDATE SET record = excluded.record", params![record["group_id"].as_str(), project, operation, record["created_at"].as_i64(), text]).map_err(|error| error.to_string())?;
+        let saved: String = self.db.query_row("SELECT record FROM task_groups WHERE project_key = ? AND operation_id = ?", params![project, operation], |row| row.get(0)).map_err(|error| error.to_string())?;
+        if saved != text {
+            return Err("Task group write was not applied".into());
+        }
+        Ok(())
     }
 
     pub fn group_by_operation(&self, project: &str, operation: &str) -> Option<Value> {

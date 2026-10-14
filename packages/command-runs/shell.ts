@@ -6,9 +6,9 @@ export type ShellKind = "pwsh" | "powershell" | "zsh" | "bash";
 
 const psQuote = (value: string) => `'${value.replace(/'/g, "''")}'`;
 
-/** Markers use a separate private directory, never terminal output. A random
- * trailer lets the reader reject partial files without confusing PTY text with
- * command completion. Prompt hooks also finish a run interrupted by Ctrl+C. */
+/** File markers carry exit status and cwd; a nonce-bearing PTY fence orders
+ * completion behind durable command output. Prompt hooks also finish a run
+ * interrupted by Ctrl+C. */
 export function integrationScript(directory: string, nonce: string, shell: ShellKind): string {
   if (shell === "bash" || shell === "zsh") {
     const prompt = shell === "zsh"
@@ -22,23 +22,51 @@ fi`;
 __tb_nonce=${quotePosixArg(nonce)}
 __tb_active=''
 __tb_prompt_seq=0
+unset TERMBRIDGE_INTEGRATION
+__tb_lock_history() {
+  if [[ -n $ZSH_VERSION ]]; then
+    setopt HIST_IGNORE_SPACE
+  fi
+  case \${HISTCONTROL-} in
+    *ignorespace*|*ignoreboth*) ;;
+    '') HISTCONTROL=ignorespace ;;
+    *) HISTCONTROL=ignorespace:$HISTCONTROL ;;
+  esac
+  if [[ -n \${TERMBRIDGE_HISTFILE-} ]]; then
+    HISTFILE="$TERMBRIDGE_HISTFILE"
+  fi
+}
+__tb_show() {
+  [[ -n $1 ]] || return 0
+  builtin printf '\\033]133;TermBridge;echo\\007\\033[2m$ %s\\033[0m\\n\\033]133;TermBridge;echo-end\\007' "$1"
+}
 __tb_emit() {
   builtin printf '%s\\n%s\\n%s\\n' "$2" "$PWD" "$__tb_nonce" > "$__tb_root/$1"
 }
 __tb_finish() {
   if [[ -n "$__tb_active" ]]; then
+    builtin printf '\\033]133;TermBridge;%s;%s\\007' "$__tb_nonce" "$__tb_active" > /dev/tty
     __tb_emit "$__tb_active.done" "$1"
     __tb_active=''
   fi
 }
 __tb_prompt() {
   local __tb_prompt_code=$?
+  __tb_lock_history
   __tb_finish "$__tb_prompt_code"
   __tb_prompt_seq=$((__tb_prompt_seq + 1))
   __tb_emit ready "$__tb_prompt_seq"
   return ${shell === "zsh" ? "0" : '"$__tb_prompt_code"'}
 }
+__tb_lock_history
 ${prompt}
+if [[ -n \${TERMBRIDGE_INITIAL_COMMAND-} ]]; then
+  __tb_cmd="$TERMBRIDGE_INITIAL_COMMAND"
+  unset TERMBRIDGE_INITIAL_COMMAND
+  __tb_show "$__tb_cmd"
+  eval "$__tb_cmd"
+  unset __tb_cmd
+fi
 `;
   }
   return `$global:__tbRoot = ${psQuote(directory)}
@@ -68,6 +96,8 @@ export function executionScript(directory: string, runId: string, shell: ShellKi
   const commandFile = path.join(directory, `${runId}.command${shell === "bash" || shell === "zsh" ? ".sh" : ".ps1"}`);
   if (shell === "bash" || shell === "zsh") return `__tb_active=${quotePosixArg(runId)}
 __tb_emit "$__tb_active.start" 0
+__tb_show "$(< ${quotePosixArg(commandFile)})"
+builtin printf '\\033]133;TermBridge;%s;%s;start\\007' "$__tb_nonce" "$__tb_active" > /dev/tty
 . ${quotePosixArg(commandFile)}
 __tb_run_code=$?
 __tb_finish "$__tb_run_code"

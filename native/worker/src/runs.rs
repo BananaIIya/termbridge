@@ -16,19 +16,75 @@ use crate::wire::{CommandIntegration, Run, RunResult, RunStatus};
 
 pub use termbridge_common::runs::{quote_posix, read_saved_run, valid_run_id};
 
-pub fn source_script(file: &Path) -> String {
-    format!(" . {}", quote_posix(&file.to_string_lossy()))
+/// The line typed to load the integration script. The worker puts the
+/// script's path in TERMBRIDGE_INTEGRATION and the script unsets it, so the
+/// echoed line stays short and never wraps.
+pub const BOOTSTRAP_LINE: &str = " . \"$TERMBRIDGE_INTEGRATION\"";
+
+/// The line typed to start a tracked run, relative to `$__tb_root`.
+pub fn run_line(run_id: &str) -> String {
+    format!(" . \"$__tb_root\"/{}", quote_posix(&format!("{run_id}.run.sh")))
 }
 
 fn integration_script(directory: &Path, nonce: &str, shell: &str) -> String {
     let prompt = if shell == "zsh" {
-        "typeset -ga precmd_functions\nprecmd_functions=(__tb_prompt \"${precmd_functions[@]}\")".to_string()
+        "typeset -ga precmd_functions\nprecmd_functions=(__tb_prompt \"${precmd_functions[@]}\")"
     } else {
-        "if [[ \"$(declare -p PROMPT_COMMAND 2>/dev/null)\" == 'declare -a '* ]]; then\n  PROMPT_COMMAND=(__tb_prompt \"${PROMPT_COMMAND[@]}\")\nelse\n  PROMPT_COMMAND=(__tb_prompt \"${PROMPT_COMMAND-}\")\nfi".to_string()
+        "if [[ \"$(declare -p PROMPT_COMMAND 2>/dev/null)\" == 'declare -a '* ]]; then\n  PROMPT_COMMAND=(__tb_prompt \"${PROMPT_COMMAND[@]}\")\nelse\n  PROMPT_COMMAND=(__tb_prompt \"${PROMPT_COMMAND-}\")\nfi"
     };
     let ret = if shell == "zsh" { "0" } else { "\"$__tb_prompt_code\"" };
     format!(
-        "__tb_root={root}\n__tb_nonce={nonce}\n__tb_active=''\n__tb_prompt_seq=0\n__tb_emit() {{\n  builtin printf '%s\\n%s\\n%s\\n' \"$2\" \"$PWD\" \"$__tb_nonce\" > \"$__tb_root/$1\"\n}}\n__tb_finish() {{\n  if [[ -n \"$__tb_active\" ]]; then\n    __tb_emit \"$__tb_active.done\" \"$1\"\n    __tb_active=''\n  fi\n}}\n__tb_prompt() {{\n  local __tb_prompt_code=$?\n  __tb_finish \"$__tb_prompt_code\"\n  __tb_prompt_seq=$((__tb_prompt_seq + 1))\n  __tb_emit ready \"$__tb_prompt_seq\"\n  return {ret}\n}}\n{prompt}\n",
+        "\
+__tb_root={root}
+__tb_nonce={nonce}
+__tb_active=''
+__tb_prompt_seq=0
+unset TERMBRIDGE_INTEGRATION
+__tb_lock_history() {{
+  if [[ -n $ZSH_VERSION ]]; then
+    setopt HIST_IGNORE_SPACE
+  fi
+  case ${{HISTCONTROL-}} in
+    *ignorespace*|*ignoreboth*) ;;
+    '') HISTCONTROL=ignorespace ;;
+    *) HISTCONTROL=ignorespace:$HISTCONTROL ;;
+  esac
+  if [[ -n ${{TERMBRIDGE_HISTFILE-}} ]]; then
+    HISTFILE=\"$TERMBRIDGE_HISTFILE\"
+  fi
+}}
+__tb_show() {{
+  [[ -n $1 ]] || return 0
+  builtin printf '\\033]133;TermBridge;echo\\007\\033[2m$ %s\\033[0m\\n\\033]133;TermBridge;echo-end\\007' \"$1\"
+}}
+__tb_emit() {{
+  builtin printf '%s\\n%s\\n%s\\n' \"$2\" \"$PWD\" \"$__tb_nonce\" > \"$__tb_root/$1\"
+}}
+__tb_finish() {{
+  if [[ -n \"$__tb_active\" ]]; then
+    builtin printf '\\033]133;TermBridge;%s;%s\\007' \"$__tb_nonce\" \"$__tb_active\" > /dev/tty
+    __tb_emit \"$__tb_active.done\" \"$1\"
+    __tb_active=''
+  fi
+}}
+__tb_prompt() {{
+  local __tb_prompt_code=$?
+  __tb_lock_history
+  __tb_finish \"$__tb_prompt_code\"
+  __tb_prompt_seq=$((__tb_prompt_seq + 1))
+  __tb_emit ready \"$__tb_prompt_seq\"
+  return {ret}
+}}
+__tb_lock_history
+{prompt}
+if [[ -n ${{TERMBRIDGE_INITIAL_COMMAND-}} ]]; then
+  __tb_cmd=\"$TERMBRIDGE_INITIAL_COMMAND\"
+  unset TERMBRIDGE_INITIAL_COMMAND
+  __tb_show \"$__tb_cmd\"
+  eval \"$__tb_cmd\"
+  unset __tb_cmd
+fi
+",
         root = quote_posix(&directory.to_string_lossy()),
         nonce = quote_posix(nonce),
     )
@@ -37,9 +93,9 @@ fn integration_script(directory: &Path, nonce: &str, shell: &str) -> String {
 fn execution_script(directory: &Path, run_id: &str) -> String {
     let command_file = directory.join(format!("{run_id}.command.sh"));
     format!(
-        "__tb_active={}\n__tb_emit \"$__tb_active.start\" 0\n. {}\n__tb_run_code=$?\n__tb_finish \"$__tb_run_code\"\nreturn \"$__tb_run_code\"\n",
-        quote_posix(run_id),
-        quote_posix(&command_file.to_string_lossy())
+        "__tb_active={id}\n__tb_emit \"$__tb_active.start\" 0\n__tb_show \"$(< {file})\"\nbuiltin printf '\\033]133;TermBridge;%s;%s;start\\007' \"$__tb_nonce\" \"$__tb_active\" > /dev/tty\n. {file}\n__tb_run_code=$?\n__tb_finish \"$__tb_run_code\"\nreturn \"$__tb_run_code\"\n",
+        id = quote_posix(run_id),
+        file = quote_posix(&command_file.to_string_lossy()),
     )
 }
 
@@ -70,6 +126,8 @@ pub struct Runner {
     pub cwd: Option<String>,
     /// The journal's durable seq, kept current by the worker (io.seq()).
     pub seq_hint: u64,
+    fence_tail: Vec<u8>,
+    fence_seq: Option<u64>,
     markers: HashMap<String, (MarkerStamp, Option<Marker>)>,
 }
 
@@ -85,7 +143,7 @@ impl Runner {
         Ok(Self {
             id: id.to_string(),
             generation,
-            bootstrap: source_script(&file),
+            bootstrap: BOOTSTRAP_LINE.to_string(),
             directory,
             nonce,
             prompt_seq: 0,
@@ -97,6 +155,8 @@ impl Runner {
             last_error: None,
             cwd: None,
             seq_hint: 0,
+            fence_tail: Vec::new(),
+            fence_seq: None,
             markers: HashMap::new(),
         })
     }
@@ -153,8 +213,20 @@ impl Runner {
         if let Some(prior) = self.saved(&run.run_id) {
             return Some(RunResult::accepted(Some(prior)));
         }
-        if self.closed || self.active.is_some() || self.submitting {
-            return Some(RunResult::refused("RUN_BUSY", "A command run is already active or the shell is closed"));
+        if self.closed {
+            return Some(RunResult::refused("RUN_BUSY", "The shell is closed. Create the terminal again before running a command."));
+        }
+        if let Some(run) = &self.active {
+            return Some(RunResult::refused(
+                "RUN_BUSY",
+                format!("Run {} is still active. Call wait_run with that run_id, or stop the terminal to interrupt it.", run.run_id),
+            ));
+        }
+        if self.submitting {
+            return Some(RunResult::refused(
+                "RUN_BUSY",
+                "A command run is already being submitted. Call wait_run with its run_id, or stop the terminal to interrupt it.",
+            ));
         }
         None
     }
@@ -166,28 +238,26 @@ impl Runner {
         let command = run.command.as_str();
         let mut active = run.clone();
         active.start_seq = self.seq_hint + 1;
-        let prepared = (|| -> io::Result<PathBuf> {
+        let prepared = (|| -> io::Result<()> {
             // Sourced right away and deleted when the run finishes; the durable
             // record is the run JSON saved below.
             atomic_write(&self.directory.join(format!("{run_id}.command.sh")), format!("{command}\n").as_bytes(), false)?;
-            let wrapper = self.directory.join(format!("{run_id}.run.sh"));
-            atomic_write(&wrapper, execution_script(&self.directory, run_id).as_bytes(), false)?;
+            atomic_write(&self.directory.join(format!("{run_id}.run.sh")), execution_script(&self.directory, run_id).as_bytes(), false)?;
             self.persist(&active)?;
-            Ok(wrapper)
+            Ok(())
         })();
-        let wrapper = match prepared {
-            Ok(wrapper) => wrapper,
-            Err(error) => {
-                self.remove_run_files(run_id);
-                return Err(failure_reply(&error));
-            }
-        };
+        if let Err(error) = prepared {
+            self.remove_run_files(run_id);
+            return Err(failure_reply(&error));
+        }
         // A refused reservation was never delivered: it must not broadcast a
         // QUEUED run that the daemon would then wait on indefinitely.
         self.active = Some(active.clone());
+        self.fence_tail.clear();
+        self.fence_seq = None;
         changed.push(active);
         self.idle = false;
-        Ok(source_script(&wrapper))
+        Ok(run_line(run_id))
     }
 
     pub fn delivery_failed(&mut self, reason: &str, changed: &mut Vec<Run>) -> RunResult {
@@ -272,6 +342,25 @@ impl Runner {
         Some(Marker { value, cwd, timestamp })
     }
 
+    /// A completion fence is trusted only after the same output stream that
+    /// precedes it has reached the journal. File markers alone cannot order PTY I/O.
+    pub fn observe_durable(&mut self, bytes: &[u8], seq: u64, changed: &mut Vec<Run>) {
+        self.seq_hint = seq;
+        if let Some(active) = &self.active {
+            if self.fence_seq.is_none() {
+                let fence = format!("\x1b]133;TermBridge;{};{}\x07", self.nonce, active.run_id);
+                self.fence_tail.extend_from_slice(bytes);
+                if self.fence_tail.windows(fence.len()).any(|part| part == fence.as_bytes()) {
+                    self.fence_seq = Some(seq);
+                    self.fence_tail.clear();
+                } else if self.fence_tail.len() >= fence.len() {
+                    self.fence_tail.drain(..self.fence_tail.len() - (fence.len() - 1));
+                }
+            }
+        }
+        self.poll(changed);
+    }
+
     pub fn poll(&mut self, changed: &mut Vec<Run>) {
         let ready = self.marker("ready");
         if let Some(ready) = ready {
@@ -304,13 +393,14 @@ impl Runner {
             }
         }
         if let Some(done) = self.marker(&format!("{run_id}.done")) {
+            let Some(end_seq) = self.fence_seq else { return };
             let mut result = self.active.clone().unwrap_or(active);
             result.status = RunStatus::Completed;
             result.ended_at = Some(done.timestamp);
             result.exit_code = Some(done.value);
             result.reason = Some("command_exit".to_string());
             result.cwd_end = Some(done.cwd.clone());
-            result.end_seq = Some(self.seq_hint);
+            result.end_seq = Some(end_seq);
             let _ = self.save(&result, changed);
             self.cwd = Some(done.cwd);
             self.active = None;
@@ -392,6 +482,31 @@ mod tests {
             "created_at": now_ms(),
             "start_seq": 0,
         })).unwrap()
+    }
+
+    #[test]
+    fn done_marker_waits_for_the_complete_durable_output_fence() {
+        let mut runner = test_runner();
+        let mut changed = Vec::new();
+        assert!(runner.reserve(&queued_run(), &mut changed).is_ok());
+        fs::write(runner.directory.join("run-1.done"), format!("0\n/tmp\n{}\n", runner.nonce)).unwrap();
+        runner.poll(&mut changed);
+        assert!(runner.active().is_some(), "file completion must not outrun the reader");
+        let fence = format!("\x1b]133;TermBridge;{};run-1\x07", runner.nonce);
+        runner.observe_durable(b"last output\n", 10, &mut changed);
+        for (index, byte) in fence.bytes().enumerate() {
+            runner.observe_durable(&[byte], 11 + index as u64, &mut changed);
+            if index + 1 < fence.len() {
+                assert!(runner.active().is_some(), "partial fences cannot complete a run");
+            }
+        }
+        assert!(runner.active().is_none());
+        let result = runner.saved("run-1").unwrap();
+        assert_eq!(result.status, RunStatus::Completed);
+        assert_eq!(result.end_seq, Some(10 + fence.len() as u64));
+        runner.observe_durable(b"later prompt", 100, &mut changed);
+        assert_eq!(runner.saved("run-1").unwrap().end_seq, result.end_seq);
+        fs::remove_dir_all(&runner.directory).unwrap();
     }
 
     #[test]
@@ -497,6 +612,8 @@ mod tests {
             last_error: None,
             cwd: None,
             seq_hint: 0,
+            fence_tail: Vec::new(),
+            fence_seq: None,
             markers: HashMap::new(),
         };
         let ready = dir.join("ready");

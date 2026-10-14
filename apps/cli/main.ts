@@ -12,10 +12,10 @@ import { readPidFile } from "../../packages/fs-safe/index.js";
 import { runAttach } from "./attach.js";
 import { CODEX_CLI_HELP, runCodexCommand } from "./codex.js";
 import { agentsSnippet, runInstall, runUninstall, validatePluginLayout } from "./install.js";
-import { resultExitCode } from "./result.js";
 import { stopForUninstall } from "./uninstall-cleanup.js";
 import { runUi } from "./ui.js";
 import { runExtensionCommand, EXTENSIONS_HELP } from "./extensions.js";
+import { writeResult } from "./format.js";
 
 function arg(flag: string, fallback?: string): string | undefined {
   const index = process.argv.indexOf(flag);
@@ -28,14 +28,22 @@ function has(flag: string): boolean {
 }
 
 function printResult(result: unknown, inspect = false): void {
-  process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
-  process.exitCode = resultExitCode(result, inspect);
+  writeResult(result, inspect);
+}
+
+function wantsHelp(argv: string[]): boolean {
+  return argv.includes("--help") || argv.includes("-h");
 }
 
 async function main(): Promise<void> {
-  const [cmd, sub] = process.argv.slice(2);
+  const argv = process.argv.slice(2);
+  const [cmd, sub] = argv;
   if (!cmd || cmd === "help" || cmd === "-h" || cmd === "--help") {
     printHelp();
+    return;
+  }
+  if (wantsHelp(argv)) {
+    printCommandHelp(cmd, sub);
     return;
   }
   if (cmd === "version" || cmd === "--version" || cmd === "-v") {
@@ -170,7 +178,12 @@ async function runClientCommand(client: DaemonClient, cmd: string, sub?: string)
     return;
   }
   if (cmd === "list") {
-    const result = await client.request("terminal.list", { project_root: project });
+    const result = await client.request("terminal.list", { project_root: project, all: has("--all") });
+    printResult(result);
+    return;
+  }
+  if (cmd === "prune") {
+    const result = await client.request("terminal.prune", { project_root: project, all: has("--all"), keep_logs: has("--keep-logs") });
     printResult(result);
     return;
   }
@@ -209,13 +222,12 @@ async function runClientCommand(client: DaemonClient, cmd: string, sub?: string)
     return;
   }
   if (cmd === "send") {
-    const id = arg("--id") || sub;
     const text = arg("--text");
-    const generation = Number(arg("--generation"));
-    if (!id || !text || !generation) throw new Error("send requires --id, --generation and --text");
+    if (!text) throw new Error("send requires --text");
+    const target = await resolveWriteTarget(client, project, sub);
     const result = await client.request("terminal.send", {
-      id,
-      generation,
+      id: target.id,
+      generation: target.generation,
       text,
       submit: !has("--no-submit"),
       project_root: project
@@ -224,12 +236,10 @@ async function runClientCommand(client: DaemonClient, cmd: string, sub?: string)
     return;
   }
   if (cmd === "stop") {
-    const id = arg("--id") || sub;
-    const generation = Number(arg("--generation"));
-    if (!id || !generation) throw new Error("stop requires --id and --generation");
+    const target = await resolveWriteTarget(client, project, sub);
     const result = await client.request("terminal.stop", {
-      id,
-      generation,
+      id: target.id,
+      generation: target.generation,
       force: has("--force"),
       project_root: project
     });
@@ -237,14 +247,9 @@ async function runClientCommand(client: DaemonClient, cmd: string, sub?: string)
     return;
   }
   if (cmd === "delete") {
-    const id = arg("--id") || sub;
-    if (!id) throw new Error("delete requires an id");
-    const generation = Number(arg("--generation"));
-    if (!Number.isInteger(generation) || generation < 1) {
-      throw new Error("delete requires --generation with a positive integer from inspect");
-    }
+    const target = await resolveWriteTarget(client, project, sub);
     const result = await client.request("terminal.delete", {
-      id, generation, keep_logs: has("--keep-logs"), project_root: project
+      id: target.id, generation: target.generation, keep_logs: has("--keep-logs"), project_root: project
     });
     printResult(result);
     return;
@@ -369,6 +374,45 @@ async function runClientCommand(client: DaemonClient, cmd: string, sub?: string)
   throw new Error(`Unknown command: ${cmd}`);
 }
 
+async function resolveWriteTarget(client: DaemonClient, project: string, sub?: string): Promise<{ id: string; generation: number }> {
+  const id = arg("--id") || (sub && !sub.startsWith("--") ? sub : undefined);
+  const name = arg("--name");
+  const generationText = arg("--generation");
+  if (!id && !name) throw new Error("pass --id or --name");
+  const supplied = generationText ? Number(generationText) : undefined;
+  if (id && supplied && Number.isInteger(supplied) && supplied >= 1) return { id, generation: supplied };
+  const inspected = await client.request<{ message?: string; terminal?: { id?: string; generation?: number } }>("terminal.inspect", {
+    project_root: project,
+    id,
+    name
+  });
+  const terminal = inspected.terminal;
+  if (!terminal?.id || !terminal.generation) throw new Error(inspected.message || "terminal not found");
+  const generation = supplied ?? terminal.generation;
+  if (!Number.isInteger(generation) || generation < 1) throw new Error("generation must be a positive integer");
+  return { id: terminal.id, generation };
+}
+
+function printCommandHelp(cmd: string, sub?: string): void {
+  const topic = sub && !sub.startsWith("-") ? `${cmd} ${sub}` : cmd;
+  const help: Record<string, string> = {
+    list: `termbridge list [--project PATH] [--all] [--json]\n\nList managed terminals. --all includes every project. A terminal shows a table; a pipe or --json prints JSON.`,
+    prune: `termbridge prune [--project PATH] [--all] [--keep-logs] [--json]\n\nDelete LOST terminal records. Their logs go too unless --keep-logs; kept logs stay readable with history. --all covers every project.`,
+    run: `termbridge run --id ID|--name NAME [--generation N] --command CMD [--operation-id KEY] [--wait] [--project PATH]\n\nRun a tracked command. --generation defaults to the terminal's current generation when you pass --name.`,
+    send: `termbridge send (--id ID|--name NAME) [--generation N] --text TEXT [--no-submit] [--project PATH]\n\nWrite to a managed shell. The reply includes the cursor from before the write.`,
+    stop: `termbridge stop (--id ID|--name NAME) [--generation N] [--force] [--project PATH]\n\nCtrl+C the foreground job. --force kills the worker.`,
+    delete: `termbridge delete (--id ID|--name NAME) [--generation N] [--keep-logs] [--project PATH]\n\nDelete one terminal. Without --generation, the current generation is used.`,
+    inspect: `termbridge inspect [--id ID|--name NAME] [--project PATH] [--json]`,
+    doctor: `termbridge doctor [--project PATH] [--json]\n\nA LOST record fails the check. termbridge prune removes those records.`,
+    wait: `termbridge wait [--id ID|--name NAME] [--cursor CURSOR] [--pattern TEXT] [--regex] [--timeout MS] [--exit]`,
+    ui: `termbridge ui [--port 17890]\n\nRead-only status page. The default port is 17890.`,
+    create: `termbridge create --name NAME [--project PATH] [--command CMD] [--keep-awake|--no-keep-awake]`,
+    search: `termbridge search --query TEXT [--id ID|--name NAME] [--regex]`
+  };
+  process.stdout.write(`${help[topic] ?? help[cmd] ?? `Unknown command: ${cmd}\n\n`}${help[topic] || help[cmd] ? "\n" : ""}`);
+  if (!help[topic] && !help[cmd]) printHelp();
+}
+
 function printHelp(): void {
   process.stdout.write(`termbridge ${PRODUCT_VERSION}
 
@@ -378,15 +422,16 @@ Usage:
   termbridge plugin validate
   termbridge daemon start [--foreground]
   termbridge daemon stop
-  termbridge doctor [--project PATH]
+  termbridge doctor [--project PATH] [--json]
   termbridge diagnostics log [--summary] [--kind KIND] [--limit N]
-  termbridge list [--project PATH]
+  termbridge list [--project PATH] [--all] [--json]
+  termbridge prune [--project PATH] [--all] [--keep-logs]
   termbridge create --name NAME [--project PATH] [--command CMD] [--keep-awake|--no-keep-awake]
-  termbridge inspect [--id ID|--name NAME] [--project PATH]
+  termbridge inspect [--id ID|--name NAME] [--project PATH] [--json]
   termbridge read --cursor CURSOR
-  termbridge send --id ID --generation N --text TEXT
-  termbridge stop --id ID --generation N [--force]
-  termbridge delete --id ID --generation GENERATION [--keep-logs]
+  termbridge send (--id ID|--name NAME) [--generation N] --text TEXT
+  termbridge stop (--id ID|--name NAME) [--generation N] [--force]
+  termbridge delete (--id ID|--name NAME) [--generation N] [--keep-logs]
   termbridge attach [--name NAME|--id ID] [--project PATH] [--create] [--read-only]
   termbridge attach-or-create [--name NAME] [--project PATH]
   termbridge claim-prepare --name NAME [--project PATH] [--command CMD]
@@ -402,7 +447,9 @@ Usage:
 
 Notes:
   stop       Default sends Ctrl+C; the shell stays up. --force kills the worker and PTY.
-  delete     Stops a running terminal, then removes its registry row. --keep-logs retains output logs.
+  delete     Stops a running terminal, then removes its registry row. --name resolves the current generation. --keep-logs retains output logs.
+  prune      Deletes LOST records and their logs. --keep-logs keeps the logs. --all is every project, not just --project.
+  list       Add --json for the raw object. A terminal gets a short table; a pipe stays JSON.
   uninstall  Stops managed terminals first. --purge deletes local state. --force continues if stop fails.
 
 Extended terminal workflows (use --project PATH to select a project):

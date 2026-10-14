@@ -45,6 +45,11 @@ pub fn clamp_read_lines(value: Option<f64>) -> u64 {
     clamp_number(value, DEFAULT_READ_LINES, termbridge_common::contract::MAX_READ_LINES, 1)
 }
 
+/// The inspect tail for plain folding. A full 8 KiB tail was cut mid-line.
+fn recent_tail(recent: &str) -> &str {
+    if recent.len() + 4 >= 8 * 1024 { termbridge_common::ansi::from_first_full_line(recent) } else { recent }
+}
+
 pub fn clamp_search_hits(value: Option<f64>) -> u64 {
     clamp_number(value, 20, termbridge_common::contract::MAX_SEARCH_HITS, 1)
 }
@@ -52,7 +57,7 @@ pub fn clamp_search_hits(value: Option<f64>) -> u64 {
 fn native_read_only() -> Value {
     fail_full(
         code::NATIVE_TERMINAL_READ_ONLY,
-        "Codex native tabs are read-only because their ConPTY input pipe is owned by Codex. Use terminal_create to start a writable TermBridge-managed terminal.",
+        "Native terminal capture is not available on macOS. Use terminal_create for a writable managed session.",
         obj! { "source" => "codex_native", "native_read_only" => true },
         Some(Value::Array(vec![recreate_recovery(None, None)])),
         None,
@@ -103,7 +108,10 @@ struct ReadReply {
 #[derive(Deserialize)]
 struct SendReply {
     ok: bool,
+    code: Option<String>,
     message: Option<String>,
+    #[serde(default)]
+    next_seq: u64,
 }
 
 pub struct CreateInput {
@@ -335,7 +343,7 @@ impl Daemon {
         }
         Err(fail_full(
             code::NO_MANAGED_TERMINAL,
-            "当前项目没有 TermBridge 受管终端，也没有可读取的 Codex 原生标签。短任务请继续用 Codex 内置 exec/shell。",
+            "当前项目没有 TermBridge 受管终端。macOS 不捕获 Codex 原生标签。短任务请继续用内置 shell。",
             obj! { "terminals" => Vec::<Value>::new(), "native_terminals" => Vec::<Value>::new() },
             Some(unmanaged_recoveries(None, None)),
             Some(scope),
@@ -376,7 +384,11 @@ impl Daemon {
 
     // ---- list / inspect / read ------------------------------------------------
 
-    pub fn list(&self, project_root: &str) -> Value {
+    pub fn list(&self, project_root: &str, all: bool) -> Value {
+        if all {
+            let terminals: Vec<Value> = self.registry.list_all().iter().map(|row| self.to_summary(row, self.has_live(&row.id))).collect();
+            return ok(obj! { "terminals" => terminals, "native_terminals" => Vec::<Value>::new(), "other_worktrees" => Vec::<Value>::new() });
+        }
         let project = normalize_path(project_root);
         let git = detect_git_roots(&project.display);
         let rows = self.registry.list_by_project(&project.key);
@@ -387,7 +399,7 @@ impl Daemon {
         if rows.is_empty() {
             return fail_full(
                 code::NO_MANAGED_TERMINAL,
-                "当前项目没有 TermBridge 受管终端，也没有可读取的 Codex 原生标签。短任务请继续用 Codex 内置 exec/shell。",
+                "当前项目没有 TermBridge 受管终端。macOS 不捕获 Codex 原生标签。短任务请继续用内置 shell。",
                 obj! { "terminals" => Vec::<Value>::new(), "native_terminals" => Vec::<Value>::new(), "other_worktrees" => others },
                 Some(unmanaged_recoveries(None, None)),
                 Some(json!({ "project_root": project.display, "project_root_key": project.key, "source": "termbridge_registry" })),
@@ -403,7 +415,7 @@ impl Daemon {
             Err(result) => return result,
         };
         if is_native_id(&resolved) {
-            return fail(code::NOT_FOUND, "Codex native terminal is no longer running");
+            return fail(code::NOT_FOUND, "Native terminal capture is not available on macOS");
         }
         let Some(row) = self.registry.get(&resolved) else { return fail(code::NOT_FOUND, "Unknown terminal") };
         if (row.status == RUNNING || row.status == DETACHED) && !self.has_live(&row.id) && !self.reconnect(&row).await {
@@ -473,7 +485,7 @@ impl Daemon {
         let reachable = used_worker && self.has_live(&row.id);
         let screen = screen.map(|s| cap_screen(s, INSPECT_SCROLLBACK_LINES));
         let screen_version = screen.as_ref().and_then(|s| s["version"].as_i64()).unwrap_or(0);
-        let recent_plain = recent_plain.unwrap_or_else(|| strip_ansi(&recent));
+        let recent_plain = recent_plain.unwrap_or_else(|| termbridge_common::ansi::to_plain(recent_tail(&recent), screen.as_ref().and_then(|s| s["cols"].as_u64()).map(|cols| cols as usize)));
         let mut payload = obj! {
             "terminal" => self.to_summary(&fresh, reachable),
             "screen" => screen.clone().unwrap_or(Value::Null),
@@ -526,7 +538,7 @@ impl Daemon {
             return denied;
         }
         if is_native_id(&parsed.terminal_id) {
-            return fail(code::NOT_FOUND, "Codex native terminal is no longer running");
+            return fail(code::NOT_FOUND, "Native terminal capture is not available on macOS");
         }
         let row = match self.registry.get(&parsed.terminal_id) {
             Some(row) if row.status != state::DELETED => row,
@@ -537,35 +549,77 @@ impl Daemon {
         }
         let max_bytes = clamp_read_bytes(max_bytes.or(Some(DEFAULT_READ_BYTES as f64)));
         let max_lines = clamp_read_lines(max_lines.or(Some(DEFAULT_READ_LINES as f64)));
-        let limits = Limits { max_bytes, max_lines, from_seq: parsed.next_seq, from_offset: parsed.byte_offset };
+        let cols = disk::read_screen_checkpoint(&row.id, row.generation).and_then(|snap| snap["cols"].as_u64()).map(|cols| cols as usize);
+        let prefix = if format == "plain" { self.line_prefix(&row, parsed.next_seq, parsed.byte_offset).await } else { String::new() };
+        let limits = Limits { max_bytes, max_lines, from_seq: parsed.next_seq, from_offset: parsed.byte_offset, ansi_state: parsed.ansi_state, cols, prefix };
         let checkpoint = || disk::read_screen_checkpoint(&row.id, row.generation);
-        if let Some(live) = self.live(&row.id) {
-            let mut params = obj! { "from_seq" => parsed.next_seq, "max_bytes" => max_bytes, "max_lines" => max_lines };
-            if parsed.byte_offset > 0 {
-                params.insert("from_offset".into(), Value::from(parsed.byte_offset));
-            }
-            if let Ok(remote) = live.client.call::<ReadReply>("read", Value::Object(params), timeout_ms.unwrap_or(20_000)).await {
-                let slice = Slice {
-                    events: remote.events.into_iter().map(|e| SliceEvent { seq: e.seq, ts: e.ts, bytes: base64_decode(&e.b64) }).collect(),
-                    next_seq: remote.nextSeq,
-                    next_offset: remote.nextOffset,
-                    required_bytes: remote.requiredBytes,
-                    truncated: remote.truncated,
-                    gap: remote.gap,
-                    oldest_seq: remote.oldestSeq,
-                    latest_seq: remote.latestSeq,
-                };
-                return format_read(&row.id, row.generation, format, slice, &limits, checkpoint);
+        let slice = match self.raw_slice(&row, row.generation, parsed.next_seq, parsed.byte_offset, max_bytes, max_lines, timeout_ms).await {
+            Ok(slice) => slice,
+            Err(result) => return result,
+        };
+        format_read(&row.id, row.generation, format, slice, &limits, checkpoint)
+    }
+
+    /// Plain text of the line that the output at (`next_seq`, `byte_offset`)
+    /// continues, read from up to 16 KiB just before it. A plain page folds
+    /// from that column. Empty when the lookback is not contiguous.
+    async fn line_prefix(&self, row: &TerminalRow, next_seq: u64, byte_offset: u64) -> String {
+        if next_seq <= 1 && byte_offset == 0 {
+            return String::new();
+        }
+        let back = next_seq.saturating_sub(8).max(1);
+        let Ok(slice) = self.raw_slice(row, row.generation, back, 0, 16 * 1024, 64, Some(2000)).await else { return String::new() };
+        let mut bytes: Vec<u8> = Vec::new();
+        let mut reached = false;
+        for event in &slice.events {
+            if event.seq < next_seq {
+                bytes.extend_from_slice(&event.bytes);
+                reached = event.seq + 1 == next_seq && byte_offset == 0;
+            } else {
+                if event.seq == next_seq {
+                    bytes.extend_from_slice(&event.bytes[..(byte_offset as usize).min(event.bytes.len())]);
+                    reached = true;
+                }
+                break;
             }
         }
-        let Some(store) = Store::open_read_only(&crate::layout::log_dir_for(&row.id, row.generation)) else {
-            if row.status == LOST {
-                return fail(code::STALE_REGISTRY, "Terminal record exists but no retained output is available");
+        if !reached {
+            return String::new();
+        }
+        termbridge_common::ansi::line_prefix(&String::from_utf8_lossy(&bytes))
+    }
+
+    /// One page of journal events for `generation`: from the live worker when
+    /// it still runs that generation, otherwise from the retained log.
+    pub async fn raw_slice(&self, row: &TerminalRow, generation: u64, next_seq: u64, byte_offset: u64, max_bytes: u64, max_lines: u64, timeout_ms: Option<u64>) -> Result<Slice, Value> {
+        if generation == row.generation {
+            if let Some(live) = self.live(&row.id) {
+                let mut params = obj! { "from_seq" => next_seq, "max_bytes" => max_bytes, "max_lines" => max_lines };
+                if byte_offset > 0 {
+                    params.insert("from_offset".into(), Value::from(byte_offset));
+                }
+                if let Ok(remote) = live.client.call::<ReadReply>("read", Value::Object(params), timeout_ms.unwrap_or(20_000)).await {
+                    return Ok(Slice {
+                        events: remote.events.into_iter().map(|e| SliceEvent { seq: e.seq, ts: e.ts, bytes: base64_decode(&e.b64) }).collect(),
+                        next_seq: remote.nextSeq,
+                        next_offset: remote.nextOffset,
+                        required_bytes: remote.requiredBytes,
+                        truncated: remote.truncated,
+                        gap: remote.gap,
+                        oldest_seq: remote.oldestSeq,
+                        latest_seq: remote.latestSeq,
+                    });
+                }
             }
-            return fail(code::WORKER_UNREACHABLE, "Cannot read: PTY is not attached and no log exists");
+        }
+        let Some(store) = Store::open_read_only(&crate::layout::log_dir_for(&row.id, generation)) else {
+            if row.status == LOST {
+                return Err(fail(code::STALE_REGISTRY, "Terminal record exists but no retained output is available"));
+            }
+            return Err(fail(code::WORKER_UNREACHABLE, "Cannot read: PTY is not attached and no log exists"));
         };
-        let slice = store.read(parsed.next_seq, parsed.byte_offset, max_bytes, max_lines);
-        let slice = Slice {
+        let slice = store.read(next_seq, byte_offset, max_bytes, max_lines);
+        Ok(Slice {
             events: slice.events.into_iter().map(|e| SliceEvent { seq: e.seq, ts: e.ts, bytes: e.bytes.to_vec() }).collect(),
             next_seq: slice.next_seq,
             next_offset: Some(slice.next_offset),
@@ -574,8 +628,7 @@ impl Daemon {
             gap: slice.gap,
             oldest_seq: slice.oldest_seq,
             latest_seq: slice.latest_seq,
-        };
-        format_read(&row.id, row.generation, format, slice, &limits, checkpoint)
+        })
     }
 
     // ---- writes ------------------------------------------------------------------
@@ -617,7 +670,7 @@ impl Daemon {
             return fail(code::INVALID_ARGUMENT, &invalid);
         }
         let Some(live) = self.live(id) else { return fail(code::WORKER_UNREACHABLE, "worker is not attached") };
-        match live.client.call::<SendReply>("send", json!({ "text": text, "submit": submit }), 20_000).await {
+        let message = match live.client.call::<SendReply>("send", json!({ "text": text, "submit": submit }), 20_000).await {
             Err(_) => {
                 let daemon = self.clone();
                 let lost_id = id.to_string();
@@ -625,12 +678,16 @@ impl Daemon {
                 return fail(code::INPUT_UNCONFIRMED, "Input may have executed; acknowledgement was lost. Inspect output before retrying.");
             }
             Ok(reply) if !reply.ok => {
-                return fail(code::WORKER_UNREACHABLE, reply.message.as_deref().filter(|m| !m.is_empty()).unwrap_or("Worker rejected input"));
+                return fail(&code::or(reply.code.as_deref(), code::WORKER_UNREACHABLE), reply.message.as_deref().filter(|m| !m.is_empty()).unwrap_or("Worker rejected input"));
             }
-            Ok(_) => {}
-        }
+            Ok(reply) => reply,
+        };
         self.audit(client_id, Some(id), "send", Some(digest(text)), Some(code::OK));
-        ok_with(Obj::new(), "Input written")
+        let mut extra = Obj::new();
+        if message.next_seq >= 1 {
+            extra.insert("cursor".into(), Value::from(encode_cursor(id, generation, message.next_seq, 0)));
+        }
+        ok_with(extra, message.message.as_deref().filter(|text| !text.is_empty()).unwrap_or("Input accepted"))
     }
 
     pub fn send_quiet(self: &Rc<Self>, id: &str, generation: u64, text: &str, submit: bool, client_id: Option<&str>, project_root: Option<&str>) -> Value {
@@ -820,6 +877,32 @@ impl Daemon {
         Ok(ok_with(extra, if logs_retained { "Terminal deleted; logs retained on disk" } else { "Terminal deleted" }))
     }
 
+    /// Remove LOST registry rows. `all` covers every project; otherwise only this project.
+    /// `keep_logs` leaves their output on disk for terminal_history.
+    pub async fn prune(self: &Rc<Self>, project: &str, all: bool, keep_logs: bool, client_id: Option<&str>) -> Value {
+        let project_norm = normalize_path(project);
+        let git = detect_git_roots(&project_norm.display);
+        let lost: Vec<TerminalRow> = self
+            .registry
+            .list_all()
+            .into_iter()
+            .filter(|row| row.status == LOST)
+            .filter(|row| all || managed_terminal_in_scope(&row.project_root_key, row.git_common_dir.as_deref(), &project_norm.key, git.git_common_dir.as_deref()))
+            .collect();
+        let mut removed = Vec::new();
+        let mut failed = Vec::new();
+        for row in lost {
+            match self.delete(&row.id, Some(row.generation), keep_logs, client_id, Some(&row.project_root)).await {
+                Ok(result) if is_ok(&result) => {
+                    removed.push(json!({ "id": row.id, "name": row.name, "generation": row.generation, "project_root": row.project_root }));
+                }
+                Ok(result) => failed.push(json!({ "id": row.id, "name": row.name, "message": results::message_of(&result) })),
+                Err(error) => failed.push(json!({ "id": row.id, "name": row.name, "message": error })),
+            }
+        }
+        ok(obj! { "removed" => removed, "failed" => failed })
+    }
+
     fn forget_terminal_state(&self, id: &str) {
         self.reconnect_stats.borrow_mut().remove(id);
         self.event_output_at.borrow_mut().remove(id);
@@ -887,6 +970,7 @@ impl Daemon {
                     generation: row.as_ref().map(|r| r.generation).unwrap_or(1),
                     next_seq: row.as_ref().map(|r| r.latest_seq + 1).unwrap_or(1).max(1) as u64,
                     byte_offset: 0,
+                    ansi_state: 0,
                 })
             }
             (None, None) => None,
@@ -907,7 +991,7 @@ impl Daemon {
                     Err(result) => return result,
                 };
                 if is_native_id(&found) {
-                    return fail(code::NOT_FOUND, "Codex native terminal is no longer running");
+                    return fail(code::NOT_FOUND, "Native terminal capture is not available on macOS");
                 }
                 let Some(row) = self.registry.get(&found) else { return fail(code::NOT_FOUND, "Unknown terminal") };
                 input.id = Some(row.id.clone());
@@ -916,7 +1000,7 @@ impl Daemon {
             }
         };
         if is_native_id(&resolved.terminal_id) {
-            return fail(code::NOT_FOUND, "Codex native terminal is no longer running");
+            return fail(code::NOT_FOUND, "Native terminal capture is not available on macOS");
         }
         let Some(row) = self.registry.get(&resolved.terminal_id) else { return fail(code::NOT_FOUND, "Unknown terminal") };
         if resolved.generation != row.generation {
@@ -938,16 +1022,18 @@ impl Daemon {
         let mut tail = String::new();
         let mut from_seq = resolved.next_seq;
         let mut from_offset = resolved.byte_offset;
+        let mut ansi_state = resolved.ansi_state;
         let deadline = Instant::now() + Duration::from_millis(timeout);
         while Instant::now() < deadline {
-            let cursor = encode_cursor(&row.id, row.generation, from_seq, from_offset);
+            let cursor = crate::read_format::encode_cursor_with_state(&row.id, row.generation, from_seq, from_offset, ansi_state);
             let remaining = deadline.saturating_duration_since(Instant::now()).as_millis().max(1) as u64;
-            let read = Box::pin(self.read(&cursor, Some(&input.project_root), Some(64.0 * 1024.0), Some(2000.0), Some(remaining), "ansi")).await;
+            let read = Box::pin(self.read(&cursor, Some(&input.project_root), Some(64.0 * 1024.0), Some(2000.0), Some(remaining), "plain")).await;
             let next = read["next_cursor"].as_str().and_then(decode_cursor);
             let advanced = next.as_ref().is_some_and(|n| n.next_seq > from_seq || (n.next_seq == from_seq && n.byte_offset > from_offset));
             if let Some(next) = &next {
                 from_seq = next.next_seq;
                 from_offset = next.byte_offset;
+                ansi_state = next.ansi_state;
             }
             let read_ok = is_ok(&read);
             if !read_ok && results::code_of(&read) != code::OUTPUT_GAP {
@@ -997,7 +1083,7 @@ impl Daemon {
             Err(result) => return result,
         };
         if is_native_id(&resolved) {
-            return fail(code::NOT_FOUND, "Codex native terminal is no longer running");
+            return fail(code::NOT_FOUND, "Native terminal capture is not available on macOS");
         }
         let Some(row) = self.registry.get(&resolved) else { return fail(code::NOT_FOUND, "Unknown terminal") };
         let compiled = if regex {

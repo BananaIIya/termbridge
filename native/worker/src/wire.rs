@@ -175,6 +175,8 @@ pub struct TerminalExit {
     pub exit_signal: Option<i32>,
     pub termination_reason: &'static str,
     pub output_complete: bool,
+    /// Unread/unhanded output has unknown size; unpersisted_bytes is a lower bound.
+    pub output_unread: bool,
     pub unpersisted_bytes: u64,
 }
 
@@ -374,6 +376,8 @@ pub struct DiagnosticsResult {
     pub worker_pid: u32,
     pub pending_bytes: usize,
     pub output_dropped_bytes: u64,
+    pub pending_input_bytes: usize,
+    pub input_error: Option<String>,
     pub persistence_state: &'static str,
     pub command_integration: CommandIntegration,
     pub latest_seq: u64,
@@ -425,6 +429,9 @@ pub struct SendResult {
     pub ok: bool,
     pub code: &'static str,
     pub message: String,
+    /// First output seq that did not exist before this write. The daemon turns
+    /// it into the cursor `terminal_wait` should start from.
+    pub next_seq: u64,
 }
 
 #[derive(Serialize)]

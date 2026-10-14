@@ -1,10 +1,11 @@
 //! terminal.read results (formerly apps/daemon/read-format.ts, removed in S2) and tb1 cursors.
 
 use serde_json::Value;
+use termbridge_common::ansi::{AnsiStripper, ParserState};
 
 use crate::obj;
 use crate::results::{code, fail_with, ok};
-use crate::util::{json_text_prefix, strip_ansi};
+use crate::util::{json_text_prefix};
 
 pub struct SliceEvent {
     pub seq: u64,
@@ -28,6 +29,11 @@ pub struct Limits {
     pub max_lines: u64,
     pub from_seq: u64,
     pub from_offset: u64,
+    pub ansi_state: ParserState,
+    /// Terminal width for plain folding; None models no wrap.
+    pub cols: Option<usize>,
+    /// Plain text of the line this page starts in, from before the page.
+    pub prefix: String,
 }
 
 pub struct Cursor {
@@ -35,6 +41,7 @@ pub struct Cursor {
     pub generation: u64,
     pub next_seq: u64,
     pub byte_offset: u64,
+    pub ansi_state: ParserState,
 }
 
 pub fn encode_cursor(terminal_id: &str, generation: u64, next_seq: u64, byte_offset: u64) -> String {
@@ -42,6 +49,14 @@ pub fn encode_cursor(terminal_id: &str, generation: u64, next_seq: u64, byte_off
         format!("tb1:{terminal_id}:{generation}:{next_seq}:{byte_offset}")
     } else {
         format!("tb1:{terminal_id}:{generation}:{next_seq}")
+    }
+}
+
+pub fn encode_cursor_with_state(terminal_id: &str, generation: u64, next_seq: u64, byte_offset: u64, state: ParserState) -> String {
+    if state == 0 {
+        encode_cursor(terminal_id, generation, next_seq, byte_offset)
+    } else {
+        format!("tb1:{terminal_id}:{generation}:{next_seq}:{byte_offset}:{state}")
     }
 }
 
@@ -56,7 +71,7 @@ fn js_integer(text: &str) -> Option<f64> {
 
 pub fn decode_cursor(cursor: &str) -> Option<Cursor> {
     let parts: Vec<&str> = cursor.split(':').collect();
-    if (parts.len() != 4 && parts.len() != 5) || parts[0] != "tb1" || parts[1].is_empty() {
+    if !(4..=6).contains(&parts.len()) || parts[0] != "tb1" || parts[1].is_empty() {
         return None;
     }
     let generation = js_integer(parts[2])?;
@@ -64,11 +79,13 @@ pub fn decode_cursor(cursor: &str) -> Option<Cursor> {
     if generation.fract() != 0.0 || generation < 1.0 || next_seq.fract() != 0.0 || next_seq < 1.0 {
         return None;
     }
-    let byte_offset = if parts.len() == 5 { js_integer(parts[4])? } else { 0.0 };
+    let byte_offset = if parts.len() >= 5 { js_integer(parts[4])? } else { 0.0 };
     if byte_offset.fract() != 0.0 || !(0.0..=(32.0 * 1024.0 * 1024.0)).contains(&byte_offset) {
         return None;
     }
-    Some(Cursor { terminal_id: parts[1].to_string(), generation: generation as u64, next_seq: next_seq as u64, byte_offset: byte_offset as u64 })
+    let ansi_state = if parts.len() == 6 { parts[5].parse::<ParserState>().ok()? } else { 0 };
+    AnsiStripper::from_state(ansi_state)?;
+    Some(Cursor { terminal_id: parts[1].to_string(), generation: generation as u64, next_seq: next_seq as u64, byte_offset: byte_offset as u64, ansi_state })
 }
 
 pub fn format_read(id: &str, generation: u64, format: &str, mut slice: Slice, limits: &Limits, checkpoint: impl FnOnce() -> Option<Value>) -> Value {
@@ -89,26 +106,31 @@ pub fn format_read(id: &str, generation: u64, format: &str, mut slice: Slice, li
         return fail_with(
             code::READ_LIMIT_TOO_SMALL,
             "max_bytes cannot hold the next UTF-8 character",
-            obj! { "required_bytes" => required, "next_cursor" => encode_cursor(id, generation, slice.next_seq, slice.next_offset.unwrap_or(0)) },
+            obj! { "required_bytes" => required, "next_cursor" => encode_cursor_with_state(id, generation, slice.next_seq, slice.next_offset.unwrap_or(0), limits.ansi_state) },
         );
     }
     let raw_bytes: Vec<u8> = slice.events.iter().flat_map(|e| e.bytes.iter().copied()).collect();
     let raw = String::from_utf8_lossy(&raw_bytes).into_owned();
     let mut content = raw.clone();
+    let mut parser = AnsiStripper::from_state(limits.ansi_state).unwrap_or_default();
     if format == "plain" {
-        content = strip_ansi(&raw);
+        parser.keep_backspace();
+    }
+    let plain = parser.push(&raw);
+    if format == "plain" {
+        content = termbridge_common::ansi::fold_editing_after(&limits.prefix, &plain, limits.cols);
     }
     if format == "screen" {
         content = match checkpoint() {
             Some(snap) => snap["visible"].as_array().map(|rows| rows.iter().map(|r| r.as_str().unwrap_or("")).collect::<Vec<_>>().join("\n")).unwrap_or_default(),
-            None => strip_ansi(&raw),
+            None => plain,
         };
         let lines = content.split('\n').count() as u64;
         if content.len() as u64 > limits.max_bytes || lines > limits.max_lines {
             return fail_with(
                 code::READ_LIMIT_TOO_SMALL,
                 "Screen snapshot exceeds the requested budget; increase the limits or read plain output with pagination",
-                obj! { "required_bytes" => content.len(), "required_lines" => lines, "next_cursor" => encode_cursor(id, generation, limits.from_seq, limits.from_offset) },
+                obj! { "required_bytes" => content.len(), "required_lines" => lines, "next_cursor" => encode_cursor_with_state(id, generation, limits.from_seq, limits.from_offset, limits.ansi_state) },
             );
         }
     }
@@ -128,7 +150,7 @@ pub fn format_read(id: &str, generation: u64, format: &str, mut slice: Slice, li
                     return fail_with(
                         code::READ_LIMIT_TOO_SMALL,
                         "max_bytes cannot hold the next event and its metadata",
-                        obj! { "required_bytes" => required, "next_cursor" => encode_cursor(id, generation, limits.from_seq, limits.from_offset) },
+                        obj! { "required_bytes" => required, "next_cursor" => encode_cursor_with_state(id, generation, limits.from_seq, limits.from_offset, limits.ansi_state) },
                     );
                 }
                 if !prefix.is_empty() {
@@ -144,6 +166,13 @@ pub fn format_read(id: &str, generation: u64, format: &str, mut slice: Slice, li
             slice.truncated = true;
             slice.next_seq = seq;
             slice.next_offset = Some(offset);
+            parser = AnsiStripper::from_state(limits.ansi_state).unwrap_or_default();
+            for event in &slice.events {
+                if event.seq > seq { break; }
+                let base = if event.seq == limits.from_seq { limits.from_offset } else { 0 };
+                let count = if event.seq == seq { offset.saturating_sub(base) as usize } else { event.bytes.len() };
+                parser.push(&String::from_utf8_lossy(&event.bytes[..count.min(event.bytes.len())]));
+            }
         }
         content = serde_json::to_string(&events).unwrap_or_else(|_| "[]".into());
         if content.len() as u64 > limits.max_bytes {
@@ -154,7 +183,7 @@ pub fn format_read(id: &str, generation: u64, format: &str, mut slice: Slice, li
         "content" => content,
         "format" => format,
         "truncated" => slice.truncated,
-        "next_cursor" => encode_cursor(id, generation, slice.next_seq, slice.next_offset.unwrap_or(0)),
+        "next_cursor" => encode_cursor_with_state(id, generation, slice.next_seq, slice.next_offset.unwrap_or(0), parser.state()),
         "generation" => generation,
         "latest_seq" => slice.latest_seq,
         "oldest_seq" => slice.oldest_seq
@@ -176,6 +205,21 @@ pub fn cap_screen(screen: Value, lines: usize) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plain_pages_keep_parser_state_across_every_control_boundary() {
+        let raw = "A\x1b]0;hidden\x07B\x1b]8;;https://example.test\x1b\\link\x1b]8;;\x1b\\\x1b[31mC\x1b[0m";
+        for split in 1..raw.len() {
+            let first = Slice { events: vec![SliceEvent { seq: 1, ts: 1, bytes: raw.as_bytes()[..split].to_vec() }], next_seq: 1, next_offset: Some(split as u64), truncated: true, ..empty_slice() };
+            let limits = Limits { max_bytes: 1024, max_lines: 200, from_seq: 1, from_offset: 0, ansi_state: 0, cols: None, prefix: String::new() };
+            let a = format_read("t", 1, "plain", first, &limits, || None);
+            let next = decode_cursor(a["next_cursor"].as_str().unwrap()).unwrap();
+            let second = Slice { events: vec![SliceEvent { seq: 1, ts: 1, bytes: raw.as_bytes()[split..].to_vec() }], ..empty_slice() };
+            let limits = Limits { from_offset: next.byte_offset, ansi_state: next.ansi_state, ..limits };
+            let b = format_read("t", 1, "plain", second, &limits, || None);
+            assert_eq!(format!("{}{}", a["content"].as_str().unwrap(), b["content"].as_str().unwrap()), "ABlinkC", "split {split}");
+        }
+    }
 
     #[test]
     fn cursor_round_trips_and_rejects_invalid_forms() {
@@ -203,7 +247,7 @@ mod tests {
         slice.gap = true;
         slice.oldest_seq = 12;
         slice.latest_seq = 40;
-        let result = format_read("t", 1, "plain", slice, &Limits { max_bytes: 1024, max_lines: 200, from_seq: 1, from_offset: 0 }, || None);
+        let result = format_read("t", 1, "plain", slice, &Limits { max_bytes: 1024, max_lines: 200, from_seq: 1, from_offset: 0, ansi_state: 0, cols: None, prefix: String::new() }, || None);
         assert_eq!(result["ok"], false);
         assert_eq!(result["code"], "OUTPUT_GAP");
         assert_eq!(result["oldest_available_cursor"], "tb1:t:1:12");
@@ -221,7 +265,7 @@ mod tests {
             oldest_seq: 1,
             latest_seq: 1,
         };
-        let result = format_read("t", 1, "plain", slice, &Limits { max_bytes: 1024, max_lines: 200, from_seq: 1, from_offset: 0 }, || None);
+        let result = format_read("t", 1, "plain", slice, &Limits { max_bytes: 1024, max_lines: 200, from_seq: 1, from_offset: 0, ansi_state: 0, cols: None, prefix: String::new() }, || None);
         assert_eq!(result["ok"], true);
         assert_eq!(result["content"], "hi\n");
         assert_eq!(result["next_cursor"], "tb1:t:1:2");

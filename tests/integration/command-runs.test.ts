@@ -40,15 +40,48 @@ async function setup() {
     return { run: accepted.run, accepted, operation_id };
   }
   async function finish(run: { run_id: string }) {
-    const waited = await client.request<{ run?: { status?: string; exit_code?: number | null; cwd_start?: string | null; cwd_end?: string | null; started_at?: number | null; ended_at?: number | null } }>("terminal.wait_run", {
+    const waited = await client.request<{ run?: { status?: string; exit_code?: number | null; cwd_start?: string | null; cwd_end?: string | null; started_at?: number | null; ended_at?: number | null; start_seq?: number; end_seq?: number } }>("terminal.wait_run", {
       run_id: run.run_id, timeout_ms: 10000, project_root: home
     });
     assert.equal(waited.ok, true, waited.message);
     assert.equal(waited.run?.status, "COMPLETED", JSON.stringify(waited.run));
+    assert.match(String(waited.output_cursor || ""), new RegExp(`^tb1:${id}:1:`));
+    assert.equal(typeof waited.output, "string");
     return waited.run!;
   }
   return { client, id, start, finish };
 }
+
+for (const shell of ["zsh", "bash"]) test(`${shell} completed run boundaries include the final output immediately`, { timeout: 40000 }, async () => {
+  const previous = process.env.TERMBRIDGE_SHELL;
+  process.env.TERMBRIDGE_SHELL = `/bin/${shell}`;
+  const { decodeCursor } = await import("../../packages/protocol/index.js");
+  try {
+    const h = await setup();
+    for (const lines of [1, 6000, 1]) {
+      const marker = `TAIL_${randomUUID()}`;
+      const started = await h.start(`i=0; while [ "$i" -lt ${lines} ]; do printf '012345678901234567890123456789012345678901234567890123456789\\n'; i=$((i + 1)); done; printf '%s\\n' '${marker}'`);
+      assert.equal(started.accepted.ok, true, started.accepted.message);
+      const run = await h.finish(started.run!);
+      assert.ok(run.end_seq! >= run.start_seq!);
+      let cursor = `tb1:${h.id}:1:${run.start_seq}`;
+      let output = "";
+      do {
+        const page = await h.client.request<{ content: string; next_cursor: string }>("terminal.read", { cursor, format: "events", max_bytes: 1048576, max_lines: 5000, project_root: home });
+        assert.equal(page.ok, true, page.message);
+        for (const event of JSON.parse(page.content) as Array<{ seq: number; text: string }>) {
+          if (event.seq <= run.end_seq!) output += event.text;
+        }
+        assert.notEqual(page.next_cursor, cursor, "reading a finished run must advance");
+        cursor = page.next_cursor;
+      } while (decodeCursor(cursor)!.nextSeq <= run.end_seq!);
+      assert.ok(output.includes(marker), `end_seq ${run.end_seq} must cover the tail without waiting for later output`);
+    }
+    h.client.close();
+  } finally {
+    if (previous === undefined) delete process.env.TERMBRIDGE_SHELL; else process.env.TERMBRIDGE_SHELL = previous;
+  }
+});
 
 for (const shell of process.platform === "win32" ? ["powershell"] : ["zsh", "bash"]) test(`${shell} tracked commands preserve exit status, Unicode and real cwd`, async () => {
   const previous = process.env.TERMBRIDGE_SHELL;

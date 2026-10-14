@@ -3,6 +3,7 @@
 //! files, the output journal, process identity, and the data both sides of the
 //! worker protocol exchange.
 
+pub mod ansi;
 pub mod boot;
 pub mod contract;
 pub mod diag;

@@ -182,6 +182,7 @@ function buildSchemas(mode: Mode) {
     exit_signal: positive().nullable(),
     termination_reason: z.enum(TERMINATION_REASONS),
     output_complete: z.boolean(),
+    output_unread: z.boolean().optional(),
     unpersisted_bytes: count()
   });
 
@@ -264,6 +265,8 @@ function buildSchemas(mode: Mode) {
         runtime,
         worker_pid: positive(),
         pending_bytes: count(),
+        pending_input_bytes: count().optional(),
+        input_error: z.string().nullable().optional(),
         output_dropped_bytes: count(),
         persistence_state: persistenceState,
         command_integration: commandIntegration,
@@ -298,7 +301,7 @@ function buildSchemas(mode: Mode) {
     },
     send: {
       params: obj({ text: z.string(), submit: z.boolean().optional() }),
-      result: obj({ ok: z.boolean(), code: resultCode(), message: z.string() })
+      result: obj({ ok: z.boolean(), code: resultCode(), message: z.string(), next_seq: count().optional() })
     },
     resize: {
       params: obj({ cols: positive(), rows: positive() }),
