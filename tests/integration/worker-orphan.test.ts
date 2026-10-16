@@ -6,7 +6,10 @@ import { after, test } from "node:test";
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), "tb-orphan-"));
 process.env.TERMBRIDGE_HOME = home;
-process.env.TERMBRIDGE_WORKER_ORPHAN_MS = "1500";
+// Only the grace test shortens the orphan grace. The others run with the
+// default (24 h), so a worker that exits there was ended by home_gone alone.
+delete process.env.TERMBRIDGE_WORKER_ORPHAN_MS;
+const SHORT_GRACE = { TERMBRIDGE_WORKER_ORPHAN_MS: "1500" };
 
 const { startDaemon, waitForExit } = await import("../helpers/daemon-process.js");
 const { DaemonClient } = await import("../../packages/ipc-client/index.js");
@@ -20,7 +23,7 @@ after(() => {
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 test("a worker with no daemon reconnect exits after the orphan grace and reaps its PTY", { timeout: 20000 }, async () => {
-  const daemon = await startDaemon(home);
+  const daemon = await startDaemon(home, SHORT_GRACE);
   const client = new DaemonClient();
   const created = await client.request<{ terminal?: { id: string; worker_pid?: number; pid?: number } }>("terminal.create", {
     name: "orphan",

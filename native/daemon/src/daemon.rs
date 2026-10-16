@@ -147,10 +147,12 @@ pub struct ConnectionStats {
     pub last_error: Option<String>,
     pub last_error_at: Option<u64>,
     pub last_connected_at: Option<u64>,
-    /// Failures since the last successful adopt; background readopt backs off on these.
+    /// Background readopt failures since the last successful adopt; it backs
+    /// off on these. Foreground reconnects (inspect, attach, send) do not count.
     pub consecutive_failures: u32,
-    /// The last failure was a refusal: the worker metadata names no reachable worker.
-    pub last_refused: bool,
+    /// Why the last attempt was refused before connecting, if it was. Only some
+    /// refusals prove the worker is gone; see `supervisor::WORKER_GONE_REFUSALS`.
+    pub last_refusal: Option<&'static str>,
     /// Background readopt leaves the terminal alone until then.
     pub retry_at: u64,
 }

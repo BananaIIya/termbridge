@@ -59,7 +59,7 @@ node dist/apps/cli/main.js doctor --project .
 
 - 单机、单用户。默认 Rust daemon ~5MB，每终端一个 Rust worker（约数 MB RSS）。
 - 每条 IPC 连接最多 **32** 个 in-flight；超额 `RESOURCE_EXHAUSTED`，不排队。多客户端可叠加。
-- 超过 `max_total` → `TERMINAL_LIMIT`。`daemon stop` **不杀 worker**，再 start 会 re-adopt，仍占名额。若 **60s** 内没有 daemon 再连上（`TERMBRIDGE_WORKER_ORPHAN_MS`），Worker 会自己停 PTY 并退出，避免 PPID=1 的 ~70MB 孤儿；数秒级重启不受影响。
+- 超过 `max_total` → `TERMINAL_LIMIT`。`daemon stop` **不杀 worker**，再 start 会 re-adopt，仍占名额。若 **24 小时**内没有 daemon 再连上（`TERMBRIDGE_WORKER_ORPHAN_MS`），Worker 会自己停 PTY 并退出，避免 PPID=1 的孤儿永远留着；daemon 崩溃、被强杀或因崩溃循环被 launchd 放弃时，终端都能等到下一次 `daemon start` 接回。
 - 活日志由该 worker 按 `max_disk_mb_total/max_total` 回收；daemon sweep 不删活目录。
 - 磁盘/句柄耗尽应报 `RESOURCE_EXHAUSTED` 或 `command_integration.last_error`，已有 tblog 应保留。
 - Worker 收到 **SIGTERM** 会先把内存里未落盘的输出刷完再退，写 `exit.json`，registry 记 **EXITED**（`termination_reason=shutdown`），**不是 LOST**。模拟崩溃或强杀请用 **SIGKILL**（handler 跑不到）。依赖「对 worker 发 SIGTERM = 崩溃/LOST」的脚本和运维习惯要改。`killProcessTree` 仍是先 SIGTERM 再 SIGKILL，那是停进程组，不是崩溃语义。

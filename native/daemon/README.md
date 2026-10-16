@@ -90,7 +90,7 @@ What differs by design:
 
 | Concern | TypeScript daemon | Native daemon |
 |---|---|---|
-| An uncaught error | logged, graceful shutdown, exit 1 | panic hook logs and records `daemon_error`, exit 1; workers keep running |
+| An uncaught error | logged, graceful shutdown, exit 1 | panic hook logs and records `daemon_error`, exit 1; workers keep running for their orphan grace (24 h by default) until a daemon re-adopts them |
 | Heartbeat | `Promise.all` per batch | the same batching, one local task per worker |
 | `.termbridge.json` validation messages | zod issue text | `path: message` in the same spirit; codes are identical |
 | HTTP readiness | `fetch` (http and https) | loopback `http://` GET with no redirects; `https://` never becomes ready |

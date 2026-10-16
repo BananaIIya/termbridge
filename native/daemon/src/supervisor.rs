@@ -25,6 +25,11 @@ const READOPT_MAX_DELAY_MS: u64 = 5 * 60_000;
 /// Consecutive failures (about six minutes of retries) before readopt stops
 /// treating the terminal as RUNNING.
 const READOPT_GIVE_UP_AFTER: u32 = 8;
+/// Refusals that prove the worker the metadata names is gone. The others
+/// (generation_mismatch, pipe_mismatch) are raised after `worker_alive` has just
+/// confirmed a live worker, for example when the socket directory now resolves
+/// elsewhere than when the worker started; reaping on them would kill a live shell.
+const WORKER_GONE_REFUSALS: [&str; 3] = ["no_meta", "pid_gone", "identity_mismatch"];
 
 fn readopt_delay_ms(failures: u32) -> u64 {
     let doublings = failures.saturating_sub(1).min(20);
@@ -170,17 +175,20 @@ impl Daemon {
         result
     }
 
-    fn note_failure(&self, id: &str, refused: bool) {
+    /// Only background readopt counts failures: a client polling inspect or
+    /// attach must not push a terminal toward READOPT_GIVE_UP_AFTER.
+    fn note_readopt_failure(&self, id: &str) {
         let now = termbridge_common::util::now_ms();
         if let Some(stats) = self.reconnect_stats.borrow_mut().get_mut(id) {
             stats.consecutive_failures = stats.consecutive_failures.saturating_add(1);
-            stats.last_refused = refused;
             stats.retry_at = now + readopt_delay_ms(stats.consecutive_failures);
         }
     }
 
-    fn refuse(&self, row: &TerminalRow, reason: &str, attempts: u64) -> bool {
-        self.note_failure(&row.id, true);
+    fn refuse(&self, row: &TerminalRow, reason: &'static str, attempts: u64) -> bool {
+        if let Some(stats) = self.reconnect_stats.borrow_mut().get_mut(&row.id) {
+            stats.last_refusal = Some(reason);
+        }
         diag::record_throttled(&format!("reconnect:{}:{reason}", row.id), 30_000, "reconnect", json!({ "id": row.id, "generation": row.generation, "outcome": "refused", "reason": reason, "attempts": attempts }));
         false
     }
@@ -211,6 +219,7 @@ impl Daemon {
                 if let Some(stats) = self.reconnect_stats.borrow_mut().get_mut(&row.id) {
                     stats.last_connected_at = Some(termbridge_common::util::now_ms());
                     stats.consecutive_failures = 0;
+                    stats.last_refusal = None;
                     stats.retry_at = 0;
                 }
                 diag::record("reconnect", json!({ "id": row.id, "generation": row.generation, "outcome": "readopted", "attempts": attempts }));
@@ -220,8 +229,8 @@ impl Daemon {
                 if let Some(stats) = self.reconnect_stats.borrow_mut().get_mut(&row.id) {
                     stats.last_error = Some(error.clone());
                     stats.last_error_at = Some(termbridge_common::util::now_ms());
+                    stats.last_refusal = None;
                 }
-                self.note_failure(&row.id, false);
                 diag::record_throttled(&format!("reconnect:{}:failed", row.id), 30_000, "reconnect", json!({ "id": row.id, "generation": row.generation, "outcome": "failed", "reason": classify_error(&error), "attempts": attempts }));
                 false
             }
@@ -614,17 +623,19 @@ impl Daemon {
                 continue;
             }
             if !self.reconnect(&row).await {
+                self.note_readopt_failure(&row.id);
                 self.give_up_readopt(&row).await;
             }
         }
     }
 
     /// After READOPT_GIVE_UP_AFTER failures the terminal stops reading as RUNNING:
-    /// metadata that names no reachable worker makes it LOST, and a worker that
-    /// is alive but will not answer leaves it DETACHED, retried at the capped delay.
+    /// a refusal that proves the worker gone makes it LOST, and anything else
+    /// (a live worker that will not answer, or metadata naming another generation
+    /// or socket) leaves it DETACHED, retried at the capped delay. Reaping kills
+    /// the shell, so it needs proof; DETACHED never touches a process.
     async fn give_up_readopt(self: &Rc<Self>, row: &TerminalRow) {
-        let stats = self.connection_diagnostics(&row.id);
-        if stats.consecutive_failures < READOPT_GIVE_UP_AFTER {
+        if self.connection_diagnostics(&row.id).consecutive_failures < READOPT_GIVE_UP_AFTER {
             return;
         }
         let id = row.id.clone();
@@ -634,7 +645,10 @@ impl Daemon {
                 if self.has_live(&id) {
                     return None;
                 }
-                if stats.last_refused {
+                let refusal = self.connection_diagnostics(&id).last_refusal;
+                // The registry's own pid and start time outrank the metadata.
+                let registry_proves_alive = self.registry.get(&id).is_some_and(|row| row.worker_pid.is_some_and(|pid| procs::matches_start_strict(pid, row.worker_started_at)));
+                if refusal.is_some_and(|r| WORKER_GONE_REFUSALS.contains(&r)) && !registry_proves_alive {
                     // LOST, or EXITED when the worker left an exit record behind.
                     self.reap_gone_worker(&id, true).await;
                     return self.registry.get(&id).map(|row| row.status);
@@ -643,7 +657,8 @@ impl Daemon {
             })
             .await;
         if let Some(outcome) = outcome {
-            diag::record("reconnect", json!({ "id": row.id, "generation": row.generation, "outcome": "abandoned", "status_after": outcome, "failures": stats.consecutive_failures, "attempts": stats.attempts }));
+            let stats = self.connection_diagnostics(&row.id);
+            diag::record("reconnect", json!({ "id": row.id, "generation": row.generation, "outcome": "abandoned", "status_after": outcome, "refusal": stats.last_refusal, "failures": stats.consecutive_failures, "attempts": stats.attempts }));
         }
     }
 
@@ -675,15 +690,13 @@ mod tests {
         tokio::task::LocalSet::new().block_on(&runtime, future)
     }
 
-    /// A RUNNING row whose registry identity is this test process, so the
-    /// worker reads as alive while its metadata decides how reconnect fails.
-    /// No pty pid: giving up must never signal a real process.
-    fn stuck_terminal(meta_started_at: Option<u64>) -> (Rc<Daemon>, Rc<Registry>, String) {
+    /// A RUNNING row with the given worker and shell identities, and worker
+    /// metadata built by `meta` from the terminal id.
+    fn seed_terminal(worker: (i64, Option<i64>), shell: (Option<i64>, Option<i64>), meta: impl FnOnce(&str) -> Value) -> (Rc<Daemon>, Rc<Registry>, String) {
         let home = crate::layout::init_test_home();
         let registry = Rc::new(Registry::open(&home.join("readopt.db")).unwrap());
         let daemon = Daemon::new(registry.clone());
         let id = format!("readopt-{}", termbridge_common::paths::random_hex(4));
-        let me = std::process::id();
         let row = TerminalRow {
             id: id.clone(),
             project_root: "/p".into(),
@@ -695,10 +708,10 @@ mod tests {
             cwd: "/p".into(),
             status: state::RUNNING.into(),
             generation: 1,
-            pid: None,
-            pid_started_at: None,
-            worker_pid: Some(me as i64),
-            worker_started_at: None,
+            pid: shell.0,
+            pid_started_at: shell.1,
+            worker_pid: Some(worker.0),
+            worker_started_at: worker.1,
             created_at: 1,
             last_output_at: None,
             exit_code: None,
@@ -710,16 +723,42 @@ mod tests {
             oldest_seq: 1,
         };
         daemon.states.mark_created(&row, None).unwrap();
-        // Nothing listens on the pipe, so even a matching identity cannot be adopted.
-        let meta = json!({
-            "id": id, "generation": 1, "pid": me, "startedAt": meta_started_at,
-            "pipe": crate::layout::worker_pipe_name(&id, 1).unwrap().display().to_string(),
-            "ptyPid": null, "ptyStartedAt": null, "encoding": "utf-8", "shellKind": "zsh"
-        });
         let path = crate::layout::worker_meta_path(&id);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, meta.to_string()).unwrap();
+        std::fs::write(&path, meta(&id).to_string()).unwrap();
         (daemon, registry, id)
+    }
+
+    /// A RUNNING row whose registry identity is this test process, so the
+    /// worker reads as alive while its metadata decides how reconnect fails.
+    /// No pty pid: giving up must never signal a real process.
+    fn stuck_terminal(meta_started_at: Option<u64>) -> (Rc<Daemon>, Rc<Registry>, String) {
+        let me = std::process::id();
+        // Nothing listens on the pipe, so even a matching identity cannot be adopted.
+        seed_terminal((me as i64, None), (None, None), |id| {
+            json!({
+                "id": id, "generation": 1, "pid": me, "startedAt": meta_started_at,
+                "pipe": crate::layout::worker_pipe_name(id, 1).unwrap().display().to_string(),
+                "ptyPid": null, "ptyStartedAt": null, "encoding": "utf-8", "shellKind": "zsh"
+            })
+        })
+    }
+
+    /// A `sleep` in its own process group, standing in for a worker or a shell.
+    fn sleeper() -> (std::process::Child, i64, i64) {
+        use std::os::unix::process::CommandExt;
+        let mut child = std::process::Command::new("/bin/sleep").arg("120").process_group(0).spawn().unwrap();
+        let pid = child.id() as i64;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if let Some(started) = procs::start_time(pid) {
+                return (child, pid, started);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("no start time for {pid}");
     }
 
     fn status(registry: &Registry, id: &str) -> String {
@@ -747,7 +786,7 @@ mod tests {
                 daemon.readopt_pending(u64::MAX).await;
                 let stats = daemon.connection_diagnostics(&id);
                 assert_eq!(stats.consecutive_failures, round);
-                assert!(stats.last_refused);
+                assert_eq!(stats.last_refusal, Some("identity_mismatch"));
                 assert!(stats.retry_at >= before + readopt_delay_ms(round), "round {round} must back off");
                 assert_eq!(status(&registry, &id), state::RUNNING, "round {round} gives up too early");
 
@@ -775,7 +814,7 @@ mod tests {
             }
             daemon.readopt_pending(u64::MAX).await;
             let stats = daemon.connection_diagnostics(&id);
-            assert!(!stats.last_refused);
+            assert_eq!(stats.last_refusal, None, "the pipe was refused at connect, not before");
             assert_eq!(status(&registry, &id), state::DETACHED);
             assert!(disk::read_worker_meta(&id).is_some(), "a live worker's meta is kept for a later readopt");
 
@@ -787,5 +826,53 @@ mod tests {
             assert_eq!(status(&registry, &id), state::DETACHED);
         });
         registry.close();
+    }
+
+    #[test]
+    fn a_live_worker_on_another_socket_ends_detached_and_is_never_signalled() {
+        // The socket directory now resolves elsewhere than when the worker
+        // started (XDG_RUNTIME_DIR changed, or /tmp/termbridge-<uid> became
+        // unusable), so the metadata's pipe is refused. Worker and shell are alive.
+        let (mut worker, worker_pid, worker_started) = sleeper();
+        let (mut shell, shell_pid, shell_started) = sleeper();
+        let (daemon, registry, id) = seed_terminal((worker_pid, Some(worker_started)), (Some(shell_pid), Some(shell_started)), |id| {
+            json!({
+                "id": id, "generation": 1, "pid": worker_pid, "startedAt": worker_started,
+                "pipe": "/nonexistent/termbridge-elsewhere/worker.sock",
+                "ptyPid": shell_pid, "ptyStartedAt": shell_started, "encoding": "utf-8", "shellKind": "zsh"
+            })
+        });
+        block_on(async {
+            // A client polling inspect or attach reconnects in the foreground:
+            // recorded, but it never counts toward giving up.
+            let row = registry.get(&id).unwrap();
+            for _ in 0..2 * READOPT_GIVE_UP_AFTER {
+                assert!(!daemon.reconnect(&row).await);
+            }
+            let stats = daemon.connection_diagnostics(&id);
+            assert_eq!(stats.last_refusal, Some("pipe_mismatch"));
+            assert_eq!(stats.consecutive_failures, 0, "foreground reconnects inflated the readopt failure count");
+            assert_eq!(stats.attempts, 2 * READOPT_GIVE_UP_AFTER as u64);
+            assert_eq!(status(&registry, &id), state::RUNNING);
+
+            for _ in 0..READOPT_GIVE_UP_AFTER {
+                daemon.readopt_pending(u64::MAX).await;
+            }
+            assert_eq!(daemon.connection_diagnostics(&id).consecutive_failures, READOPT_GIVE_UP_AFTER);
+            assert_eq!(status(&registry, &id), state::DETACHED);
+            assert!(disk::read_worker_meta(&id).is_some(), "a live worker's meta is kept for a later readopt");
+
+            daemon.readopt_pending(u64::MAX).await;
+            assert_eq!(status(&registry, &id), state::DETACHED, "a DETACHED terminal is retried, not reaped");
+        });
+        // kill_tree's grace is asynchronous; give a stray signal time to land.
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(procs::matches_start_strict(worker_pid, Some(worker_started)), "giving up signalled the live worker");
+        assert!(procs::matches_start_strict(shell_pid, Some(shell_started)), "giving up killed the live shell");
+        registry.close();
+        for child in [&mut worker, &mut shell] {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 }

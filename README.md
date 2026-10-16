@@ -17,7 +17,7 @@
 
 Mac 的原生终端屏幕由宿主应用持有，本项目不捕获它。`native_terminals` 为空，`doctor.capabilities.native_screen_capture` 为 `false`；这不代表 Codex 界面里没有终端。认领会开启嵌套的受管 shell，**不会接管正在运行的旧进程或导入旧滚动区**。
 
-终端可跨聊天和 daemon 重启存活；电脑关机/重启后只保留日志，不会恢复旧进程。睡眠期间任务暂停，唤醒后由系统继续执行；`keep_awake` 可以挡住空闲睡眠，但挡不住合盖睡眠。登录自启动不代表在用户退出登录后继续运行。
+终端可跨聊天和 daemon 重启存活，daemon 崩溃或被强杀也不例外（没有 daemon 时 Worker 默认最多等 24 小时，期间 `daemon start` 即可接回）；电脑关机/重启后只保留日志，不会恢复旧进程。睡眠期间任务暂停，唤醒后由系统继续执行；`keep_awake` 可以挡住空闲睡眠，但挡不住合盖睡眠。登录自启动不代表在用户退出登录后继续运行。
 
 ## MacBook 快速开始
 
@@ -134,7 +134,7 @@ termbridge inspect --name dev --project .
 termbridge ui --port 17890
 ```
 
-`daemon stop` 保留 Worker，重启后重新接入。状态页在 `http://127.0.0.1:17890/`，只读。
+`daemon stop` 保留 Worker，重启后重新接入；没有 daemon 时 Worker 默认最多等 24 小时。状态页在 `http://127.0.0.1:17890/`，只读。
 
 ## 选择 bash 与环境配置
 
