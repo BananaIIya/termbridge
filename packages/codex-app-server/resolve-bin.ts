@@ -26,9 +26,22 @@ function pathExists(file: string): boolean {
   }
 }
 
+/** A regular file we may execute; a directory or unreadable entry is not a candidate. */
+function isExecutableFile(file: string): boolean {
+  try {
+    if (!fs.statSync(file).isFile()) return false;
+    fs.accessSync(file, fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function lookOnPath(name: string, env: NodeJS.ProcessEnv): string | null {
   const pathEnv = env.PATH || env.Path || "";
-  const dirs = pathEnv.split(path.delimiter).filter(Boolean);
+  // A relative entry (".", "bin", "node_modules/.bin") resolves against the
+  // project the MCP server runs in, so a cloned repository could plant "codex".
+  const dirs = pathEnv.split(path.delimiter).filter((dir) => dir && path.isAbsolute(dir));
   const exts =
     process.platform === "win32"
       ? (env.PATHEXT || ".EXE;.CMD;.BAT;.COM").split(";").filter(Boolean)
@@ -39,7 +52,7 @@ function lookOnPath(name: string, env: NodeJS.ProcessEnv): string | null {
       : [name, ...exts.map((ext) => `${name}${ext}`), ...exts.map((ext) => `${name}${ext.toLowerCase()}`)];
     for (const candidate of names) {
       const full = path.join(dir, candidate);
-      if (pathExists(full)) return full;
+      if (process.platform === "win32" ? pathExists(full) : isExecutableFile(full)) return full;
     }
   }
   return null;

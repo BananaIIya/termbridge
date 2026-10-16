@@ -326,8 +326,24 @@ export function startDaemonDetached(): number | undefined {
     executable,
     args,
     cwd: repoRootFromHere(),
-    env: { ...process.env }
+    env: daemonEnvironment(process.env)
   });
+}
+
+const DAEMON_ENV_NAMES = new Set(["HOME", "USER", "LOGNAME", "PATH", "SHELL", "TMPDIR", "LANG", "SSH_AUTH_SOCK", "__CF_USER_TEXT_ENCODING", "XDG_RUNTIME_DIR"]);
+
+/**
+ * The environment a daemon started on demand gets. Whoever starts it first
+ * (an MCP server inside Codex, a shell that just exported a cloud key) must not
+ * hand its variables to every managed shell and task. This matches what the
+ * LaunchAgent provides; shells pick up the rest from their rc files.
+ */
+export function daemonEnvironment(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const kept: NodeJS.ProcessEnv = {};
+  for (const [name, value] of Object.entries(env)) {
+    if (value !== undefined && (DAEMON_ENV_NAMES.has(name) || name.startsWith("LC_") || name.startsWith("TERMBRIDGE_"))) kept[name] = value;
+  }
+  return kept;
 }
 
 function sleep(ms: number): Promise<void> {
