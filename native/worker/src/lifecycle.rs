@@ -946,18 +946,25 @@ pub async fn on_sigterm(shared: Shared) {
 
 // ---- orphan watch --------------------------------------------------------------
 
+const ORPHAN_GRACE_MAX_MS: u64 = 24 * 60 * 60_000;
+
 fn orphan_grace_ms() -> u64 {
     std::env::var("TERMBRIDGE_WORKER_ORPHAN_MS")
         .ok()
         .and_then(|raw| raw.trim().parse::<f64>().ok())
         .filter(|ms| ms.is_finite() && *ms >= 250.0)
-        .map(|ms| ms.floor().min(86_400_000.0) as u64)
-        .unwrap_or(60_000)
+        .map(|ms| (ms.floor() as u64).min(ORPHAN_GRACE_MAX_MS))
+        .unwrap_or(ORPHAN_GRACE_MAX_MS)
 }
 
-/// Default 60 s with no daemon connection: long enough for a daemon restart to
-/// re-adopt, short enough that a killed daemon cannot pin workers forever.
-/// A state root that disappears (or is replaced) ends the worker at once.
+/// Default 24 h with no daemon connection. Terminals must outlive a daemon
+/// that is gone for longer than a restart: a panic exits the daemon, and after
+/// six starts in a minute it exits 0 so launchd stops restarting it; the shells
+/// then wait for a manual `daemon start` to re-adopt them. The grace only bounds
+/// workers nobody will ever come back for. Ending workers on purpose (delete,
+/// uninstall, `daemon.shutdown` with kill_workers) never waits on it, the
+/// daemon's sweep_orphans kills leftovers it has no row for, and a watched
+/// state root that disappears (or is replaced) ends the worker within a tick.
 pub async fn orphan_watch(shared: Shared) {
     use std::os::unix::fs::MetadataExt;
     let grace = orphan_grace_ms();

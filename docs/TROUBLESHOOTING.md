@@ -29,7 +29,7 @@ termbridge daemon start
 
 默认日志在 `~/Library/Application Support/TermBridge/daemon.log`、`launch-agent.log` 和 `state/workers/*.log`。不要将 auth.token 或未经检查的终端日志公开。
 
-`daemon stop` 主动停止 daemon，默认保留会话约 60 秒；这段时间内 `daemon start` 会 re-adopt 同一 Worker。超过该无连接阈值（可用 `TERMBRIDGE_WORKER_ORPHAN_MS` 调整，最小 250ms）后 Worker 会自行结束 PTY，以免无人管理的进程一直占内存。随后 start 会把该终端记为 EXITED/LOST，需要重新 create。安装了 LaunchAgent 时，start 请求 launchd 启动。修改 `TERMBRIDGE_SHELL` 等安装环境后要重新 install，仅修改当前终端变量不会改变已经注册的服务环境。
+`daemon stop`、daemon 崩溃或被强杀都不会结束终端：Worker 默认在没有 daemon 连接的情况下继续运行 24 小时，这段时间内 `daemon start` 会 re-adopt 同一 Worker，shell 和其中的任务不中断。daemon 在 60 秒内连续启动 6 次时会判定为崩溃循环并以 0 退出，launchd 不再拉起它；此时终端仍在运行，排查 `daemon.log` 后手动 `daemon start` 即可接回。超过该无连接阈值（可用 `TERMBRIDGE_WORKER_ORPHAN_MS` 调整，最小 250ms，最大 24 小时）后 Worker 会自行结束 PTY，以免无人管理的进程一直占内存；随后 start 会把该终端记为 EXITED/LOST，需要重新 create。`uninstall` 会先让 daemon 结束所有 Worker；若用 `--force` 跳过了这一步，残留 Worker 最多存活到该阈值，可用 `pkill -f termbridge-worker` 手动结束。安装了 LaunchAgent 时，start 请求 launchd 启动。修改 `TERMBRIDGE_SHELL` 等安装环境后要重新 install，仅修改当前终端变量不会改变已经注册的服务环境。
 
 历史 Windows 说明见 [WINDOWS.md](WINDOWS.md)。
 

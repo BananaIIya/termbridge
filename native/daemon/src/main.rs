@@ -183,8 +183,11 @@ fn install_panic_hook() {
         let payload = info.payload().downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| info.payload().downcast_ref::<String>().cloned()).unwrap_or_default();
         log(&format!("uncaught panic {payload}{location}"));
         diag::record("daemon_error", json!({ "pid": std::process::id(), "phase": "uncaught", "error": { "name": "Error", "code": "panic" }, "daemon_impl": "rust" }));
-        // State may be half-updated; exit so launchd restarts a clean daemon.
-        // Workers are detached, so terminals keep running.
+        // State may be half-updated (a terminal lock held, a reconnect flight
+        // never finished), so a panic is not caught per request: exit and let
+        // launchd restart a clean daemon that re-adopts the workers. Workers are
+        // detached and wait up to their orphan grace (24 h by default) for that,
+        // including when the crash-loop guard has stopped launchd restarting.
         std::process::exit(1);
     }));
 }

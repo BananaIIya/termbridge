@@ -93,9 +93,11 @@ Talking to other agents is what TermBridge is for. These features make it
 dependable, and they work for any long-running job:
 
 - **Survives the chat, the MCP server and a daemon restart.** Workers are
-  independent processes. `termbridge daemon stop` leaves them running, and the
-  next daemon re-adopts them. (A reboot or logout still ends the processes; the
-  logs stay on disk.)
+  independent processes. `termbridge daemon stop`, a daemon crash or a
+  `kill -9` leaves them running, and the next daemon re-adopts them. A worker
+  with no daemon waits up to 24 hours (`TERMBRIDGE_WORKER_ORPHAN_MS`) before it
+  ends its shell. (A reboot or logout still ends the processes; the logs stay
+  on disk.)
 - **Cursor-based incremental reads.** Every read returns a `next_cursor`
   (`tb1:ID:GENERATION:SEQ`). The next read starts exactly there, so Codex never
   re-reads megabytes of scrollback or misses lines between polls. `wait` blocks
