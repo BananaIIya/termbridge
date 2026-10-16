@@ -20,6 +20,16 @@ const HEARTBEAT_MS: u64 = 3000;
 const HEARTBEAT_CONCURRENCY: usize = 4;
 const READOPT_BATCH: usize = 8;
 const HEARTBEAT_MISS_LIMIT: u32 = 3;
+/// Background readopt waits HEARTBEAT_MS, then doubles up to this cap.
+const READOPT_MAX_DELAY_MS: u64 = 5 * 60_000;
+/// Consecutive failures (about six minutes of retries) before readopt stops
+/// treating the terminal as RUNNING.
+const READOPT_GIVE_UP_AFTER: u32 = 8;
+
+fn readopt_delay_ms(failures: u32) -> u64 {
+    let doublings = failures.saturating_sub(1).min(20);
+    (HEARTBEAT_MS << doublings).min(READOPT_MAX_DELAY_MS)
+}
 
 pub enum StartOutcome {
     Started(WorkerMeta),
@@ -160,7 +170,17 @@ impl Daemon {
         result
     }
 
+    fn note_failure(&self, id: &str, refused: bool) {
+        let now = termbridge_common::util::now_ms();
+        if let Some(stats) = self.reconnect_stats.borrow_mut().get_mut(id) {
+            stats.consecutive_failures = stats.consecutive_failures.saturating_add(1);
+            stats.last_refused = refused;
+            stats.retry_at = now + readopt_delay_ms(stats.consecutive_failures);
+        }
+    }
+
     fn refuse(&self, row: &TerminalRow, reason: &str, attempts: u64) -> bool {
+        self.note_failure(&row.id, true);
         diag::record_throttled(&format!("reconnect:{}:{reason}", row.id), 30_000, "reconnect", json!({ "id": row.id, "generation": row.generation, "outcome": "refused", "reason": reason, "attempts": attempts }));
         false
     }
@@ -190,6 +210,8 @@ impl Daemon {
                 self.states.mark_readopted(&row.id, &[Col::Int("worker_pid", Some(meta.pid as i64)), Col::Int("worker_started_at", meta.started_at.map(|s| s as i64)), Col::Int("pid", meta.pty_pid.map(|p| p as i64))]);
                 if let Some(stats) = self.reconnect_stats.borrow_mut().get_mut(&row.id) {
                     stats.last_connected_at = Some(termbridge_common::util::now_ms());
+                    stats.consecutive_failures = 0;
+                    stats.retry_at = 0;
                 }
                 diag::record("reconnect", json!({ "id": row.id, "generation": row.generation, "outcome": "readopted", "attempts": attempts }));
                 true
@@ -199,6 +221,7 @@ impl Daemon {
                     stats.last_error = Some(error.clone());
                     stats.last_error_at = Some(termbridge_common::util::now_ms());
                 }
+                self.note_failure(&row.id, false);
                 diag::record_throttled(&format!("reconnect:{}:failed", row.id), 30_000, "reconnect", json!({ "id": row.id, "generation": row.generation, "outcome": "failed", "reason": classify_error(&error), "attempts": attempts }));
                 false
             }
@@ -534,7 +557,7 @@ impl Daemon {
             }
         }
         if !self.disposing.get() {
-            self.readopt_pending().await;
+            self.readopt_pending(termbridge_common::util::now_ms()).await;
         }
         self.beating.set(false);
     }
@@ -573,12 +596,13 @@ impl Daemon {
         }
     }
 
-    async fn readopt_pending(self: &Rc<Self>) {
+    async fn readopt_pending(self: &Rc<Self>, now: u64) {
+        // A terminal still backing off must not take a batch slot from one that is due.
         let candidates: Vec<TerminalRow> = self
             .registry
             .list_active()
             .into_iter()
-            .filter(|row| !self.has_live(&row.id) && !self.spawning.borrow().contains(&row.id))
+            .filter(|row| !self.has_live(&row.id) && !self.spawning.borrow().contains(&row.id) && self.connection_diagnostics(&row.id).retry_at <= now)
             .take(READOPT_BATCH)
             .collect();
         for row in candidates {
@@ -589,7 +613,37 @@ impl Daemon {
                 self.handle_worker_gone(&row.id, true).await;
                 continue;
             }
-            self.reconnect(&row).await;
+            if !self.reconnect(&row).await {
+                self.give_up_readopt(&row).await;
+            }
+        }
+    }
+
+    /// After READOPT_GIVE_UP_AFTER failures the terminal stops reading as RUNNING:
+    /// metadata that names no reachable worker makes it LOST, and a worker that
+    /// is alive but will not answer leaves it DETACHED, retried at the capped delay.
+    async fn give_up_readopt(self: &Rc<Self>, row: &TerminalRow) {
+        let stats = self.connection_diagnostics(&row.id);
+        if stats.consecutive_failures < READOPT_GIVE_UP_AFTER {
+            return;
+        }
+        let id = row.id.clone();
+        let outcome = self
+            .states
+            .synchronized(&id, async {
+                if self.has_live(&id) {
+                    return None;
+                }
+                if stats.last_refused {
+                    // LOST, or EXITED when the worker left an exit record behind.
+                    self.reap_gone_worker(&id, true).await;
+                    return self.registry.get(&id).map(|row| row.status);
+                }
+                self.states.mark_connection_lost(&id).then(|| state::DETACHED.to_string())
+            })
+            .await;
+        if let Some(outcome) = outcome {
+            diag::record("reconnect", json!({ "id": row.id, "generation": row.generation, "outcome": "abandoned", "status_after": outcome, "failures": stats.consecutive_failures, "attempts": stats.attempts }));
         }
     }
 
@@ -608,5 +662,130 @@ impl Daemon {
             kill_tree_if_started(meta.pty_pid.map(|p| p as i64), meta.pty_started_at.map(|s| s as i64), true).await;
             disk::remove_worker_meta(&meta.id);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::registry::Registry;
+
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        tokio::task::LocalSet::new().block_on(&runtime, future)
+    }
+
+    /// A RUNNING row whose registry identity is this test process, so the
+    /// worker reads as alive while its metadata decides how reconnect fails.
+    /// No pty pid: giving up must never signal a real process.
+    fn stuck_terminal(meta_started_at: Option<u64>) -> (Rc<Daemon>, Rc<Registry>, String) {
+        let home = crate::layout::init_test_home();
+        let registry = Rc::new(Registry::open(&home.join("readopt.db")).unwrap());
+        let daemon = Daemon::new(registry.clone());
+        let id = format!("readopt-{}", termbridge_common::paths::random_hex(4));
+        let me = std::process::id();
+        let row = TerminalRow {
+            id: id.clone(),
+            project_root: "/p".into(),
+            project_root_key: "/p".into(),
+            worktree_root: None,
+            git_common_dir: None,
+            name: id.clone(),
+            shell: "zsh".into(),
+            cwd: "/p".into(),
+            status: state::RUNNING.into(),
+            generation: 1,
+            pid: None,
+            pid_started_at: None,
+            worker_pid: Some(me as i64),
+            worker_started_at: None,
+            created_at: 1,
+            last_output_at: None,
+            exit_code: None,
+            exit_signal: None,
+            termination_reason: None,
+            output_complete: None,
+            unpersisted_bytes: None,
+            latest_seq: 0,
+            oldest_seq: 1,
+        };
+        daemon.states.mark_created(&row, None).unwrap();
+        // Nothing listens on the pipe, so even a matching identity cannot be adopted.
+        let meta = json!({
+            "id": id, "generation": 1, "pid": me, "startedAt": meta_started_at,
+            "pipe": crate::layout::worker_pipe_name(&id, 1).unwrap().display().to_string(),
+            "ptyPid": null, "ptyStartedAt": null, "encoding": "utf-8", "shellKind": "zsh"
+        });
+        let path = crate::layout::worker_meta_path(&id);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, meta.to_string()).unwrap();
+        (daemon, registry, id)
+    }
+
+    fn status(registry: &Registry, id: &str) -> String {
+        registry.get(id).unwrap().status
+    }
+
+    #[test]
+    fn readopt_delay_doubles_from_the_heartbeat_up_to_the_cap() {
+        assert_eq!(readopt_delay_ms(0), HEARTBEAT_MS);
+        assert_eq!(readopt_delay_ms(1), HEARTBEAT_MS);
+        assert_eq!(readopt_delay_ms(2), 2 * HEARTBEAT_MS);
+        assert_eq!(readopt_delay_ms(4), 8 * HEARTBEAT_MS);
+        assert_eq!(readopt_delay_ms(7), 64 * HEARTBEAT_MS);
+        assert_eq!(readopt_delay_ms(8), READOPT_MAX_DELAY_MS);
+        assert_eq!(readopt_delay_ms(u32::MAX), READOPT_MAX_DELAY_MS, "no shift overflow");
+    }
+
+    #[test]
+    fn a_refused_readopt_backs_off_and_then_marks_the_terminal_lost() {
+        // A reused pid: the meta's start time is not the running process's.
+        let (daemon, registry, id) = stuck_terminal(Some(1));
+        block_on(async {
+            for round in 1..READOPT_GIVE_UP_AFTER {
+                let before = termbridge_common::util::now_ms();
+                daemon.readopt_pending(u64::MAX).await;
+                let stats = daemon.connection_diagnostics(&id);
+                assert_eq!(stats.consecutive_failures, round);
+                assert!(stats.last_refused);
+                assert!(stats.retry_at >= before + readopt_delay_ms(round), "round {round} must back off");
+                assert_eq!(status(&registry, &id), state::RUNNING, "round {round} gives up too early");
+
+                // Before retry_at the beat leaves the terminal alone.
+                let attempts = stats.attempts;
+                daemon.readopt_pending(termbridge_common::util::now_ms()).await;
+                assert_eq!(daemon.connection_diagnostics(&id).attempts, attempts, "round {round} retried inside its backoff");
+            }
+            daemon.readopt_pending(u64::MAX).await;
+            assert_eq!(status(&registry, &id), state::LOST);
+            assert!(disk::read_worker_meta(&id).is_none(), "the stale meta is removed with the terminal");
+            assert!(registry.list_active().iter().all(|row| row.id != id), "a LOST terminal leaves the readopt set");
+        });
+        registry.close();
+    }
+
+    #[test]
+    fn an_unreachable_live_worker_ends_detached_and_keeps_a_capped_retry() {
+        // The identity matches, but nothing answers on the pipe.
+        let (daemon, registry, id) = stuck_terminal(None);
+        block_on(async {
+            for _ in 1..READOPT_GIVE_UP_AFTER {
+                daemon.readopt_pending(u64::MAX).await;
+                assert_eq!(status(&registry, &id), state::RUNNING);
+            }
+            daemon.readopt_pending(u64::MAX).await;
+            let stats = daemon.connection_diagnostics(&id);
+            assert!(!stats.last_refused);
+            assert_eq!(status(&registry, &id), state::DETACHED);
+            assert!(disk::read_worker_meta(&id).is_some(), "a live worker's meta is kept for a later readopt");
+
+            let before = termbridge_common::util::now_ms();
+            daemon.readopt_pending(u64::MAX).await;
+            let stats = daemon.connection_diagnostics(&id);
+            assert_eq!(stats.consecutive_failures, READOPT_GIVE_UP_AFTER + 1, "a DETACHED terminal is still retried");
+            assert!(stats.retry_at >= before + READOPT_MAX_DELAY_MS);
+            assert_eq!(status(&registry, &id), state::DETACHED);
+        });
+        registry.close();
     }
 }

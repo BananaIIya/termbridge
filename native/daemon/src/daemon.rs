@@ -147,6 +147,12 @@ pub struct ConnectionStats {
     pub last_error: Option<String>,
     pub last_error_at: Option<u64>,
     pub last_connected_at: Option<u64>,
+    /// Failures since the last successful adopt; background readopt backs off on these.
+    pub consecutive_failures: u32,
+    /// The last failure was a refusal: the worker metadata names no reachable worker.
+    pub last_refused: bool,
+    /// Background readopt leaves the terminal alone until then.
+    pub retry_at: u64,
 }
 
 #[derive(Clone)]
