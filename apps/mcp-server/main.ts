@@ -69,7 +69,7 @@ function createServer(): McpServer {
     {
       title: "Inspect TermBridge terminal",
       description:
-        "First tool for a managed zsh or bash session in this project. Returns status, the visible screen, a short scrollback tail, and recent plain output. Use terminal_read with next_cursor for older output. macOS has no native tab capture; if nothing is managed, use the built-in shell or terminal_create.",
+        "First tool for a managed zsh or bash session in this project. Returns status, the visible screen, a short scrollback tail, and recent plain output. Use terminal_read with next_cursor for older output. For an agent CLI (Claude Code, Grok, Kimi) running there, read screen; its plain output holds TUI redraws. macOS has no native tab capture; if nothing is managed, use the built-in shell or terminal_create.",
       inputSchema: z.object({
         id: optionalId,
         name: z.string().optional().describe("Terminal name in the current project"),
@@ -95,7 +95,7 @@ function createServer(): McpServer {
     "terminal_create",
     {
       title: "Create TermBridge terminal",
-      description: "Create a persistent zsh or bash session that survives this chat. Use for servers, simulations, and watches.",
+      description: "Create a persistent zsh or bash session that survives this chat. Use for servers, simulations, watches, or an agent CLI the user wants you to read and answer.",
       inputSchema: z.object({
         name: z.string().describe("Stable name inside the project, e.g. simulation"),
         project_root: projectRoot,
@@ -136,7 +136,7 @@ function createServer(): McpServer {
     "terminal_send",
     {
       title: "Write to TermBridge terminal",
-      description: "Write raw input to a managed session. Returns cursor, the read position from before the write; pass it to terminal_wait so output that arrives before wait is not missed. Use terminal_run when you need a tracked exit code. Pass the current generation from inspect.",
+      description: "Write raw input to a managed session. Returns cursor, the read position from before the write; pass it to terminal_wait so output that arrives before wait is not missed. Use terminal_run when you need a tracked exit code (not for agent TUIs). To answer an agent CLI, send one prompt per call. Pass the current generation from inspect.",
       inputSchema: z.object({
         id: z.string(),
         generation: z.number().int(),
@@ -248,7 +248,7 @@ function createServer(): McpServer {
     {
       title: "Prepare nested terminal claim",
       description:
-        "Prepare a one-time paste command that starts a nested managed shell in a terminal the user already has open. Earlier scrollback is not imported. macOS cannot read a Codex tab's screen.",
+        "Prepare a one-time paste command that starts a nested managed shell in a terminal the user already has open. Use it when the user runs, or wants to run, an agent CLI in a terminal you cannot see; an agent already running there is not adopted. Earlier scrollback is not imported. macOS cannot read a Codex tab's screen.",
       inputSchema: z.object({
         name: z.string().describe("Name for the new managed terminal, e.g. simulation"),
         project_root: projectRoot,
