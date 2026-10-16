@@ -26,7 +26,10 @@ function tempPathFor(file: string): string {
   return `${file}.${process.pid}.${Date.now()}.${tempFileCounter}.tmp`;
 }
 
-export function atomicWriteFileSync(file: string, data: string | Buffer, options?: { fsync?: boolean }): void {
+/** State files end up 0600. `keepMode` is for files the user owns (their Codex
+ *  or Grok config, a skill): an existing file keeps its permissions. */
+export function atomicWriteFileSync(file: string, data: string | Buffer, options?: { fsync?: boolean; keepMode?: boolean }): void {
+  const previousMode = options?.keepMode ? fs.statSync(file, { throwIfNoEntry: false })?.mode : undefined;
   const tmp = tempPathFor(file);
   const fd = fs.openSync(tmp, "wx", 0o600);
   try {
@@ -47,7 +50,8 @@ export function atomicWriteFileSync(file: string, data: string | Buffer, options
     }
     throw error;
   }
-  restrictToCurrentUser(file, "file");
+  if (previousMode === undefined) restrictToCurrentUser(file, "file");
+  else fs.chmodSync(file, previousMode & 0o777);
 }
 
 export function ensureStateDirs(): void {

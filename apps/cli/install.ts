@@ -6,17 +6,15 @@ import { isDeepStrictEqual } from "node:util";
 import { parse as parseToml, stringify as stringifyToml } from "smol-toml";
 import { installFiles, uninstallFiles } from "./install-files.js";
 
-import { quotePosixArg, DAEMON_TASK_NAME, execFileHidden } from "../../packages/platform/index.js";
+import { quotePosixArg } from "../../packages/platform/index.js";
 import { installLaunchAgent, uninstallLaunchAgent, unloadLaunchAgent, launchAgentPath, launchAgentRollback } from "./launch-agent.js";
-import { resolveStableNodePath, unixNodeResolverPreamble } from "./node-path.js";
+import { unixNodeResolverPreamble } from "./node-path.js";
 
-import { MCP_INSTRUCTIONS } from "../../packages/protocol/index.js";
+import { MCP_INSTRUCTIONS, PRODUCT_VERSION } from "../../packages/protocol/index.js";
 import { appEntry, launchArgs, nativeDaemonSource, repoRootFromHere } from "../../packages/entrypoints/index.js";
 import { ensureStateDirs, excludeVolatileStateFromBackups, includeVolatileStateInBackups, lockDownStateTree, atomicWriteFileSync } from "../../packages/fs-safe/index.js";
 import { DEFAULT_CONFIG, loadConfig, saveConfig, type TermBridgeConfig } from "../../packages/config/index.js";
 import { shouldInstallUserIntegrations, pipeNameForUser, stateRoot } from "../../packages/state-paths/index.js";
-
-export const TASK_NAME = DAEMON_TASK_NAME;
 
 export const repoRoot = repoRootFromHere;
 
@@ -30,35 +28,26 @@ export const WINDOWS_DAEMON_UNAVAILABLE = "the Windows daemon is not part of thi
 export function writeBinWrappers(): string {
   ensureStateDirs();
   const binDir = path.join(stateRoot(), "bin");
-  const node = resolveStableNodePath();
   const cliEntry = appEntry("cli", "compiled");
-  const cliArgs = launchArgs(cliEntry).map((part) => `"${part}"`).join(" ");
   const mcp = mcpEntry();
-  const mcpArgs = launchArgs(mcp).map((part) => `"${part}"`).join(" ");
 
-  if (process.platform === "win32") {
-    const home = stateRoot();
-    fs.writeFileSync(path.join(binDir, "termbridge.cmd"), windowsCmdWrapper(node, cliArgs, home));
-    fs.writeFileSync(path.join(binDir, "termbridge-mcp.cmd"), windowsCmdWrapper(node, mcpArgs, home));
-  } else {
-    // The native daemon and its worker are copied under libexec/ so they keep
-    // working if the repo moves. CLI / MCP wrappers do not export
-    // TERMBRIDGE_DAEMON_BIN: daemonLaunch finds libexec/termbridged on its own.
-    // nativeDaemonSource throws with a build hint when nothing is built.
-    const installedNative = installLibexec(nativeDaemonSource());
-    const wrapper = (entry: string) => `#!/bin/sh
+  // The native daemon and its worker are copied under libexec/ so they keep
+  // working if the repo moves. CLI / MCP wrappers do not export
+  // TERMBRIDGE_DAEMON_BIN: daemonLaunch finds libexec/termbridged on its own.
+  // nativeDaemonSource throws with a build hint when nothing is built.
+  const installedNative = installLibexec(nativeDaemonSource());
+  const wrapper = (entry: string) => `#!/bin/sh
 export TERMBRIDGE_HOME=${quotePosixArg(stateRoot())}
 ${unixNodeResolverPreamble()}exec "$NODE" ${launchArgs(entry).map(quotePosixArg).join(" ")} "$@"
 `;
-    const nativeWrapper = (binary: string) => `#!/bin/sh
+  const nativeWrapper = (binary: string) => `#!/bin/sh
 export TERMBRIDGE_HOME=${quotePosixArg(stateRoot())}
 exec ${quotePosixArg(binary)} "$@"
 `;
-    for (const [name, body] of [["termbridge", wrapper(cliEntry)], ["termbridge-mcp", wrapper(mcp)], ["termbridged", nativeWrapper(installedNative)]]) {
-      const file = path.join(binDir, name!);
-      fs.writeFileSync(file, body!, { mode: 0o755 });
-      fs.chmodSync(file, 0o755);
-    }
+  for (const [name, body] of [["termbridge", wrapper(cliEntry)], ["termbridge-mcp", wrapper(mcp)], ["termbridged", nativeWrapper(installedNative)]]) {
+    const file = path.join(binDir, name!);
+    fs.writeFileSync(file, body!, { mode: 0o755 });
+    fs.chmodSync(file, 0o755);
   }
   return binDir;
 }
@@ -94,12 +83,6 @@ function replaceExecutable(source: string, destination: string): void {
   }
 }
 
-/** `set "VAR=value"` keeps spaces inside the value; quoting the value would
- *  store the quotes, which is not how the POSIX shim exports TERMBRIDGE_HOME. */
-export function windowsCmdWrapper(node: string, args: string, home: string): string {
-  return `@echo off\r\nset "TERMBRIDGE_HOME=${home}"\r\n"${node}" ${args} %*\r\n`;
-}
-
 export function installLogonTask(): string {
   if (process.platform === "darwin") {
     const wrapper = path.join(stateRoot(), "bin", "termbridged");
@@ -108,20 +91,11 @@ export function installLogonTask(): string {
     // prompt nobody sees. The daemon finds its worker next to its own binary.
     return installLaunchAgent(wrapper, [], stateRoot());
   }
-  if (process.platform === "win32") {
-    return `skipped (${WINDOWS_DAEMON_UNAVAILABLE})`;
-  }
   return "skipped (autostart is implemented for macOS)";
 }
 
 export function uninstallLogonTask(): void {
-  if (process.platform === "darwin") return uninstallLaunchAgent();
-  if (process.platform !== "win32") return;
-  try {
-    execFileHidden("schtasks.exe", ["/Delete", "/TN", TASK_NAME, "/F"], { stdio: "ignore" });
-  } catch {
-    // ignore
-  }
+  if (process.platform === "darwin") uninstallLaunchAgent();
 }
 
 export function writeCodexConfig(): string {
@@ -147,7 +121,7 @@ export function writeGrokConfig(): string {
   const existing = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
   let next = upsertTomlBlock(existing, "mcp_servers.termbridge", block);
   if (!/(?:^|\n)\[mcp\](?:\n|$)/.test(next) && !/(?:^|\n)max_output_bytes\s*=/.test(next)) {
-    next = `${next.trim()}\n\n[mcp]\nmax_output_bytes = 200000\n`;
+    next = `${next.trim()}\n\n[mcp]\nmax_output_bytes = ${GROK_MAX_OUTPUT_BYTES}\n`;
   }
   writeTomlAtomic(file, next);
   return file;
@@ -157,8 +131,23 @@ export function removeGrokConfig(): string | null {
   const file = grokConfigPath();
   if (!fs.existsSync(file)) return null;
   const existing = fs.readFileSync(file, "utf8");
-  writeTomlAtomic(file, stripTomlPrefix(existing, "mcp_servers.termbridge").trim() + "\n");
+  writeTomlAtomic(file, stripGrokOutputDefault(stripTomlPrefix(existing, "mcp_servers.termbridge")).trim() + "\n");
   return file;
+}
+
+const GROK_MAX_OUTPUT_BYTES = 200000;
+const isGrokOutputDefault = (mcp: unknown) => Boolean(mcp) && typeof mcp === "object"
+  && Object.keys(mcp as object).length === 1 && (mcp as Record<string, unknown>).max_output_bytes === GROK_MAX_OUTPUT_BYTES;
+
+/** Drop the `[mcp] max_output_bytes` default that writeGrokConfig adds, only
+ *  while that table still holds nothing else. */
+export function stripGrokOutputDefault(source: string): string {
+  try {
+    if (!isGrokOutputDefault((parseToml(source) as Record<string, unknown>).mcp)) return source;
+  } catch {
+    return source;
+  }
+  return stripTomlPrefix(source, "mcp");
 }
 
 export function removeCodexConfig(): string | null {
@@ -169,6 +158,12 @@ export function removeCodexConfig(): string | null {
   return file;
 }
 
+/** The client-side cap must exceed the longest RPC a tool makes, which is
+ *  terminal_tasks stop (120 s, see apps/mcp-server/extensions.ts). Below it the
+ *  client reports a timeout while the daemon is still stopping the group. Every
+ *  other tool returns within about 35 s, so the cap only matters for that one. */
+export const MCP_TOOL_TIMEOUT_SEC = 130;
+
 export function mcpConfigBlock(node: string, args: string): string {
   return `
 [mcp_servers.termbridge]
@@ -176,7 +171,7 @@ command = "${node}"
 args = [${args}]
 enabled = true
 startup_timeout_sec = 10
-tool_timeout_sec = 45
+tool_timeout_sec = ${MCP_TOOL_TIMEOUT_SEC}
 default_tools_approval_mode = "writes"
 
 [mcp_servers.termbridge.tools.terminal_stop]
@@ -194,7 +189,7 @@ command = "${node}"
 args = [${args}]
 enabled = true
 startup_timeout_sec = 15
-tool_timeout_sec = 45
+tool_timeout_sec = ${MCP_TOOL_TIMEOUT_SEC}
 `.trim();
 }
 
@@ -216,7 +211,7 @@ function tomlEscape(value: string): string {
 }
 
 function installedMcpWrapper(): string {
-  return path.join(stateRoot(), "bin", process.platform === "win32" ? "termbridge-mcp.cmd" : "termbridge-mcp");
+  return path.join(stateRoot(), "bin", "termbridge-mcp");
 }
 
 function writeTomlAtomic(file: string, next: string): void {
@@ -230,28 +225,31 @@ function writeTomlAtomic(file: string, next: string): void {
         delete copy.mcp_servers.termbridge;
         if (!Object.keys(copy.mcp_servers).length) delete copy.mcp_servers;
       }
-      if (allowGrokDefault && copy.mcp?.max_output_bytes === 200000) delete copy.mcp.max_output_bytes;
+      if (allowGrokDefault && copy.mcp?.max_output_bytes === GROK_MAX_OUTPUT_BYTES) delete copy.mcp.max_output_bytes;
       if (copy.mcp && !Object.keys(copy.mcp).length) delete copy.mcp;
       return copy;
     };
     // Regex edits cannot safely understand every TOML spelling or multiline
     // literal. Refuse an ambiguous edit before it changes unrelated settings.
-    if (!isDeepStrictEqual(unrelated(parsedBefore), unrelated(parsedNext,
-      file === grokConfigPath() && !(parsedBefore.mcp as Record<string, unknown> | undefined)?.max_output_bytes))) {
+    // Grok's output default may be added on install or removed on uninstall.
+    const grok = file === grokConfigPath();
+    const hasLimit = (value: Record<string, any>) => value.mcp?.max_output_bytes !== undefined;
+    if (!isDeepStrictEqual(unrelated(parsedBefore, grok && hasLimit(parsedBefore) && !hasLimit(parsedNext)),
+      unrelated(parsedNext, grok && hasLimit(parsedNext) && !hasLimit(parsedBefore)))) {
       throw new Error("TOML update would change unrelated settings; original configuration was preserved");
     }
     // A backup failure aborts before the original is modified.
     fs.copyFileSync(file, `${file}.bak`);
     fs.chmodSync(`${file}.bak`, 0o600);
   }
-  atomicWriteFileSync(file, body);
+  atomicWriteFileSync(file, body, { keepMode: true });
 }
 
 export function writeUserSkill(): string {
   const dir = path.join(os.homedir(), ".codex", "skills", "termbridge");
   fs.mkdirSync(dir, { recursive: true });
   const file = path.join(dir, "SKILL.md");
-  atomicWriteFileSync(file, skillMarkdown());
+  atomicWriteFileSync(file, skillMarkdown(), { keepMode: true });
   return file;
 }
 
@@ -259,7 +257,7 @@ export function writeGrokSkill(): string {
   const dir = path.join(os.homedir(), ".grok", "skills", "termbridge");
   fs.mkdirSync(dir, { recursive: true });
   const file = path.join(dir, "SKILL.md");
-  atomicWriteFileSync(file, grokSkillMarkdown());
+  atomicWriteFileSync(file, grokSkillMarkdown(), { keepMode: true });
   return file;
 }
 
@@ -368,25 +366,26 @@ export function localMarketplace(pluginPath: string): Record<string, unknown> {
   };
 }
 
+/** Also the committed .codex-plugin/plugin.json; a unit test keeps the two equal. */
 export function pluginManifest(): Record<string, unknown> {
   return {
     name: "termbridge",
-    version: "0.1.0",
-    description: "Persistent local terminals for Codex via MCP",
+    version: PRODUCT_VERSION,
+    description: "Let Codex see and drive agent CLIs and other programs in managed local terminals via MCP",
     license: "MIT",
-    keywords: ["terminal", "mcp", "macos", "zsh", "bash", "powershell"],
+    keywords: ["terminal", "mcp", "macos", "zsh", "bash"],
     skills: "./skills/",
     mcpServers: "./.mcp.json",
     interface: {
       displayName: "TermBridge",
-      shortDescription: "Cross-chat persistent terminals",
+      shortDescription: "Read and drive other agents' terminals",
       longDescription:
-        "Keeps zsh/bash sessions on macOS alive across chats. The plugin bundles the TermBridge skill and a local STDIO MCP server. Terminals run outside the Codex sandbox.",
+        "Lets Codex read and type into managed zsh/bash terminals on macOS, such as one running Claude Code or Grok, and keeps them alive across chats. The plugin bundles the TermBridge skill and a local STDIO MCP server. Terminals run outside the Codex sandbox.",
       category: "Productivity",
       capabilities: ["Read", "Write"],
       defaultPrompt: [
-        "Use TermBridge to start and monitor a long-running simulation.",
-        "Check the TermBridge terminal named simulation."
+        "Read the review Claude Code just finished in the TermBridge terminal named review.",
+        "Start a TermBridge terminal named dev, run npm run dev, and wait until it is ready."
       ]
     }
   };
@@ -489,6 +488,7 @@ export function validatePluginLayout(root = repoRoot()): string[] {
 }
 
 export function runInstall(): Record<string, string> {
+  if (process.platform === "win32") throw new Error(`Cannot install: ${WINDOWS_DAEMON_UNAVAILABLE}`);
   if (!fs.existsSync(path.join(repoRoot(), "dist", "apps", "cli", "main.js"))) {
     throw new Error("Run npm run build before installing TermBridge");
   }
@@ -498,11 +498,13 @@ export function runInstall(): Record<string, string> {
   const userIntegrations = shouldInstallUserIntegrations();
   const autostartRollback = captureAutostartRollback();
   let autostartAttempted = false;
+  // The native binaries are build outputs: back them up as file copies for a
+  // rollback, but never inline megabytes of them into the manifest.
+  const nativeBinaries = ["termbridged", "termbridge-worker"].map(name => path.join(state, "libexec", name));
   const files = [
     path.join(state, "config.json"),
-    ...["termbridge", "termbridge-mcp", "termbridged"].map(name => path.join(state, "bin", name + (process.platform === "win32" ? ".cmd" : ""))),
-    path.join(state, "libexec", "termbridged"),
-    path.join(state, "libexec", "termbridge-worker"),
+    ...["termbridge", "termbridge-mcp", "termbridged"].map(name => path.join(state, "bin", name)),
+    ...nativeBinaries,
     ...(userIntegrations
       ? [
           ...[".codex", ".grok"].flatMap(name => [path.join(user, name, "config.toml"), path.join(user, name, "config.toml.bak"), path.join(user, name, "skills", "termbridge", "SKILL.md")]),
@@ -544,23 +546,11 @@ export function runInstall(): Record<string, string> {
     allowedShells: loaded.security.allowed_shells.join(","),
     allowedShellsRepaired: allowedShellsRepaired ? "true" : "false"
   };
-  }, () => { if (autostartAttempted) autostartRollback(); });
+  }, () => { if (autostartAttempted) autostartRollback(); }, { regenerable: nativeBinaries });
 }
 
 function captureAutostartRollback(): () => void {
-  if (process.platform === "darwin") return launchAgentRollback();
-  if (process.platform !== "win32") return () => {};
-  const xml = execFileHidden("powershell.exe", ["-NoProfile", "-Command", `
-$ErrorActionPreference = 'Stop'
-$task = Get-ScheduledTask | Where-Object { $_.TaskName -eq '${TASK_NAME}' -and $_.TaskPath -eq '\\' }
-if ($task) { Export-ScheduledTask -TaskName '${TASK_NAME}' }
-`]).toString().trim();
-  return () => {
-    const script = xml
-      ? `Register-ScheduledTask -TaskName '${TASK_NAME}' -Xml '${xml.replace(/'/g, "''")}' -Force | Out-Null`
-      : `if (Get-ScheduledTask | Where-Object { $_.TaskName -eq '${TASK_NAME}' -and $_.TaskPath -eq '\\' }) { Unregister-ScheduledTask -TaskName '${TASK_NAME}' -Confirm:$false }`;
-    execFileHidden("powershell.exe", ["-NoProfile", "-Command", `$ErrorActionPreference = 'Stop'; ${script}`]);
-  };
+  return process.platform === "darwin" ? launchAgentRollback() : () => {};
 }
 
 /** Reset `allowed_shells` only when the persisted list has no name that is
@@ -576,7 +566,25 @@ export function repairUnusableAllowedShells(config: TermBridgeConfig): boolean {
   return true;
 }
 
+/** `--purge` deletes the whole state root. A mis-set TERMBRIDGE_HOME must not
+ *  aim it at /, a home directory or one of its parents, the current directory,
+ *  or any directory that TermBridge never laid out (it always creates state/ and run/). */
+export function assertPurgeableStateRoot(root: string): void {
+  const resolved = path.resolve(root);
+  const contains = (dir: string) => {
+    const relative = path.relative(resolved, path.resolve(dir));
+    return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
+  };
+  const refuse = (why: string) => { throw new Error(`Refusing to purge ${resolved}: ${why}. Check TERMBRIDGE_HOME.`); };
+  if (path.parse(resolved).root === resolved) refuse("it is a filesystem root");
+  if (contains(os.homedir())) refuse("it is your home directory or contains it");
+  if (resolved === path.resolve(process.cwd())) refuse("it is the current directory");
+  if (fs.lstatSync(resolved, { throwIfNoEntry: false })?.isSymbolicLink()) refuse("it is a symbolic link");
+  if (!["state", "run"].every(name => fs.lstatSync(path.join(resolved, name), { throwIfNoEntry: false })?.isDirectory())) refuse("it does not look like a TermBridge state directory");
+}
+
 export function runUninstall(options: { purge?: boolean } = {}): Record<string, string | boolean> {
+  if (options.purge && fs.existsSync(stateRoot())) assertPurgeableStateRoot(stateRoot());
   if (process.platform === "darwin" && fs.existsSync(path.join(stateRoot(), "install-manifest.json"))) unloadLaunchAgent();
   else uninstallLogonTask();
   includeVolatileStateInBackups();
@@ -590,15 +598,13 @@ export function runUninstall(options: { purge?: boolean } = {}): Record<string, 
       throw new Error("Purge deferred: retained edited MCP configuration may still require the launchers. Reconcile the files listed in install-manifest.json before purging state.");
     }
     fs.rmSync(stateRoot(), { recursive: true, force: true });
-    if (process.platform !== "win32") {
-      try {
-        // Only this instance's socket. /tmp/termbridge-<uid> is shared by every
-        // TERMBRIDGE_HOME of this user; deleting the directory would unplug a
-        // live production daemon.
-        fs.rmSync(pipeNameForUser(), { force: true });
-      } catch {
-        // ignore
-      }
+    try {
+      // Only this instance's socket. /tmp/termbridge-<uid> is shared by every
+      // TERMBRIDGE_HOME of this user; deleting the directory would unplug a
+      // live production daemon.
+      fs.rmSync(pipeNameForUser(), { force: true });
+    } catch {
+      // ignore
     }
   }
   return {
@@ -627,7 +633,12 @@ export function reconcileMcpConfig(file: string, before: Buffer | null, installe
     };
     const block = original.mcp_servers?.termbridge
       ? stringifyToml({ mcp_servers: { termbridge: original.mcp_servers.termbridge } }) : "";
-    const next = upsertTomlBlock(current.toString("utf8"), "mcp_servers.termbridge", block);
+    let next = upsertTomlBlock(current.toString("utf8"), "mcp_servers.termbridge", block);
+    // Grok's output default came from us when the original had no such setting.
+    if (file === grokConfigPath() && original.mcp?.max_output_bytes === undefined && isGrokOutputDefault(ours.mcp) && isGrokOutputDefault(now.mcp)) {
+      next = stripGrokOutputDefault(next);
+      delete expected.mcp;
+    }
     if (!isDeepStrictEqual(normalize(parseToml(next)), normalize(expected))) return undefined;
     return Buffer.from(next);
   } catch { return undefined; }

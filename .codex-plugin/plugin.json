@@ -8,8 +8,7 @@
     "mcp",
     "macos",
     "zsh",
-    "bash",
-    "powershell"
+    "bash"
   ],
   "skills": "./skills/",
   "mcpServers": "./.mcp.json",
@@ -23,8 +22,8 @@
       "Write"
     ],
     "defaultPrompt": [
-      "Use TermBridge to start and monitor a long-running simulation.",
-      "Check the TermBridge terminal named simulation."
+      "Read the review Claude Code just finished in the TermBridge terminal named review.",
+      "Start a TermBridge terminal named dev, run npm run dev, and wait until it is ready."
     ]
   }
 }

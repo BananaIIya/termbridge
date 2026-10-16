@@ -17,7 +17,7 @@ import {
   type JsonRpcResponse,
   type ToolResult
 } from "../protocol/index.js";
-import { DAEMON_TASK_NAME, execFileHidden } from "../platform/index.js";
+import { execFileHidden } from "../platform/index.js";
 import { daemonLaunch, repoRootFromHere } from "../entrypoints/index.js";
 import { launchAgentLabel, launchAgentPlistPath, pipeNameForUser, stateRoot } from "../state-paths/index.js";
 import { processExists, startDetachedProcess } from "../process-control/index.js";
@@ -278,16 +278,18 @@ export class IpcSession {
   }
 }
 
-function mapRpcError(raw: JsonRpcFailure): ReturnType<typeof failResult> {
+export function mapRpcError(raw: JsonRpcFailure): ReturnType<typeof failResult> {
   const dataCode = (raw.error.data as { code?: string } | undefined)?.code;
   if (dataCode === ReasonCode.AUTH_FAILED) return failResult(ReasonCode.AUTH_FAILED, raw.error.message);
   if (dataCode && dataCode !== ReasonCode.DAEMON_UNAVAILABLE) {
     return failResult(reasonCodeOr(dataCode, ReasonCode.INVALID_ARGUMENT), raw.error.message);
   }
   if (raw.error.code === RpcErrorCode.AUTH) return failResult(ReasonCode.AUTH_FAILED, raw.error.message);
-  if (raw.error.code === RpcErrorCode.METHOD_NOT_FOUND || raw.error.code === RpcErrorCode.INTERNAL) {
-    return failResult(ReasonCode.INVALID_ARGUMENT, raw.error.message);
-  }
+  // Neither is the caller's argument: an unknown method means this daemon is a
+  // different version, and INTERNAL without a code is a daemon fault. Calling
+  // them INVALID_ARGUMENT sends a model off to rewrite correct parameters.
+  if (raw.error.code === RpcErrorCode.METHOD_NOT_FOUND) return failResult(ReasonCode.FEATURE_UNAVAILABLE, raw.error.message);
+  if (raw.error.code === RpcErrorCode.INTERNAL) return failResult(ReasonCode.DAEMON_INTERNAL_ERROR, raw.error.message);
   const message = raw.error.message || "";
   if (/IPC (closed|timeout)|not connected/i.test(message)) {
     return failResult(ReasonCode.DAEMON_UNAVAILABLE, message);
@@ -317,14 +319,6 @@ export function startDaemonDetached(): number | undefined {
       }
     } catch {
       // No installed agent (e.g. repository development); start a detached daemon.
-    }
-  }
-  if (process.platform === "win32" && !process.env.TERMBRIDGE_HOME) {
-    try {
-      execFileHidden("schtasks.exe", ["/Run", "/TN", DAEMON_TASK_NAME], { stdio: "ignore" });
-      return undefined;
-    } catch {
-      // task not installed; fall through
     }
   }
   const { executable, args } = daemonLaunch();

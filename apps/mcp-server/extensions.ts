@@ -1,6 +1,10 @@
 import type { McpServer } from "@modelcontextprotocol/server";
 import * as z from "zod/v4";
 
+/** Stopping a task group waits for each terminal to stop; the installed MCP
+ *  client timeout (MCP_TOOL_TIMEOUT_SEC in apps/cli/install.ts) must exceed it. */
+export const TASKS_STOP_TIMEOUT_MS = 120_000;
+
 type Call = (method: string, params: Record<string, unknown>, timeoutMs?: number) => Promise<{ content: [{ type: "text"; text: string }] }>;
 export function registerExtensionTools(server: McpServer, call: Call): void {
   const project = z.string().optional().describe("Project root; defaults to the client's working directory.");
@@ -45,5 +49,5 @@ export function registerExtensionTools(server: McpServer, call: Call): void {
   server.registerTool("terminal_tasks", {
     title: "Plan and manage project task groups", description: "Load .termbridge.json. plan validates and returns dependency order without executing. start requires operation_id and launches selected tasks once; poll status for readiness. stop force-stops only the group's original terminal generations. Failed startup keeps owned terminals available for diagnosis and explicit stop.",
     inputSchema: z.object({ project_root: project, action: z.enum(["plan", "start", "status", "stop"]), group: z.string().optional(), tasks: z.array(z.string()).optional(), group_id: z.string().optional(), operation_id: operation.optional() }), annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false }
-  }, args => call(`tasks.${args.action}`, args, args.action === "stop" ? 120000 : 20000));
+  }, args => call(`tasks.${args.action}`, args, args.action === "stop" ? TASKS_STOP_TIMEOUT_MS : 20000));
 }

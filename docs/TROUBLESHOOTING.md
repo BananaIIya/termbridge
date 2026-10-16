@@ -14,6 +14,8 @@
 | Worker 被 SIGTERM 后变成 EXITED 而不是 LOST | 这是当前行为：SIGTERM 会刷盘、写 `exit.json`、按 shutdown 退出。要模拟崩溃请用 SIGKILL；`termbridge stop --force` 才是产品内的强制停止。 |
 | `TERMINAL_LIMIT` | 已达到 `terminal.max_total`（默认 24）。先 `stop --force` / `delete` 再 create。`daemon stop` 不杀 worker，重启仍占名额。 |
 | `RESOURCE_EXHAUSTED` | 单条 IPC 连接超过 32 个 in-flight，或 OS 返回 EMFILE/ENOSPC/ENOMEM。失败不排队；检查 `ulimit -n`、磁盘和 `command_integration.last_error`。 |
+| `DAEMON_INTERNAL_ERROR` | daemon 处理请求时内部出错，不是参数问题，不要改参数重试。查看 `daemon.log` 和 `termbridge diagnostics log --kind daemon_error`。 |
+| `FEATURE_UNAVAILABLE` | 也会在 daemon 不认识该方法时返回，通常是 CLI/MCP 与 daemon 版本不一致；重新 `install` 并重启 daemon。 |
 | 需要备份/回退 | 停 daemon 后复制整棵 `TERMBRIDGE_HOME`。没有 `backup` 子命令。见 [HANDOFF.md](HANDOFF.md)。 |
 | `Daemon instance is busy` | 另一个 daemon 仍持有实例锁，可能暂时无响应。等待其恢复后重试；不要删除 `run/daemon-lock.sqlite` 或 socket 强行启动第二个实例。 |
 | 登录服务不运行 | 用下方 launchctl 命令检查；LaunchAgent 执行 `libexec/termbridged`，工作目录是状态目录（仓库放在 `~/Desktop`、`~/Documents` 等 TCC 保护目录下时，这一点避免了 launchd 起的 daemon 在 getcwd 上卡住）。SSH 无图形登录域时使用直接 daemon start。 |

@@ -6,12 +6,12 @@ import path from "node:path";
 import { DaemonClient, startDaemonDetached } from "../../packages/ipc-client/index.js";
 import { daemonLaunch } from "../../packages/entrypoints/index.js";
 import { PRODUCT_VERSION } from "../../packages/protocol/index.js";
-import { pidPath } from "../../packages/state-paths/index.js";
+import { pidPath, stateRoot } from "../../packages/state-paths/index.js";
 import { processExists, processMatchesStartStrict } from "../../packages/process-control/index.js";
 import { readPidFile } from "../../packages/fs-safe/index.js";
 import { runAttach } from "./attach.js";
 import { CODEX_CLI_HELP, runCodexCommand } from "./codex.js";
-import { agentsSnippet, runInstall, runUninstall, validatePluginLayout } from "./install.js";
+import { agentsSnippet, assertPurgeableStateRoot, runInstall, runUninstall, validatePluginLayout } from "./install.js";
 import { stopForUninstall } from "./uninstall-cleanup.js";
 import { runUi } from "./ui.js";
 import { runExtensionCommand, EXTENSIONS_HELP } from "./extensions.js";
@@ -72,6 +72,8 @@ async function main(): Promise<void> {
     return;
   }
   if (cmd === "uninstall") {
+    // Refuse a bad --purge target before any terminal is stopped.
+    if (has("--purge") && fs.existsSync(stateRoot())) assertPurgeableStateRoot(stateRoot());
     try {
       await stopForUninstall({ force: has("--force") });
     } catch (error) {

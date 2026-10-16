@@ -164,7 +164,7 @@ async function events(client: DaemonClient, project: string) {
         }
       }
       cursor = result.next_cursor;
-      if (cursorFile && cursor) atomicWriteFileSync(path.resolve(cursorFile), JSON.stringify({ cursor }) + "\n");
+      if (cursorFile && cursor) atomicWriteFileSync(path.resolve(cursorFile), JSON.stringify({ cursor }) + "\n", { keepMode: true });
     } while (watch && !stopped);
   } finally { process.off("SIGINT", stop); process.off("SIGTERM", stop); }
 }
