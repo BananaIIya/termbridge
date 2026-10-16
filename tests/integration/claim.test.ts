@@ -41,7 +41,14 @@ test("prepare then complete starts a managed shell without importing history", a
   assert.equal(prepared.history_recoverable, false);
   assert.ok(prepared.token);
   assert.match(String(prepared.command || ""), /claim --token/);
+  assert.match(String(prepared.command || ""), /--command /, "the pasted line spells out the command it starts");
   assert.match(String(prepared.message || ""), /not be imported|not imported/i);
+
+  // The token alone, or with a different command, starts nothing.
+  for (const pasted of [undefined, "echo something-else"]) {
+    const refused = await client.request("terminal.claim_complete", { token: prepared.token, command: pasted, cwd: home });
+    assert.equal(refused.code, "CLAIM_INVALID", JSON.stringify(refused));
+  }
 
   const completed = await client.request<{
     terminal?: { id: string; name: string; status: string };
@@ -49,6 +56,7 @@ test("prepare then complete starts a managed shell without importing history", a
     history_recoverable?: boolean;
   }>("terminal.claim_complete", {
     token: prepared.token,
+    command: outputCommand("claim-after"),
     cwd: home
   });
   assert.equal(completed.ok, true, completed.message);

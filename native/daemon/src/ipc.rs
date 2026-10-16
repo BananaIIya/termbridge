@@ -602,7 +602,7 @@ impl Daemon {
             }
             "terminal.search" => self.search(optional_text(p.get("id")).as_deref(), optional_text(p.get("name")).as_deref(), project, &text(p.get("query")), flag(p.get("regex")), optional_number(p.get("max_hits"))).await,
             "terminal.claim_prepare" => self.prepare_claim(&text(p.get("name")), project, optional_text(p.get("cwd")).as_deref(), optional_text(p.get("command")).as_deref(), optional_number(p.get("cols")), optional_number(p.get("rows")), client),
-            "terminal.claim_complete" => self.complete_claim(&text(p.get("token")), optional_text(p.get("cwd")).as_deref(), optional_number(p.get("cols")), optional_number(p.get("rows")), client).await?,
+            "terminal.claim_complete" => self.complete_claim(&text(p.get("token")), optional_text(p.get("command")).as_deref(), optional_text(p.get("cwd")).as_deref(), optional_number(p.get("cols")), optional_number(p.get("rows")), client).await?,
             "terminal.lease" => {
                 if flag(p.get("release")) {
                     self.release_lease(&text(p.get("id")), client, Some(project))

@@ -10,6 +10,7 @@ import { pidPath, stateRoot } from "../../packages/state-paths/index.js";
 import { processExists, processMatchesStartStrict } from "../../packages/process-control/index.js";
 import { readPidFile } from "../../packages/fs-safe/index.js";
 import { runAttach } from "./attach.js";
+import { confirmClaimCommand } from "./claim-confirm.js";
 import { CODEX_CLI_HELP, runCodexCommand } from "./codex.js";
 import { agentsSnippet, assertPurgeableStateRoot, runInstall, runUninstall, validatePluginLayout } from "./install.js";
 import { stopForUninstall } from "./uninstall-cleanup.js";
@@ -324,10 +325,16 @@ async function runClientCommand(client: DaemonClient, cmd: string, sub?: string)
   if (cmd === "claim") {
     const token = arg("--token") || (sub && !sub.startsWith("--") ? sub : undefined);
     if (!token) throw new Error("claim requires --token");
+    const claimCommand = arg("--command");
+    if (claimCommand && !await confirmClaimCommand(claimCommand, process.cwd())) {
+      process.exitCode = 1;
+      return;
+    }
     const result = await client.request<{ terminal?: { id: string; generation: number } }>(
       "terminal.claim_complete",
       {
         token,
+        command: claimCommand,
         cwd: process.cwd(),
         cols: process.stdout.columns || undefined,
         rows: process.stdout.rows || undefined

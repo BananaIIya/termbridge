@@ -1152,7 +1152,7 @@ impl Daemon {
         };
         let expires_at = claim.expires_at;
         self.claims.borrow_mut().add(claim);
-        let command = claim_paste_command(&token);
+        let command = claim_paste_command(&token, command);
         self.audit(client_id, None, "claim_prepare", Some(digest(&format!("{name}:{}", project.key))), Some(code::OK));
         ok_with(
             obj! {
@@ -1168,7 +1168,7 @@ impl Daemon {
         )
     }
 
-    pub async fn complete_claim(self: &Rc<Self>, token: &str, cwd: Option<&str>, cols: Option<f64>, rows: Option<f64>, client_id: Option<&str>) -> Result<Value, String> {
+    pub async fn complete_claim(self: &Rc<Self>, token: &str, pasted_command: Option<&str>, cwd: Option<&str>, cols: Option<f64>, rows: Option<f64>, client_id: Option<&str>) -> Result<Value, String> {
         self.claims.borrow_mut().sweep();
         let Some(pending) = self.claims.borrow().get(token) else { return Ok(fail(code::CLAIM_INVALID, "Unknown claim token. Call terminal_claim_prepare again.")) };
         if pending.consumed {
@@ -1180,6 +1180,11 @@ impl Daemon {
         }
         if pending.in_flight {
             return Ok(fail(code::CLAIM_CONSUMED, "This claim token is already being completed."));
+        }
+        // The command a claim starts is spelled out in the line the person pastes,
+        // so a token alone can never start something they did not see.
+        if pending.command.as_deref().filter(|c| !c.is_empty()) != pasted_command.filter(|c| !c.is_empty()) {
+            return Ok(fail(code::CLAIM_INVALID, "The pasted claim line does not match the command this claim was prepared with. Call terminal_claim_prepare again."));
         }
         self.claims.borrow_mut().update(token, |c| c.in_flight = true);
         let effective_client = client_id.filter(|c| !c.is_empty()).map(str::to_string).or(pending.client_id.clone());
@@ -1483,8 +1488,9 @@ pub fn store_search(store: &Store, query: &str, regex: Option<&Regex>, from_seq:
     Ok(hits.into_iter().map(|hit| Value::Object(obj! { "seq" => hit.seq, "ts" => hit.ts, "text" => hit.text })).collect())
 }
 
-/// claimPasteCommand: the installed shim, or the CLI entry under Node.
-pub fn claim_paste_command(token: &str) -> String {
+/// claimPasteCommand: the installed shim, or the CLI entry under Node, with the
+/// command the claimed shell will run spelled out for the person pasting it.
+pub fn claim_paste_command(token: &str, command: Option<&str>) -> String {
     let root = crate::layout::state_root();
     let shim = root.join("bin").join("termbridge");
     let quote = |value: &str| -> String {
@@ -1506,6 +1512,11 @@ pub fn claim_paste_command(token: &str) -> String {
             vec![node, "--import".into(), format!("file://{}", repo.join("node_modules/tsx/dist/loader.mjs").display()), repo.join("apps/cli/main.ts").display().to_string(), "claim".into(), "--token".into(), token.into()]
         }
     };
+    let mut parts = parts;
+    if let Some(command) = command.filter(|c| !c.is_empty()) {
+        parts.push("--command".into());
+        parts.push(command.into());
+    }
     let quoted = parts.iter().map(|p| quote(p)).collect::<Vec<_>>().join(" ");
     match std::env::var("TERMBRIDGE_HOME").ok().filter(|h| !h.is_empty()) {
         Some(home) => format!("TERMBRIDGE_HOME='{}' {quoted}", home.replace('\'', "'\\''")),

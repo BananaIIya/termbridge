@@ -248,7 +248,7 @@ function createServer(): McpServer {
     {
       title: "Prepare nested terminal claim",
       description:
-        "Prepare a one-time paste command that starts a nested managed shell in a terminal the user already has open. Use it when the user runs, or wants to run, an agent CLI in a terminal you cannot see; an agent already running there is not adopted. Earlier scrollback is not imported. macOS cannot read a Codex tab's screen.",
+        "Prepare a one-time paste command that starts a nested managed shell in a terminal the user already has open. Use it when the user runs, or wants to run, an agent CLI in a terminal you cannot see; an agent already running there is not adopted. Earlier scrollback is not imported. macOS cannot read a Codex tab's screen. A command, if given, is spelled out in the paste line and the user must confirm it before it runs; tell them what it does.",
       inputSchema: z.object({
         name: z.string().describe("Name for the new managed terminal, e.g. simulation"),
         project_root: projectRoot,
