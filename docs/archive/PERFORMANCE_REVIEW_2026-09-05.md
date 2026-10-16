@@ -36,7 +36,7 @@
 
 ## PERF-01 — P1：正则搜索同步阻塞 Worker，离线日志搜索还会阻塞 daemon
 
-位置：[逐行匹配](packages/output-store/index.ts:250)、[线程同步等待](packages/protocol/budgeted-regex.ts:25)、[daemon 本地搜索](apps/daemon/sessions.ts:854)。
+位置：[逐行匹配](../../packages/output-store/index.ts:250)、[线程同步等待](../../packages/protocol/budgeted-regex.ts:25)、[daemon 本地搜索](../../apps/daemon/sessions.ts:854)。
 
 目前每一行都 postMessage 给线程，再用 Atomics.wait 等待结果；线程还为每次匹配重新创建 RegExp。单次 100 ms 预算防止灾难性匹配无限运行，但没有消除逐行往返，也没有把整个搜索从主事件循环移走。
 
@@ -56,7 +56,7 @@
 
 ## PERF-02 — P2：历史分页重复扫描，读取量被放大 83 倍
 
-位置：[从分段开头迭代](packages/output-store/index.ts:197)、[每条记录分别读取头部和正文](packages/output-store/index.ts:816)。
+位置：[从分段开头迭代](../../packages/output-store/index.ts:197)、[每条记录分别读取头部和正文](../../packages/output-store/index.ts:816)。
 
 虽然游标包含 seq 和事件内偏移，但磁盘层没有 seq 到文件字节位置的索引。每一页都会重新从分段开头解析，甚至会先分配和读取那些早于请求 seq 的正文，再丢弃它们。
 
@@ -73,7 +73,7 @@
 
 ## PERF-03 — P2：输出队列限制了大小，但没有合并小输出块
 
-位置：[入队](apps/worker/output-pump.ts:25)、[逐项 append](apps/worker/output-pump.ts:74)。
+位置：[入队](../../apps/worker/output-pump.ts:25)、[逐项 append](../../apps/worker/output-pump.ts:74)。
 
 50 ms 计时器只推迟 drain；它不会把排队的小块合并。10,000 个 100 字节输入最终仍调用 append 10,000 次。该验证使用立即生产的合成输入，只证明调用次数，不冒充真实 PTY 吞吐。
 
@@ -91,7 +91,7 @@
 
 ## PERF-04 — P2：高输出期间 inspect 有约 234 ms 的尾延迟
 
-位置：[读取前等待刷盘](apps/worker/main.ts:278)、[等待整个屏幕队列](packages/screen-model/index.ts:116)。
+位置：[读取前等待刷盘](../../apps/worker/main.ts:278)、[等待整个屏幕队列](../../packages/screen-model/index.ts:116)。
 
 空闲 inspect 中位只需 0.51 ms，但 8 MiB 单终端突发和 4×4 MiB 场景分别出现 234.27 / 234.58 ms 的响应。两个场景中 daemon ping 最大仅 7.13 / 4.55 ms，说明主要等待发生在 Worker 的输出/快照路径。
 
@@ -101,7 +101,7 @@
 
 ## PERF-05 — P2（容量规划）：每终端独立 Node Worker 的固定内存开销
 
-位置：[每个终端独立 Worker](apps/daemon/worker-spawn.ts:43)、[每个 Worker 的存储与屏幕模型](apps/worker/main.ts:73)、[xterm 5000 行缓冲](packages/screen-model/index.ts:5)。
+位置：[每个终端独立 Worker](../../apps/daemon/worker-spawn.ts:43)、[每个 Worker 的存储与屏幕模型](../../apps/worker/main.ts:73)、[xterm 5000 行缓冲](../../packages/screen-model/index.ts:5)。
 
 4 个空闲终端加 daemon 的 RSS 合计约 280 MiB，负载后即时约 534 MiB。Worker 的固定 RSS 约 51–54 MiB，shell 约 4 MiB；这属于独立进程及终端模型的容量成本，本轮没有证据认定为泄漏。
 
@@ -109,7 +109,7 @@
 
 ## 低优先级优化机会
 
-- [没有 body subscriber 时仍编码完整 output frame](apps/worker/main.ts:191)。约 8 MiB 输入的编码成本为 3–4.5 ms；可以在订阅者数量为 0 时跳过。收益比搜索和分页小。
+- [没有 body subscriber 时仍编码完整 output frame](../../apps/worker/main.ts:191)。约 8 MiB 输入的编码成本为 3–4.5 ms；可以在订阅者数量为 0 时跳过。收益比搜索和分页小。
 - 每个活跃 Worker 最多约每 500 ms 写一次带 fsync 的快照。组件基准中 52,392 字节快照写 20 次约 82 ms，平均约 4.1 ms/次；不能据此推断电池耗电，但多终端时值得合并或自适应节流。
 - wait 当前每 100 ms 轮询。它有约一个轮询周期的额外发现延迟和重复读取成本；本轮未做大量并发 wait 的压测，不能给出其容量上限。
 

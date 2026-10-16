@@ -17,17 +17,17 @@
 
 ### R01 — 相对项目路径被 daemon 按自身目录解析
 
-位置：[CLI 参数入口](apps/cli/main.ts:157)、[MCP 转发](apps/mcp-server/main.ts:44)、[daemon 默认路径](apps/daemon/ipc.ts:395)。
+位置：[CLI 参数入口](../../apps/cli/main.ts:157)、[MCP 转发](../../apps/mcp-server/main.ts:44)、[daemon 默认路径](../../apps/daemon/ipc.ts:395)。
 
 CLI 把 `--project .`、相对 `--cwd` 原样发送；daemon 再调用 `normalizePath` 时，基准是 daemon 的工作目录。MCP 省略 `project_root` 时也没有补上 MCP 进程的 cwd，最终回退到 daemon 目录或连接中先前指定的项目。daemon 通常在 TermBridge 仓库下启动，因此 README 中常用的 `--project .` 在其他项目内会找不到会话，创建命令也可能在错误目录执行。
 
-复现：在临时项目中通过真实 CLI 查询同名终端，绝对路径返回 `OK`；`--project .` 返回 `NO_MANAGED_TERMINAL`，其 `scope.project_root` 是 `.`。
+复现：在临时项目中通过真实 CLI 查询同名终端，绝对路径返回 `OK`；`--project .` 返回 `NO_MANAGED_TERMINAL`，其 `scope.project_root` 是 `~/Desktop/terminal_bridge`。
 
 建议：CLI/MCP 在自己的进程中把项目和 cwd 转为绝对路径后再发送。MCP 应明确省略参数时采用调用端默认项目还是连接已绑定项目，并保持工具描述一致。增加客户端与 daemon cwd 不同的端到端测试。
 
 ### R02 — 写入失败自动重发可能执行命令两次
 
-位置：[writeLive](apps/daemon/sessions.ts:1337)。
+位置：[writeLive](../../apps/daemon/sessions.ts:1337)。
 
 第一次 `worker.request("send")` 可能已经把命令交给 PTY，只是响应丢失或超时；catch 后重连并再次发送相同文本。Worker 没有操作 ID 去重，因此构建、提交、部署等非幂等命令可能重复执行。
 
@@ -37,7 +37,7 @@ CLI 把 `--project .`、相对 `--cwd` 原样发送；daemon 再调用 `normaliz
 
 ### R03 — 活跃终端的日志完全不受磁盘和时间上限约束
 
-位置：[sweepLogs](apps/daemon/sessions.ts:1117)、[retention](packages/output-store/index.ts:576)。
+位置：[sweepLogs](../../apps/daemon/sessions.ts:1117)、[retention](../../packages/output-store/index.ts:576)。
 
 所有 live generation 的整个目录都放入 `protectDirs`；清理器在按年龄和按总大小清理时均直接跳过这些目录。默认 200 MiB / 两天限制因此无法限制一直运行的服务日志，最终可能写满磁盘。
 
@@ -47,7 +47,7 @@ CLI 把 `--project .`、相对 `--cwd` 原样发送；daemon 再调用 `normaliz
 
 ### R04 — 持久化失败绕过退避，持续立即重试
 
-位置：[flushOutput](apps/worker/main.ts:211)。
+位置：[flushOutput](../../apps/worker/main.ts:211)。
 
 内层写盘失败后把数据放回 `pending`，安排 250–5000 ms 重试；外层发现 `pending` 非空又立即递归调用。持续 ENOSPC/EACCES 会不断写盘、积累异步链，等待 flush 的 inspect/read/search 和正常退出也无法完成。
 
@@ -57,7 +57,7 @@ CLI 把 `--project .`、相对 `--cwd` 原样发送；daemon 再调用 `normaliz
 
 ### R05 — daemon 已停止时，卸载会遗留后台 Worker
 
-位置：[卸载分支](apps/cli/main.ts:61)、[runUninstall](apps/cli/install.ts:454)。
+位置：[卸载分支](../../apps/cli/main.ts:61)、[runUninstall](../../apps/cli/install.ts:454)。
 
 正常 `daemon stop` 明确保留 Worker。但之后执行 uninstall，连接失败被视为“没有东西需要停止”，接着删除入口；`--purge` 还会删除状态目录。代码既没有重启 daemon 回收 Worker，也没有按元数据逐一验证并清理它们，因此后台 shell/任务可能在管理入口消失后继续运行。
 
@@ -69,7 +69,7 @@ CLI 把 `--project .`、相对 `--cwd` 原样发送；daemon 再调用 `normaliz
 
 ### R06 — CLI 的短连接留下写租约，阻塞下一条命令
 
-位置：[连接清理](apps/daemon/ipc.ts:95)、[assertWrite](apps/daemon/sessions.ts:1366)。
+位置：[连接清理](../../apps/daemon/ipc.ts:95)、[assertWrite](../../apps/daemon/sessions.ts:1366)。
 
 每个 CLI 进程获得新的连接 principal，写入后隐式租约保留 15 秒；连接关闭没有释放该 principal 的租约。连续 send、send 后 stop，以及 CLI lease 后再 send 都会相互冲突。
 
@@ -77,7 +77,7 @@ CLI 把 `--project .`、相对 `--cwd` 原样发送；daemon 再调用 `normaliz
 
 ### R07 — CLI 业务失败仍然返回退出码 0
 
-位置：[send 输出分支](apps/cli/main.ts:216)。
+位置：[send 输出分支](../../apps/cli/main.ts:216)。
 
 多数终端命令仅输出 JSON，没有根据 `result.ok` 设置失败退出码。上述 `CONTROL_CONFLICT` 的真实 CLI 退出码就是 0；脚本的 `&&`、CI 或自动化会继续执行后续步骤。
 
@@ -85,7 +85,7 @@ CLI 把 `--project .`、相对 `--cwd` 原样发送；daemon 再调用 `normaliz
 
 ### R08 — 重建 EXITED/LOST 终端绕过数量上限
 
-位置：[createUnlocked](apps/daemon/sessions.ts:1165)。
+位置：[createUnlocked](../../apps/daemon/sessions.ts:1165)。
 
 旧记录直接走 respawn，发生在名额预留之前；但 EXITED/LOST 不计入 `listActive()`，重新启动实际增加了一个活跃进程。
 
@@ -93,7 +93,7 @@ CLI 把 `--project .`、相对 `--cwd` 原样发送；daemon 再调用 `normaliz
 
 ### R09 — wait 不会持续扫描积压日志，已有匹配仍超时
 
-位置：[wait 首次读取](apps/daemon/sessions.ts:766)、[订阅后的补读](apps/daemon/sessions.ts:854)。
+位置：[wait 首次读取](../../apps/daemon/sessions.ts:766)、[订阅后的补读](../../apps/daemon/sessions.ts:854)。
 
 live 路径只读一次 64 KiB，然后订阅并补读一次；忽略 `truncated`，不循环消化后续已有页。若匹配位于后面且终端不再输出，就等到超时。
 
@@ -101,7 +101,7 @@ live 路径只读一次 64 KiB，然后订阅并补读一次；忽略 `truncated
 
 ### R10 — 背压把已经排队的帧记成缺口，attach 会重复显示
 
-位置：[SequencedOutputWriter](packages/protocol/index.ts:246)、[attach 补读](apps/cli/attach.ts:90)。
+位置：[SequencedOutputWriter](../../packages/protocol/index.ts:246)、[attach 补读](../../apps/cli/attach.ts:90)。
 
 每次都先执行 `socket.write`，返回 false 后又把后续帧标成 skipped/gap。false 表示数据已排队但需要等待 drain，并不表示丢弃。客户端随后补读同一批序号，与原排队帧重复。
 
@@ -109,7 +109,7 @@ live 路径只读一次 64 KiB，然后订阅并补读一次；忽略 `truncated
 
 ### R11 — Codex app-server 的 UTF-8 分块会破坏中文
 
-位置：[stdout 数据处理](packages/codex-app-server/client.ts:63)。
+位置：[stdout 数据处理](../../packages/codex-app-server/client.ts:63)。
 
 对每个 Buffer 单独 `.toString("utf8")`，遇到一个汉字跨 data 事件时会插入替代字符。JSON 可能仍有效，因而是静默内容损坏。
 
@@ -117,7 +117,7 @@ live 路径只读一次 64 KiB，然后订阅并补读一次；忽略 `truncated
 
 ### R12 — search 漏掉跨输出事件的文本
 
-位置：[OutputStore.search](packages/output-store/index.ts:202)。
+位置：[OutputStore.search](../../packages/output-store/index.ts:202)。
 
 搜索逐事件匹配；事件按 50 ms / 16 KiB 刷新，未必与文本行边界一致。真实存储复现：先 append `nee` 再 append `dle`，read 得到 `needle`，search 返回空数组。
 
@@ -125,7 +125,7 @@ live 路径只读一次 64 KiB，然后订阅并补读一次；忽略 `truncated
 
 ### R13 — doctor 把其他项目启动命令带进当前项目
 
-位置：[全局 LOST 查询](apps/daemon/doctor.ts:143)、[返回原命令](apps/daemon/doctor.ts:164)。
+位置：[全局 LOST 查询](../../apps/daemon/doctor.ts:143)、[返回原命令](../../apps/daemon/doctor.ts:164)。
 
 主列表按项目过滤，但恢复建议从全局 LOST 列表取第一条 `lastCommand`。当当前项目没有现成 create recovery 时，会把另一个项目的原始启动命令暴露在只读结果中，可能含敏感参数。
 
@@ -133,7 +133,7 @@ live 路径只读一次 64 KiB，然后订阅并补读一次；忽略 `truncated
 
 ### R14 — Windows 原生终端用屏幕文字判断项目归属
 
-位置：[matchesNativeProject](packages/native-console/index.ts:85)。
+位置：[matchesNativeProject](../../packages/native-console/index.ts:85)。
 
 即使 cwd 明确不属于当前项目，也会回退到 screen_text/command 的路径子串匹配。B 屏幕提到 A，就可能被 A 的 list/inspect/read/search 接收；路径前缀相似也会误判。
 
@@ -141,7 +141,7 @@ live 路径只读一次 64 KiB，然后订阅并补读一次；忽略 `truncated
 
 ### R15 — 原生 cwd 未知时读取最近的无关会话
 
-位置：[findTranscriptForNative](packages/session-transcript/index.ts:65)。
+位置：[findTranscriptForNative](../../packages/session-transcript/index.ts:65)。
 
 cwd 缺失时候选池扩大为全部本地 Kimi/Grok 会话，再以屏幕分数和时间选择。即使没有任何文字匹配，也会读取最新的一条；调用函数没有项目参数用于最后核验。
 
@@ -149,7 +149,7 @@ cwd 缺失时候选池扩大为全部本地 Kimi/Grok 会话，再以屏幕分�
 
 ### R16 — 慢磁盘时 pending 无界增长，写入/读取记录大小协议不一致
 
-位置：[queueOutput](apps/worker/main.ts:274)、[记录编码](packages/output-store/index.ts:423)、[读取限制](packages/output-store/index.ts:784)。
+位置：[queueOutput](../../apps/worker/main.ts:274)、[记录编码](../../packages/output-store/index.ts:423)、[读取限制](../../packages/output-store/index.ts:784)。
 
 PTY 输出持续拼接到 pending；1 MiB 检查只在写入失败之后执行，无法约束慢但未失败的写入。整批 pending 作为单一事件写盘，写入端不限制大小，读取端却在超过 32 MiB 时终止当前分段读取。
 
@@ -157,7 +157,7 @@ PTY 输出持续拼接到 pending；1 MiB 检查只在写入失败之后执行�
 
 ### R17 — Windows 登录任务的参数缺少引号
 
-位置：[daemonTaskLaunch](apps/cli/install.ts:46)。
+位置：[daemonTaskLaunch](../../apps/cli/install.ts:46)。
 
 `nodeArgsFor(...).join(" ")` 未按 Windows 命令行规则引用每个参数；仓库路径包含空格时，Task Scheduler 启动 Node 会拆错入口路径。
 
@@ -182,19 +182,19 @@ PTY 输出持续拼接到 pending；1 MiB 检查只在写入失败之后执行�
 
 ## 复现材料
 
-- [真实 CLI/Worker 复现脚本](review-artifacts/2026-09-05/termbridge-review-repro.mjs) · [结果](review-artifacts/2026-09-05/termbridge-review-repro.log)
-- [存储、诊断和故障注入脚本](review-artifacts/2026-09-05/termbridge-review-unit-repro.mjs) · [结果](review-artifacts/2026-09-05/termbridge-review-unit-repro.log)
-- [会话、UTF-8、搜索复现脚本](review-artifacts/2026-09-05/termbridge-review-extra-repro.mjs) · [结果](review-artifacts/2026-09-05/termbridge-review-extra-repro.log)
-- [现有 131 项测试输出](review-artifacts/2026-09-05/termbridge-review-tests.log)
+- [真实 CLI/Worker 复现脚本](../../review-artifacts/2026-09-05/termbridge-review-repro.mjs) · [结果](../../review-artifacts/2026-09-05/termbridge-review-repro.log)
+- [存储、诊断和故障注入脚本](../../review-artifacts/2026-09-05/termbridge-review-unit-repro.mjs) · [结果](../../review-artifacts/2026-09-05/termbridge-review-unit-repro.log)
+- [会话、UTF-8、搜索复现脚本](../../review-artifacts/2026-09-05/termbridge-review-extra-repro.mjs) · [结果](../../review-artifacts/2026-09-05/termbridge-review-extra-repro.log)
+- [现有 131 项测试输出](../../review-artifacts/2026-09-05/termbridge-review-tests.log)
 
 复现材料已复制至项目 review-artifacts/2026-09-05 目录。脚本里的合成状态目录在每次运行时独立创建。
 
 ## 安全扫描产物与运行记录
 
-- [安全报告](review-artifacts/2026-09-05/security-report.md)
-- [结构化发现](review-artifacts/2026-09-05/findings.json)
-- [覆盖与限制](review-artifacts/2026-09-05/coverage.json)
-- [扫描清单](review-artifacts/2026-09-05/scan-manifest.json)
+- [安全报告](../../review-artifacts/2026-09-05/security-report.md)
+- [结构化发现](../../review-artifacts/2026-09-05/findings.json)
+- [覆盖与限制](../../review-artifacts/2026-09-05/coverage.json)
+- [扫描清单](../../review-artifacts/2026-09-05/scan-manifest.json)
 
 扫描器完成并索引了 3 项 medium 安全发现。覆盖保留 partial 标记，主要未验证项是 Windows 实际行为及可选 UI 的浏览器边界。新增审查报告使工作区快照发生变化，扫描器对此给出提示；最终全部安全证据片段已与当前源码逐字核对一致。
 

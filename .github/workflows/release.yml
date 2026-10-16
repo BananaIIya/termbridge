@@ -1,0 +1,205 @@
+# Builds prebuilt macOS packages so users need Node but not Rust.
+#
+# Pushing a tag vX.Y.Z (matching package.json) creates a DRAFT GitHub Release
+# with one tarball per architecture plus SHA256SUMS. A maintainer reviews and
+# publishes the draft by hand. workflow_dispatch builds the same tarballs as
+# workflow artifacts without creating a release.
+#
+# Each tarball unpacks to termbridge-X.Y.Z-darwin-ARCH/ and contains the source
+# tree (the CLI locates its root via package.json + native/Cargo.toml), the
+# compiled JS in dist/, the prebuilt daemon and worker in dist/native/, and the
+# production node_modules (pure JS, no native addons). Users then run
+#   node dist/apps/cli/main.js install
+# See docs/RELEASING.md.
+
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  NODE_VERSION: "24"
+  # Oldest macOS the binaries may load on. Only macOS 26 has been tested.
+  MACOSX_DEPLOYMENT_TARGET: "13.0"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: Typecheck, lint, unit tests
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run lint:native
+      - run: npm run test:native
+      - run: npm test
+
+  native:
+    name: Build termbridged + termbridge-worker (${{ matrix.arch }})
+    runs-on: macos-15 # Apple silicon; x64 is cross-compiled (pure Rust, no C deps)
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: arm64
+            target: aarch64-apple-darwin
+            lipo: arm64
+          - arch: x64
+            target: x86_64-apple-darwin
+            lipo: x86_64
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal --target ${{ matrix.target }} && rustup default stable
+      - name: Build
+        run: cargo build --release --locked --manifest-path native/Cargo.toml --target ${{ matrix.target }}
+      - name: Verify architecture
+        run: |
+          set -euo pipefail
+          out=native/target/${{ matrix.target }}/release
+          for bin in termbridged termbridge-worker; do
+            test "$(lipo -archs "$out/$bin")" = "${{ matrix.lipo }}"
+            codesign --verify --verbose "$out/$bin" || echo "note: $bin has no valid signature (expected for x86_64)"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-${{ matrix.arch }}
+          path: |
+            native/target/${{ matrix.target }}/release/termbridged
+            native/target/${{ matrix.target }}/release/termbridge-worker
+          if-no-files-found: error
+          retention-days: 7
+
+  package:
+    name: Package tarballs
+    needs: [check, native]
+    runs-on: macos-15
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - name: Resolve version
+        id: version
+        run: |
+          set -euo pipefail
+          pkg=$(node -p "require('./package.json').version")
+          # The CLI and (via native/common/build.rs) the Rust binaries report this one.
+          product=$(sed -nE 's/^export const PRODUCT_VERSION = "([^"]+)";/\1/p' packages/protocol/constants.ts)
+          if [ "$product" != "$pkg" ]; then
+            echo "::error::PRODUCT_VERSION $product in packages/protocol/constants.ts does not match package.json $pkg"
+            exit 1
+          fi
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            tag="${GITHUB_REF_NAME#v}"
+            if [ "$tag" != "$pkg" ]; then
+              echo "::error::tag v$tag does not match package.json version $pkg"
+              exit 1
+            fi
+            echo "version=$pkg" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=$pkg-dev.${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+          fi
+      - run: npm ci
+      - run: npm run build:js
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: native-*
+          path: native-artifacts
+      - name: Assemble tarballs
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p stage out
+          for arch in arm64 x64; do
+            name="termbridge-${VERSION}-darwin-${arch}"
+            dir="stage/${name}"
+            mkdir -p "$dir"
+            # Tracked source only: nothing from the runner's working tree leaks in.
+            git archive --format=tar HEAD | tar -x -C "$dir"
+            rsync -a --exclude native/ dist/ "$dir/dist/"
+            mkdir -p "$dir/dist/native"
+            install -m 0755 "native-artifacts/native-${arch}/termbridged" "$dir/dist/native/termbridged"
+            install -m 0755 "native-artifacts/native-${arch}/termbridge-worker" "$dir/dist/native/termbridge-worker"
+            # Production deps are pure JS, so one install serves both arches.
+            (cd "$dir" && npm ci --omit=dev --ignore-scripts --no-audit --no-fund)
+            tar -C stage -czf "out/${name}.tar.gz" "$name"
+          done
+          (cd out && shasum -a 256 *.tar.gz > SHA256SUMS)
+          cat out/SHA256SUMS
+      - name: Smoke test (arm64 package on this runner)
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          tmp=$(mktemp -d)
+          tar -C "$tmp" -xzf "out/termbridge-${VERSION}-darwin-arm64.tar.gz"
+          app="$tmp/termbridge-${VERSION}-darwin-arm64"
+          "$app/dist/native/termbridged" --version
+          node "$app/dist/apps/cli/main.js" --version
+          node "$app/dist/apps/cli/main.js" --help > /dev/null
+          lipo -archs "$app/dist/native/termbridge-worker"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ steps.version.outputs.version }}
+          path: out/*
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: Draft GitHub Release
+    if: github.ref_type == 'tag'
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-${{ needs.package.outputs.version }}
+          path: out
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          cat > notes.md <<EOF
+          Prebuilt TermBridge for macOS. Requires Node.js 22.13+; Rust is not needed.
+
+          Install (Apple silicon shown; use darwin-x64 on Intel):
+
+              curl -fsSLO https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/termbridge-${TAG#v}-darwin-arm64.tar.gz
+              tar -xzf termbridge-${TAG#v}-darwin-arm64.tar.gz
+              cd termbridge-${TAG#v}-darwin-arm64
+              node dist/apps/cli/main.js install
+
+          Keep the extracted folder where it is; the installed launchers point into it.
+          Check downloads against SHA256SUMS. Binaries are ad-hoc signed and not notarized;
+          if you downloaded with a browser, run: xattr -dr com.apple.quarantine <folder>
+          EOF
+          gh release create "$TAG" out/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --draft \
+            --title "TermBridge $TAG" \
+            --notes-file notes.md
