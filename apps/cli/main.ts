@@ -86,6 +86,15 @@ async function main(): Promise<void> {
     process.stdout.write(`${JSON.stringify({ ok: true, ...result }, null, 2)}\n`);
     return;
   }
+  if (cmd === "diagnostics" && sub === "verbose") {
+    // A file under the state root; the daemon and MCP servers notice within 2 s.
+    const { diagnosticsVerbose, setDiagnosticsVerbose, verboseMarkerPath } = await import("../../packages/diagnostics/index.js");
+    const choice = process.argv[process.argv.indexOf("verbose") + 1];
+    if (choice === "on" || choice === "off") setDiagnosticsVerbose(choice === "on");
+    else if (choice !== undefined && !choice.startsWith("--")) throw new Error("diagnostics verbose takes on or off");
+    printResult({ ok: true, verbose: diagnosticsVerbose(), marker: verboseMarkerPath(), env_override: process.env.TERMBRIDGE_DIAGNOSTICS ?? null });
+    return;
+  }
   if (cmd === "diagnostics" && sub === "log") {
     // Reading the record must never start a daemon; it is a file on disk.
     const { readDiagnostics, summarizeDiagnostics, diagnosticsPath } = await import("../../packages/diagnostics/index.js");
@@ -433,6 +442,7 @@ Usage:
   termbridge daemon stop
   termbridge doctor [--project PATH] [--json]
   termbridge diagnostics log [--summary] [--kind KIND] [--limit N]
+  termbridge diagnostics verbose [on|off]   record every request and MCP call (method, code, ms)
   termbridge list [--project PATH] [--all] [--json]
   termbridge prune [--project PATH] [--all] [--keep-logs]
   termbridge create --name NAME [--project PATH] [--command CMD] [--keep-awake|--no-keep-awake]

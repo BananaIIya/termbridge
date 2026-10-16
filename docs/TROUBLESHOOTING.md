@@ -52,9 +52,11 @@ termbridge daemon start
 
 ## 持续诊断记录
 
-间歇性故障靠一次复现抓不到，`~/Library/Application Support/TermBridge/diagnostics.jsonl` 因此长期累积事件，每行一条 JSON。文件上限 1 MiB，轮转一代（`diagnostics.jsonl.1`），两份合计不超过 2 MiB。记录只含状态：pid、进程组、计数、标志和固定词表的错误分类，不含命令文本、程序输出或错误原文——原文仍在 daemon/Worker 日志里。
+间歇性故障靠一次复现抓不到，`~/Library/Application Support/TermBridge/diagnostics.jsonl` 因此长期累积事件，每行一条 JSON。单个文件 4 MiB 时轮转，保留三代（`diagnostics.jsonl.1` 最新到 `.3` 最旧），合计不超过 16 MiB。记录只含状态：pid、进程组、计数、标志和固定词表的错误分类，不含命令文本、程序输出或错误原文——原文仍在 daemon/Worker 日志里。
 
 - `termbridge diagnostics log --summary` 看累计计数，`--kind KIND --limit N` 看具体记录。读取只读磁盘文件，不会启动 daemon。
+- `termbridge diagnostics verbose on` 打开详细模式（`off` 关闭，不带参数查看状态）：daemon 每个 IPC 请求、每次 MCP 工具调用都记一条 `ipc_request` / `mcp_call`，只有方法名、结果码和耗时（`ms`），没有参数和文本。开关是状态目录下的 `diagnostics-verbose` 文件，daemon 和 MCP server 2 秒内生效，不用重启；`TERMBRIDGE_DIAGNOSTICS=verbose` 也能打开。排查问题或试用新版本时打开，平时关掉。
+- 不开详细模式也会记录：非例行的失败请求和超过 2 秒的请求（`ipc_request`，同一方法和结果码 10 秒内只记一条；`NO_OUTPUT_YET`、`WAIT_TIMEOUT`、`NO_MANAGED_TERMINAL` 算例行）、被拒的连接或请求（`ipc_rejected`：parse、invalid_request、auth、in_flight）、MCP 调用失败（`mcp_call`）、客户端超时或断连（`ipc_client`）、状态页访问（`ui_access`）、Worker 启动成功与失败（`worker_spawn`：`started` 带耗时，`spawn_failed` / `failed` 带错误分类）、daemon 停止原因（`daemon_stop`）。daemon 内部错误的原文写进 `daemon.log`，不进 `diagnostics.jsonl`。
 - `soft_stop`：一次软停的结果。`interrupted` 作业被中断且 shell 已收回 tty；`no_foreground_group` 作业已死、Darwin `tpgid=100000`（无前台组），不是作业仍占着；`job_survived` 作业仍占前台（要找的故障）；`shell_idle` 当时无作业；`shell_gone` 观察窗口内 shell 退出。`deferred` 表示是否走了前台交接的延迟中断，`signalled` 表示是否真的有 SIGINT 送达某个作业组，`run` 给出被跟踪命令在软停前后的状态。
 - `worker_exit`：Worker 结束时的退出码、信号、终止原因，以及是否向 daemon 通报（未通报即 daemon 记 LOST）。
 - `worker_lost`：daemon 收殓一个消失的 Worker。`exited_late` 表示找到了尚未读取的 `exit.json`，`lost` 表示没有。

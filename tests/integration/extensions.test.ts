@@ -326,3 +326,21 @@ test("an unreviewed or edited .termbridge.json never starts, and the refusal nam
   await sleep(300);
   assert.equal(fs.existsSync(marker), false); assert.equal((await h.active()).length, 0);
 });
+
+test("verbose diagnostics record each daemon request's method, code and time, never its parameters", async () => {
+  const { setDiagnosticsVerbose, readDiagnostics } = await import("../../packages/diagnostics/index.js");
+  const h = await setup(), since = Date.now(), secret = "VERBOSE_PARAMETER_FIXTURE";
+  setDiagnosticsVerbose(true);
+  try {
+    await sleep(2100); // the daemon re-checks the marker every 2 s
+    assert.equal((await h.call("tasks.plan", { group: secret })).ok, false);
+    await h.call("terminal.list");
+    await sleep(100);
+    const rows = readDiagnostics({ kind: "ipc_request" }).filter(row => row.at >= since);
+    assert.ok(rows.some(row => row.method === "tasks.plan" && row.ok === false && typeof row.ms === "number"), JSON.stringify(rows));
+    assert.ok(rows.some(row => row.method === "terminal.list"), JSON.stringify(rows));
+    assert.doesNotMatch(JSON.stringify(rows), new RegExp(secret));
+  } finally {
+    setDiagnosticsVerbose(false);
+  }
+});

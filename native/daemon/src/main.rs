@@ -308,6 +308,7 @@ async fn run() -> Result<(), String> {
         request = request_rx.recv() => request.unwrap_or(("rpc".into(), false)),
     };
     log(&format!("shutdown {reason}{}", if kill_workers { " kill_workers" } else { "" }));
+    diag::record("daemon_stop", json!({ "reason": reason, "kill_workers": kill_workers }));
     sweeper.abort();
     daemon.disposing.set(true);
     daemon.flush_seq_updates();

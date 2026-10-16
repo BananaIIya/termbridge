@@ -14,8 +14,8 @@ import { stateRoot } from "../state-paths/index.js";
  *
  * - It never fails a caller. Every entry point swallows its own errors; losing a
  *   diagnostic is always better than breaking the operation being diagnosed.
- * - It is bounded. One rotation at MAX_BYTES, one generation kept, so the pair
- *   can never exceed twice that.
+ * - It is bounded. Rotation at MAX_BYTES keeps GENERATIONS older files, so the
+ *   set never exceeds (GENERATIONS + 1) * MAX_BYTES (16 MB).
  * - It records state, never terminal content. Pids, process groups, counts and
  *   flags only. Command text and program output belong to the user and stay in
  *   the terminal's own log, which retention already governs.
@@ -25,7 +25,10 @@ export type DiagnosticRecord = {
   kind: string;
 } & Record<string, unknown>;
 
-const MAX_BYTES = 1024 * 1024;
+// Same bounds and marker as native/common/src/diag.rs.
+const MAX_BYTES = 4 * 1024 * 1024;
+const GENERATIONS = 3;
+export const VERBOSE_MARKER = "diagnostics-verbose";
 
 /** An off switch that needs no rebuild, for a user who wants nothing recorded
  *  and for A/B runs that have to rule the recorder out as a cause. */
@@ -42,16 +45,58 @@ export function diagnosticsPath(): string {
 function rotate(file: string): void {
   try {
     if (!fs.existsSync(file) || fs.statSync(file).size < MAX_BYTES) return;
-    const rotated = `${file}.1`;
-    try {
-      fs.rmSync(rotated, { force: true });
-    } catch {
-      // ignore
+    fs.rmSync(`${file}.${GENERATIONS}`, { force: true });
+    for (let n = GENERATIONS - 1; n >= 1; n -= 1) {
+      try { fs.renameSync(`${file}.${n}`, `${file}.${n + 1}`); } catch { /* missing generation */ }
     }
-    fs.renameSync(file, rotated);
+    fs.renameSync(file, `${file}.1`);
   } catch {
     // ignore
   }
+}
+
+export function verboseMarkerPath(): string {
+  return path.join(stateRoot(), VERBOSE_MARKER);
+}
+
+let verboseCache: { at: number; value: boolean } | null = null;
+
+/**
+ * Verbose adds one record per call (method, result code, duration; never
+ * parameters or text). On with TERMBRIDGE_DIAGNOSTICS=verbose, or while the
+ * marker file exists (`termbridge diagnostics verbose on`); re-checked every 2 s.
+ */
+export function diagnosticsVerbose(now = Date.now()): boolean {
+  if (!diagnosticsEnabled()) return false;
+  if (process.env.TERMBRIDGE_DIAGNOSTICS === "verbose") return true;
+  if (verboseCache && now - verboseCache.at < 2000) return verboseCache.value;
+  let value = false;
+  try { value = fs.existsSync(verboseMarkerPath()); } catch { /* treat as off */ }
+  verboseCache = { at: now, value };
+  return value;
+}
+
+export function setDiagnosticsVerbose(on: boolean): void {
+  if (on) {
+    ensureStateDirs();
+    fs.writeFileSync(verboseMarkerPath(), "", { mode: 0o600 });
+  } else {
+    fs.rmSync(verboseMarkerPath(), { force: true });
+  }
+  verboseCache = null;
+}
+
+/** Results a client sees all the time; recorded only in verbose mode. */
+const ROUTINE_CODES = new Set(["NO_OUTPUT_YET", "WAIT_TIMEOUT", "NO_MANAGED_TERMINAL"]);
+
+/**
+ * One call's outcome: every call when verbose, otherwise only failures that are
+ * not routine, throttled per method and code. Never parameters or text.
+ */
+export function recordCall(kind: string, method: string, ok: boolean, code: string, ms: number): void {
+  const data = { method, ok, code, ms };
+  if (diagnosticsVerbose()) recordDiagnostic(kind, data);
+  else if (!ok && !ROUTINE_CODES.has(code)) recordThrottled(`${kind}:${method}:${code}`, 10_000, kind, data);
 }
 
 /** Best effort by design: a diagnostic must never break what it observes. */
@@ -124,7 +169,8 @@ export function classifyError(error: unknown): string {
 /** Newest last, oldest first, across the rotated generation too. */
 export function readDiagnostics(options: { limit?: number; kind?: string } = {}): DiagnosticRecord[] {
   const rows: DiagnosticRecord[] = [];
-  for (const file of [`${diagnosticsPath()}.1`, diagnosticsPath()]) {
+  const files = [...Array.from({ length: GENERATIONS }, (_, index) => `${diagnosticsPath()}.${GENERATIONS - index}`), diagnosticsPath()];
+  for (const file of files) {
     let raw: string;
     try {
       raw = fs.readFileSync(file, "utf8");

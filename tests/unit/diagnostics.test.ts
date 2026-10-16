@@ -31,18 +31,19 @@ test("records are appended in order and can be filtered by kind", () => {
 
 test("the file is bounded and the rotated generation is still readable", () => {
   reset();
-  // Comfortably past the 1 MiB cap so rotation has to happen.
-  for (let i = 0; i < 9000; i += 1) recordDiagnostic("filler", { i, pad: "x".repeat(160) });
+  recordDiagnostic("first", {});
+  // Past the 4 MiB cap so the next record has to rotate.
+  fs.appendFileSync(diagnosticsPath(), `${JSON.stringify({ at: 0, kind: "filler", pad: "x".repeat(4 * 1024 * 1024) })}\n`);
   recordDiagnostic("marker", { last: true });
 
   const live = fs.statSync(diagnosticsPath()).size;
-  assert.ok(live < 1024 * 1024, `live file should stay under the cap, was ${live}`);
-  assert.ok(fs.existsSync(`${diagnosticsPath()}.1`), "one rotated generation is kept");
-  assert.equal(fs.existsSync(`${diagnosticsPath()}.2`), false, "only one generation is kept");
+  assert.ok(live < 4 * 1024 * 1024, `live file should stay under the cap, was ${live}`);
+  assert.ok(fs.existsSync(`${diagnosticsPath()}.1`), "the full file became the first rotated generation");
+  assert.equal(fs.existsSync(`${diagnosticsPath()}.2`), false, "one rotation makes one generation");
 
   const rows = readDiagnostics();
   assert.equal(rows.at(-1)?.kind, "marker", "the newest record survives rotation");
-  assert.ok(rows.length > 1, "the rotated generation is read back too");
+  assert.equal(rows[0]?.kind, "first", "the rotated generation is read back too, oldest first");
 });
 
 test("a torn final line does not lose the records before it", () => {

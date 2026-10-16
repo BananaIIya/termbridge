@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 use serde_json::{Map, Value};
@@ -14,10 +14,41 @@ use serde_json::{Map, Value};
 use crate::paths::{ensure_parent_dir, mkdir_p_mode, try_state_root};
 use crate::util::{mono_ms, now_ms};
 
-const MAX_BYTES: u64 = 1024 * 1024;
+/// Rotate at MAX_BYTES and keep GENERATIONS older files (`.1` newest): at most
+/// 16 MB in all. packages/diagnostics/index.ts rotates and reads the same way.
+const MAX_BYTES: u64 = 4 * 1024 * 1024;
+const GENERATIONS: u32 = 3;
+
+/// Name of the file under the state root whose presence turns on verbose
+/// recording (`termbridge diagnostics verbose on`).
+pub const VERBOSE_MARKER: &str = "diagnostics-verbose";
 
 pub fn enabled() -> bool {
     std::env::var("TERMBRIDGE_DIAGNOSTICS").map(|v| v != "off").unwrap_or(true)
+}
+
+static VERBOSE: Mutex<Option<(u64, bool)>> = Mutex::new(None);
+
+/// Verbose adds one record per request (method, result code, duration; never
+/// parameters or text). On with TERMBRIDGE_DIAGNOSTICS=verbose, or while the
+/// marker file exists; the marker is re-checked at most every 2 s.
+pub fn verbose() -> bool {
+    if !enabled() {
+        return false;
+    }
+    if std::env::var("TERMBRIDGE_DIAGNOSTICS").is_ok_and(|v| v == "verbose") {
+        return true;
+    }
+    let now = mono_ms();
+    let mut guard = VERBOSE.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some((checked_at, value)) = *guard {
+        if now.saturating_sub(checked_at) < 2000 {
+            return value;
+        }
+    }
+    let value = try_state_root().is_some_and(|root| root.join(VERBOSE_MARKER).exists());
+    *guard = Some((now, value));
+    value
 }
 
 static FILE: OnceLock<PathBuf> = OnceLock::new();
@@ -28,14 +59,21 @@ pub fn init(file: PathBuf) {
     let _ = FILE.set(file);
 }
 
+fn generation(file: &Path, n: u32) -> PathBuf {
+    let mut name = file.as_os_str().to_os_string();
+    name.push(format!(".{n}"));
+    PathBuf::from(name)
+}
+
 fn rotate(file: &PathBuf) {
     if fs::metadata(file).map(|m| m.len() < MAX_BYTES).unwrap_or(true) {
         return;
     }
-    let mut rotated = file.as_os_str().to_os_string();
-    rotated.push(".1");
-    let _ = fs::remove_file(&rotated);
-    let _ = fs::rename(file, &rotated);
+    let _ = fs::remove_file(generation(file, GENERATIONS));
+    for n in (1..GENERATIONS).rev() {
+        let _ = fs::rename(generation(file, n), generation(file, n + 1));
+    }
+    let _ = fs::rename(file, generation(file, 1));
 }
 
 pub fn record(kind: &str, data: Value) {

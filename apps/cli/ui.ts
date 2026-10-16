@@ -4,6 +4,7 @@ import { randomBytes, timingSafeEqual } from "node:crypto";
 import { DaemonClient } from "../../packages/ipc-client/index.js";
 import { PRODUCT_VERSION } from "../../packages/protocol/index.js";
 import { statusPage } from "./ui-page.js";
+import { recordDiagnostic, recordThrottled } from "../../packages/diagnostics/index.js";
 
 export async function runUi(port: number, project = process.cwd()): Promise<void> {
   const client = new DaemonClient();
@@ -19,20 +20,24 @@ export async function runUi(port: number, project = process.cwd()): Promise<void
   async function handle(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
     const remote = req.socket.remoteAddress || "";
     if (remote !== "127.0.0.1" && remote !== "::1" && remote !== "::ffff:127.0.0.1") {
+      recordThrottled("ui_access:remote", 5000, "ui_access", { outcome: "denied_remote" });
       res.writeHead(403, { "content-type": "text/plain; charset=utf-8" });
       res.end("localhost only");
       return;
     }
     if (!isLocalUiRequest(req.headers, port)) {
+      recordThrottled("ui_access:host", 5000, "ui_access", { outcome: "denied_host_or_origin" });
       res.writeHead(403); res.end("invalid host or origin"); return;
     }
     const access = uiAccess(req, key, port);
     if (access === "deny") {
+      recordThrottled("ui_access:key", 5000, "ui_access", { outcome: "denied_no_key" });
       res.writeHead(401, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" });
       res.end("Open the link that `termbridge ui` printed.");
       return;
     }
     if (access === "grant") {
+      recordDiagnostic("ui_access", { outcome: "granted" });
       // Trade the key in the URL for a cookie and drop it from the address bar.
       res.writeHead(303, { "set-cookie": `${uiCookieName(port)}=${key}; HttpOnly; SameSite=Strict; Path=/`, location: "/", "cache-control": "no-store" });
       res.end();
@@ -56,6 +61,7 @@ export async function runUi(port: number, project = process.cwd()): Promise<void
         res.writeHead(200, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
         res.end(JSON.stringify(status));
       } catch (error) {
+        recordThrottled(`ui_access:proxy:${url}`, 5000, "ui_access", { outcome: "proxy_failed", route: url });
         res.writeHead(502, { "content-type": "application/json; charset=utf-8" });
         res.end(JSON.stringify({ ok: false, message: error instanceof Error ? error.message : String(error) }));
       }

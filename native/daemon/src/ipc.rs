@@ -9,6 +9,7 @@ use std::path::Path;
 use std::rc::Rc;
 
 use serde_json::{json, Value};
+use termbridge_common::diag;
 use termbridge_common::protocol::{encode_frame, FrameParser};
 use tokio::io::AsyncReadExt;
 use tokio::net::unix::OwnedWriteHalf;
@@ -379,6 +380,7 @@ impl Daemon {
                     }
                 }
                 Err(error) => {
+                    diag::record_throttled("ipc_rejected:parse", 5000, "ipc_rejected", json!({ "stage": "parse" }));
                     writer.write(error_response(&Value::Null, RPC_PARSE, &error, None));
                     writer.end();
                     let _ = writer_task.await;
@@ -422,6 +424,7 @@ impl Daemon {
         };
         let valid = message.is_object() && message.get("jsonrpc").and_then(Value::as_str) == Some("2.0") && method.is_some();
         let Some(method) = method.filter(|_| valid) else {
+            diag::record_throttled("ipc_rejected:invalid_request", 5000, "ipc_rejected", json!({ "stage": "invalid_request" }));
             conn.writer.write(error_response(&Value::Null, RPC_INVALID_REQUEST, "Invalid JSON-RPC request", None));
             return;
         };
@@ -431,6 +434,7 @@ impl Daemon {
         };
         let authed = message.get("auth").and_then(Value::as_str).is_some_and(|auth| termbridge_common::paths::tokens_equal(auth, &crate::daemon::auth_token()));
         if !authed {
+            diag::record_throttled(&format!("ipc_rejected:auth:{method}"), 5000, "ipc_rejected", json!({ "stage": "auth", "method": method }));
             self.audit_denied(&conn.client_id, &method, &params, code::AUTH_FAILED);
             if let Some(id) = &id {
                 conn.writer.write(error_response(id, RPC_AUTH, "Authentication failed", Some(code::AUTH_FAILED)));
@@ -439,12 +443,14 @@ impl Daemon {
         }
         let is_notification = id.is_none();
         if conn.inflight.get() + 1 > MAX_INFLIGHT {
+            diag::record_throttled("ipc_rejected:in_flight", 5000, "ipc_rejected", json!({ "stage": "in_flight", "method": method }));
             if let Some(id) = &id {
                 conn.writer.write(error_response(id, RPC_INTERNAL, "too many in-flight requests", Some(code::RESOURCE_EXHAUSTED)));
             }
             return;
         }
         conn.inflight.set(conn.inflight.get() + 1);
+        let started = std::time::Instant::now();
         let serialized = method == "terminal.attach" || method == "terminal.detach";
         let outcome = if serialized {
             let _guard = conn.attach_lock.lock().await;
@@ -452,6 +458,15 @@ impl Daemon {
         } else {
             self.dispatch_checked(&conn, &method, &params, is_notification).await
         };
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        match &outcome {
+            Ok(result) => record_request(&method, result.get("ok") != Some(&Value::Bool(false)), code_of(result), elapsed_ms),
+            Err((rpc_code, error)) => {
+                // The text may hold paths: daemon.log only, never diagnostics.jsonl.
+                crate::log(&format!("ipc {method} failed (rpc {rpc_code}): {error}"));
+                record_request(&method, false, "DAEMON_INTERNAL_ERROR", elapsed_ms);
+            }
+        }
         match outcome {
             Ok(result) => {
                 if result.get("ok") == Some(&Value::Bool(false)) {
@@ -744,5 +759,24 @@ impl Daemon {
             "ipc_listening" => listening,
             "config" => self.config().daemon_json()
         })
+    }
+}
+
+/// Results a client sees all the time; not worth a record outside verbose mode.
+const ROUTINE_CODES: [&str; 3] = [code::NO_OUTPUT_YET, code::WAIT_TIMEOUT, code::NO_MANAGED_TERMINAL];
+/// Methods that block on purpose (long polls, interactive attach).
+const WAITING_METHODS: [&str; 6] = ["terminal.wait", "terminal.wait_run", "terminal.events", "terminal.attach", "tasks.stop", "daemon.shutdown"];
+const SLOW_MS: u64 = 2000;
+
+/// One record per request in verbose mode; otherwise only failures that are
+/// not routine and requests that took unusually long, throttled per method
+/// and code. Method, outcome code and duration only: never parameters.
+fn record_request(method: &str, ok: bool, result_code: &str, elapsed_ms: u64) {
+    let slow = elapsed_ms >= SLOW_MS && !WAITING_METHODS.contains(&method);
+    let data = json!({ "method": method, "ok": ok, "code": result_code, "ms": elapsed_ms, "slow": slow });
+    if diag::verbose() {
+        diag::record("ipc_request", data);
+    } else if slow || (!ok && !ROUTINE_CODES.contains(&result_code)) {
+        diag::record_throttled(&format!("ipc_request:{method}:{result_code}:{slow}"), 10_000, "ipc_request", data);
     }
 }

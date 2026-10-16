@@ -107,10 +107,21 @@ impl Daemon {
     pub async fn start_worker(self: &Rc<Self>, input: SpawnInput) -> Result<StartOutcome, String> {
         self.spawning.borrow_mut().insert(input.id.clone());
         let config = self.config();
+        let started_at = std::time::Instant::now();
         let outcome = async {
-            let spawned = spawn::spawn_worker(&input, &config)?;
+            let spawned = match spawn::spawn_worker(&input, &config) {
+                Ok(spawned) => spawned,
+                Err(error) => {
+                    crate::log(&format!("worker spawn failed for {}: {error}", input.id));
+                    diag::record("worker_spawn", json!({ "id": input.id, "generation": input.generation, "outcome": "spawn_failed", "reason": classify_error(&error) }));
+                    return Err(error);
+                }
+            };
             match spawn::wait_for_worker(&input.id, 20_000, input.generation, &spawned).await {
-                Ok(meta) => Ok(StartOutcome::Started(meta)),
+                Ok(meta) => {
+                    diag::record("worker_spawn", json!({ "id": input.id, "generation": input.generation, "outcome": "started", "ms": started_at.elapsed().as_millis() as u64 }));
+                    Ok(StartOutcome::Started(meta))
+                }
                 Err(error) => {
                     let _ = self.shutdown_worker(&input.id, None).await;
                     let started = disk::read_worker_meta(&input.id).and_then(|m| m.started_at).map(|s| s as i64);

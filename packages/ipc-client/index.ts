@@ -21,6 +21,7 @@ import { execFileHidden } from "../platform/index.js";
 import { daemonLaunch, repoRootFromHere } from "../entrypoints/index.js";
 import { launchAgentLabel, launchAgentPlistPath, pipeNameForUser, stateRoot } from "../state-paths/index.js";
 import { processExists, startDetachedProcess } from "../process-control/index.js";
+import { recordThrottled } from "../diagnostics/index.js";
 import { readOrCreateToken } from "../auth/index.js";
 import { readPidFile } from "../fs-safe/index.js";
 
@@ -124,6 +125,7 @@ export class IpcSession {
         if (settled) return;
         settled = true;
         socket.destroy();
+        recordThrottled("ipc_client:connect_timeout", 5000, "ipc_client", { outcome: "connect_timeout", timeout_ms: timeoutMs });
         reject(new Error("IPC connect timeout"));
       }, timeoutMs);
       socket.once("connect", () => {
@@ -181,6 +183,7 @@ export class IpcSession {
         }
         for (const [id, pending] of this.pending) {
           if (pending.socket !== socket) continue;
+          recordThrottled("ipc_client:closed", 5000, "ipc_client", { outcome: "closed_with_pending" });
           pending.reject(new Error("IPC closed"));
           this.pending.delete(id);
         }
@@ -237,6 +240,7 @@ export class IpcSession {
         const entry = { socket, resolve, reject: (error: Error) => { clearTimeout(timer); reject(error); } };
         const timer = setTimeout(() => {
           if (this.pending.get(id) === entry) this.pending.delete(id);
+          recordThrottled(`ipc_client:timeout:${method}`, 5000, "ipc_client", { method, outcome: "timeout", timeout_ms: timeoutMs });
           reject(new Error("IPC timeout"));
         }, timeoutMs);
         entry.resolve = (value) => {

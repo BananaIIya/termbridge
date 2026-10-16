@@ -20,6 +20,7 @@ import {
 } from "../../packages/protocol/index.js";
 import { encodeToolResult } from "./result.js";
 import { registerExtensionTools } from "./extensions.js";
+import { classifyError, recordCall } from "../../packages/diagnostics/index.js";
 
 assertInstructionsBudget();
 
@@ -51,11 +52,14 @@ function createServer(): McpServer {
   }
 
   async function call(method: string, params: Record<string, unknown>, timeoutMs?: number) {
+    const started = Date.now();
     try {
       await ensureReady();
       const result = await session.request(method, resolveClientPaths(params), timeoutMs);
+      recordCall("mcp_call", method, result.ok !== false, String((result as { code?: unknown }).code ?? "OK"), Date.now() - started);
       return encodeToolResult(result, { slimInspect: method === "terminal.inspect" });
     } catch (error) {
+      recordCall("mcp_call", method, false, classifyError(error), Date.now() - started);
       ready = null;
       try { session.close(); } catch { /* ignore */ }
       throw error;
