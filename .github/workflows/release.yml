@@ -37,14 +37,16 @@ jobs:
     name: Typecheck, lint, unit tests
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: npm
       - name: Install Rust
         run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
-      - run: npm ci
+      # No dependency install scripts: they would run in the job that builds
+      # and checksums the release.
+      - run: npm ci --ignore-scripts
       - run: npm run typecheck
       - run: npm run lint:native
       - run: npm run test:native
@@ -66,7 +68,7 @@ jobs:
             target: x86_64-apple-darwin
             lipo: x86_64
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Install Rust
         run: rustup toolchain install stable --profile minimal --target ${{ matrix.target }} && rustup default stable
       - name: Build
@@ -79,7 +81,7 @@ jobs:
             test "$(lipo -archs "$out/$bin")" = "${{ matrix.lipo }}"
             codesign --verify --verbose "$out/$bin" || echo "note: $bin has no valid signature (expected for x86_64)"
           done
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: native-${{ matrix.arch }}
           path: |
@@ -92,11 +94,15 @@ jobs:
     name: Package tarballs
     needs: [check, native]
     runs-on: macos-15
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: npm
@@ -114,9 +120,11 @@ jobs:
             pkg=$(node scripts/check-version.mjs)
             echo "version=$pkg-dev.${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
           fi
-      - run: npm ci
+      # No dependency install scripts: they would run in the job that builds
+      # and checksums the release.
+      - run: npm ci --ignore-scripts
       - run: npm run build:js
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: native-*
           path: native-artifacts
@@ -142,6 +150,14 @@ jobs:
           done
           (cd out && shasum -a 256 *.tar.gz > SHA256SUMS)
           cat out/SHA256SUMS
+      # SHA256SUMS sits next to the tarballs it covers, so it only proves an
+      # intact download. The attestation proves this workflow built them:
+      #   gh attestation verify termbridge-X.Y.Z-darwin-arm64.tar.gz -R OWNER/REPO
+      - name: Attest build provenance
+        if: ${{ !github.event.repository.private }}
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: out/*.tar.gz
       - name: Smoke test (arm64 package on this runner)
         env:
           VERSION: ${{ steps.version.outputs.version }}
@@ -154,7 +170,7 @@ jobs:
           node "$app/dist/apps/cli/main.js" --version
           node "$app/dist/apps/cli/main.js" --help > /dev/null
           lipo -archs "$app/dist/native/termbridge-worker"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: release-${{ steps.version.outputs.version }}
           path: out/*
@@ -169,7 +185,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: release-${{ needs.package.outputs.version }}
           path: out
@@ -185,6 +201,7 @@ jobs:
           Install (Apple silicon shown; use darwin-x64 on Intel):
 
               curl -fsSLO https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/termbridge-${TAG#v}-darwin-arm64.tar.gz
+              gh attestation verify termbridge-${TAG#v}-darwin-arm64.tar.gz -R ${GITHUB_REPOSITORY}
               tar -xzf termbridge-${TAG#v}-darwin-arm64.tar.gz
               cd termbridge-${TAG#v}-darwin-arm64
               node dist/apps/cli/main.js install

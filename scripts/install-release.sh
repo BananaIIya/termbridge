@@ -3,7 +3,10 @@
 # released yet, so this script has not been run end to end against a real
 # release. See docs/RELEASING.md.
 #
-#   curl -fsSL https://raw.githubusercontent.com/BananaIIya/codex_terminal/main/scripts/install-release.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/BananaIIya/codex_terminal/vX.Y.Z/scripts/install-release.sh | sh
+#
+# Fetch the script from a release tag, not main, so what you run is the
+# reviewed version for that release.
 #
 # Environment:
 #   TERMBRIDGE_VERSION   release to install, e.g. 0.1.0 (default: latest)
@@ -83,6 +86,17 @@ expected=$(awk -v f="$NAME.tar.gz" '$2 == f || $2 == "*" f { print $1 }' "$TMP/S
 [ -n "$expected" ] || die "$NAME.tar.gz is not listed in SHA256SUMS"
 actual=$(shasum -a 256 "$TMP/$NAME.tar.gz" | awk '{ print $1 }')
 [ "$expected" = "$actual" ] || die "checksum mismatch for $NAME.tar.gz"
+
+# SHA256SUMS ships in the same release as the tarball, so it only proves an
+# intact download. With an authenticated GitHub CLI, also check that the
+# release workflow built this tarball.
+if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
+  gh attestation verify "$TMP/$NAME.tar.gz" -R "$REPO" >/dev/null \
+    || die "build provenance check failed for $NAME.tar.gz"
+  printf 'Verified build provenance\n'
+else
+  printf 'Note: install and sign in to the GitHub CLI (gh) to also verify build provenance.\n'
+fi
 
 mkdir -p "$APP_DIR"
 : > "$APP_DIR/$MARKER"

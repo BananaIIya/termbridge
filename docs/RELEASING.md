@@ -59,9 +59,13 @@ node dist/apps/cli/main.js install
   keeps the current and previous version. One line for users:
 
   ```sh
-  curl -fsSL https://raw.githubusercontent.com/BananaIIya/codex_terminal/main/scripts/install-release.sh | sh
+  curl -fsSL https://raw.githubusercontent.com/BananaIIya/codex_terminal/v0.1.0/scripts/install-release.sh | sh
   ```
 
+  Point the one-liner at a release tag, never `main`, so a later push cannot
+  change what new installs run. With a signed-in `gh`, the script also runs
+  `gh attestation verify` on the tarball; `SHA256SUMS` alone only proves an
+  intact download, since it ships in the same release.
   The installer unpacks under the state directory, not `~/Downloads` or
   `~/Desktop`. Those folders are TCC-protected and the launchers point into the
   unpacked folder. `curl` doesn't set `com.apple.quarantine`, so Gatekeeper
