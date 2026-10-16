@@ -1,214 +1,274 @@
 # TermBridge
 
+**让 Codex 看到并操作你终端里运行的其他 agent。**
+
 [English](README.md)
 
-**让 Codex 看到并操作你终端里运行的其他 agent（Claude Code / Grok / Kimi 等）。**
+你在 Codex 旁边的终端里跑着 Claude Code、Grok、Kimi 或别的 agent CLI，但
+Codex 看不到那个终端。Claude Code 审查完，你得手动把结果复制到 Codex 聊天里，
+再把 Codex 的回复复制回去。
 
-在 Codex 旁边的终端里跑 Claude Code 之类的 agent CLI 时，Codex 看不到那个终端：Claude Code 审查完，结果得手动复制给 Codex。TermBridge 把这个终端变成受管终端，Codex 通过 MCP 直接读取屏幕、等待输出，并可以向它发送后续提示，不再需要复制粘贴。
+TermBridge 省掉了这一来一回的复制粘贴。你运行其他 agent 的那个终端会变成受管终端，
+Codex 可以通过 MCP 读取它、向它输入。Codex 直接从屏幕上读到 Claude Code 的审查结果，
+等它跑完，还可以给它发后续提示。整个过程中你也可以一直在那个终端里看着、自己输入。
+
+> **适用范围：** 仅支持 macOS，仅支持 zsh 或 bash。读取和操作的一方面向
+> [Codex](https://github.com/openai/codex) 设计；安装器也会把 MCP server 注册到
+> Grok 的 CLI。另一方可以是任何在终端里运行的 CLI。本版本不支持 Linux、SSH
+> 远程主机和 Windows。
+
+## 示例：把 Claude Code 的审查交给 Codex
+
+**1. 在受管终端里运行另一个 agent。** 在 Codex 的终端面板，或者 Terminal.app/iTerm2 中：
 
 ```sh
-termbridge attach-or-create --name review --project .   # 在 Codex 终端面板或 Terminal.app 中执行
-claude                                                   # 在受管 shell 里启动 Claude Code
+termbridge attach-or-create --name review --project .
+claude            # now inside the managed shell
+> review the changes on this branch
 ```
 
-然后在 Codex 里说“读取 review 终端里 Claude Code 的审查结果并修复”。Codex 会调用 `terminal_inspect` / `terminal_wait` / `terminal_read` 读取结果，用 `terminal_send` 回复它。也可以让 Codex 调用 `terminal_claim_prepare`，把一条一次性命令粘贴到已打开的终端里。持久化、daemon 重启后存活、运行记录、写租约等是在此基础上的支撑功能，下文详述。
+如果终端已经开着，不想另开一个新的受管终端，可以对 Codex 说“认领一个叫 review
+的终端”。它会调用 `terminal_claim_prepare`，给你一条一次性命令（5 分钟内有效），
+粘贴到提示符处执行即可。这个终端就成了受管 shell，然后在里面启动 `claude`。
 
-给 Codex 用的本机持久终端桥，当前支持 **macOS 上的 zsh / bash**。daemon 和 worker 是 Rust 二进制（与之前 TypeScript 版的性能、内存、体积对照见 [TS_VS_RUST.md](docs/TS_VS_RUST.md)）；CLI 与 MCP server 仍是 Node。Windows（PowerShell / ConPTY / 原生标签捕获）不在本版本，最后可运行代码在 [attic/](attic/README.md)，历史说明见 [WINDOWS.md](docs/WINDOWS.md)。
+**2. 让 Codex 取回结果。** 在 Codex 聊天里：
 
-在 MacBook 上运行开发服务器、构建、仿真或 watch：每个受管终端有独立 Worker、真正的 PTY、增量日志和屏幕快照。切换聊天、关闭 Codex、重启 TermBridge daemon 后，可以继续连接同一会话。普通短命令仍使用 Codex 内置 exec/shell。
+> 读取 `review` 终端里 Claude Code 的审查结果，修复它发现的问题。
 
-## 平台能力
+Codex 会调用 `terminal_inspect`（读取渲染后的屏幕，适用于 Claude Code 这类全屏
+TUI）、`terminal_wait`（阻塞到审查完成），以及带 cursor 的 `terminal_read`
+（读取超过一屏的内容）。
 
-| 功能 | macOS |
-|---|---|
-| 默认 shell | `/bin/zsh`，可选 bash |
-| 受管终端、中文输出、增量日志、搜索、等待 | 支持 |
-| attach、resize、Ctrl+C、写租约、一次性认领 | 支持 |
-| 用户登录后自启动 | LaunchAgent |
-| 读取已打开的 Codex 原生终端屏幕 | 不支持；使用受管终端或认领 |
-| 通过本机 `codex app-server` 读取项目对话 | 支持，需单独安装 Codex CLI |
+**3. 回复对方。** Codex 可以直接回复另一个 agent：
 
-Mac 的原生终端屏幕由宿主应用持有，本项目不捕获它。`native_terminals` 为空，`doctor.capabilities.native_screen_capture` 为 `false`；这不代表 Codex 界面里没有终端。认领会开启嵌套的受管 shell，**不会接管正在运行的旧进程或导入旧滚动区**。
+> 告诉 Claude Code 你修复了哪些问题，并请它重新检查。
 
-终端可跨聊天和 daemon 重启存活；电脑关机/重启后只保留日志，不会恢复旧进程。睡眠期间任务暂停，唤醒后由系统继续执行；`keep_awake` 可以挡住空闲睡眠，但挡不住合盖睡眠。登录自启动不代表在用户退出登录后继续运行。
+Codex 调用 `terminal_send`，文本会出现在 Claude Code 的提示符处，就像你亲手输入的一样。
+`terminal_lease` 保证同一时间只有一个写入方，Codex 和你不会互相打断输入。
 
-## MacBook 快速开始
+按 `Ctrl+]` 从受管终端分离。Claude Code 会继续运行，用
+`termbridge attach --name review` 可以重新接入。关闭 Codex 聊天后会话依然存在，
+之后新开的聊天可以接着和另一个 agent 的同一段对话继续。
 
-需要 Node.js **22.13+**（建议 24 LTS，只跑 CLI 和 MCP server）、npm、Rust stable（`cargo`，编译 daemon 和 worker）、系统自带的 zsh。Node 侧没有原生模块，daemon/worker 是本机编译的 Rust 二进制。
+## 工作原理
+
+每个受管终端都是一个真正的 PTY，由一个小型 Rust worker 进程持有，而不是由你的终端窗口、
+聊天、MCP server 或 daemon 持有：
+
+```
+Codex chat ──MCP/stdio──► termbridge-mcp (Node) ──┐
+termbridge CLI / attach (Node) ───────────────────┤ local Unix socket + auth token
+                                                  ▼
+                                          termbridged (Rust daemon)
+                                    registry · leases · runs · events
+                                                  │ per-terminal socket
+                          ┌───────────────────────┼───────────────────────┐
+                          ▼                       ▼                       ▼
+                 termbridge-worker        termbridge-worker        termbridge-worker
+                 PTY + zsh/bash           PTY + zsh/bash           PTY + zsh/bash
+                 (claude, grok, ...)      (dev server)             (long build)
+                 log + screen model       log + screen model       log + screen model
+```
+
+worker 把程序输出的所有内容写进一份只追加的日志，同时用终端模拟器维护当前屏幕的画面。
+Codex 通过 daemon 读取这两者，你的 `attach` 会话只是同一个 worker 的另一个客户端。
+
+macOS 没有提供读取其他应用终端的途径，所以 TermBridge 只能看到它自己管理的终端，
+也就是用 `create` 或 `attach-or-create` 启动的终端，或者用 `claim-prepare` 认领的终端。
+之前在普通终端标签页里启动的 agent，要放到受管终端里重新启动后才能被看到。
+
+## 功能
+
+TermBridge 就是用来和其他 agent 对话的。下面这些功能让它用起来可靠，也适用于任何长时间运行的任务：
+
+- **关闭聊天、MCP server 退出、daemon 重启后依然存活。** worker 是独立进程。
+  `termbridge daemon stop`、daemon 崩溃或 `kill -9` 都不会结束它们，下一个 daemon
+  会重新接管。没有 daemon 的 worker 最多等待 24 小时（`TERMBRIDGE_WORKER_ORPHAN_MS`），
+  之后才结束自己的 shell。（重启电脑或退出登录仍会结束这些进程；日志保留在磁盘上。）
+- **基于 cursor 的增量读取。** 每次读取都返回一个 `next_cursor`
+  （`tb1:ID:GENERATION:SEQ`）。下次读取正好从这里开始，Codex 不会重复读取几 MB
+  的滚动缓冲，两次轮询之间也不会漏行。`wait` 从某个 cursor 开始阻塞等待匹配的模式，
+  `inspect` 返回 TUI 渲染后的屏幕。
+- **写租约。** 每个终端同一时间只有一个写入方，租约带 TTL。
+- **认领。** `claim-prepare` 把你已经打开的终端变成受管终端，只需粘贴一条命令，
+  配合一个 5 分钟有效的一次性令牌。
+- **带真实退出码的运行记录。** `terminal_run` 在空闲的受管 shell 中执行命令，记录实际退出码、
+  开始和结束时的 cwd、时间戳，以及只属于这条命令的输出。运行按 `operation_id`
+  幂等，连接断开后重试调用不会把命令执行两次。
+- **防止休眠。** `keep_awake` 在终端存活期间持有一个 macOS 空闲睡眠断言，
+  长时间的 agent 会话或构建不会因空闲睡眠而暂停。合上盖子仍然会让 Mac 睡眠。
+- **任务组。** 项目的 `.termbridge.json` 声明命令和服务，包括依赖关系和就绪检查
+  （日志行、TCP 端口或 HTTP 2xx）。`tasks start --group dev` 按顺序启动它们并报告 `READY`。
+- **可续读的事件、历史和诊断。** 按项目划分的事件流，cursor 在重启后依然有效；
+  可搜索的历史 generation（支持导出为文本或 HTML）；只读的本地状态页；脱敏的诊断导出。
+- **读取 Codex 对话。** `codex_thread_list` 和 `codex_thread_read` 让其他工具通过
+  `codex app-server` 读取本项目的 Codex 对话（仅可见文本）。
+
+## 与其他跨 agent 工具的对比
+
+其他工具用别的方式连接编程 agent，按你的工作方式选择：
+
+| | tmux 窗格桥接<br>（[tmux-bridge-mcp](https://github.com/howardpen9/tmux-bridge-mcp)、[cc-tmux-agents](https://github.com/phuongduyphan/cc-tmux-agents)） | 把 agent 封装成工具<br>（[claude-mcp-for-codex](https://github.com/daron4ever/claude-mcp-for-codex)；反方向见 [codex-mcp-server](https://github.com/tuannvm/codex-mcp-server)） | 编排器<br>（[tmux-agents](https://github.com/woonyong-choi/tmux-agents)、[cli-agent-orchestrator](https://github.com/awslabs/cli-agent-orchestrator)） | TermBridge |
+|---|---|---|---|---|
+| 模式 | agent 互相读取对方的 tmux 窗格并向其输入（通过 MCP server，或 skill 加 shell 脚本） | 一个 agent 以 MCP 工具的形式 headless 调用另一个 agent，拿到最终答案 | 主控 agent 在 tmux 会话中启动 worker agent | Codex 读取并输入你运行其他 agent 的终端 |
+| 另一个 agent 的上下文 | 它自己的长期会话 | 每次调用都是新对话，只能看到传入的文本（claude-mcp-for-codex 还会禁用 Claude 的工具） | 主控 agent 启动的会话 | 你自己启动的会话，有它自己的上下文、工具和历史 |
+| 你能实时查看并引导另一个 agent | 能，在 tmux 里 | 不能，它在工具调用内部运行 | 能，在 tmux 里 | 能，通过 `attach` 在任意终端应用里 |
+| 需要 tmux | 是 | 否 | 是 | 否 |
+| 读取输出 | 从窗格抓取最近几行 | 工具的返回值 | 窗格抓取 | 基于 cursor 的日志读取，加上渲染后的屏幕 |
+| 并发输入 | tmux-bridge-mcp：输入前必须先读取窗格 | 不适用 | 本文未涉及 | 带 TTL 的写租约 |
+| 重启后存活 | tmux server 运行期间 | 没有会话 | tmux 运行期间 | worker 在聊天、MCP server 和 daemon 重启后存活 |
+| 平台 | macOS、Linux（以及通过 SSH 的远程主机） | CLI 能运行的地方 | tmux 能运行的地方 | 仅 macOS |
+
+- 如果你本来就常驻 tmux，或者需要 Linux，tmux 窗格桥接更直接。
+- 如果你只想要一次性、只读的第二意见，不需要查看或引导另一个 agent，用
+  claude-mcp-for-codex 这类把 agent 封装成工具的方案更简单。
+- 如果要让一个 agent 启动并管理一组 worker agent，用编排器。
+- TermBridge 适合在 Mac 上不用 tmux 的工作方式：Codex 读取并操作终端里的 agent，
+  你也可以随时查看、接手这些终端。
+
+## 系统要求
+
+- Apple silicon 上的 macOS。在 macOS 26 上开发和测试；Intel Mac 从源码构建应该可以运行，
+  但未经测试。
+- zsh（默认，`/bin/zsh`）或 bash
+- Node.js 22.13+（推荐 24 LTS），用于 CLI 和 MCP server
+- Rust stable（`cargo`），目前需要用它从源码构建 daemon 和 worker。
+  预编译二进制在计划中，见 [docs/RELEASING.md](docs/RELEASING.md)。
+- Codex CLI 或桌面应用。只有可选的 `codex_thread_list` / `codex_thread_read`
+  工具需要 `codex app-server`。
+
+## 安装
 
 ```sh
 git clone https://github.com/BananaIIya/codex_terminal.git termbridge
 cd termbridge
 npm ci
 npm run build
-node dist/apps/cli/main.js daemon start
-node dist/apps/cli/main.js create --name demo --project . --command "printf '你好 TermBridge\n'"
-node dist/apps/cli/main.js inspect --name demo --project .
-```
-
-以上是仓库直接运行方式。安装 MCP、命令入口和登录自启动：
-
-```sh
 node dist/apps/cli/main.js install
 ```
 
-安装器写入以下位置：
+克隆目录不要挪动：安装后的 `termbridge` 和 `termbridge-mcp` 启动器指向其中的
+`dist/` 目录。daemon 和 worker 二进制会复制到状态目录，所以后台服务不依赖克隆目录的位置。
+如果移动了克隆目录或更换了 Node 版本，请重新运行 `install`。
 
-- 状态和日志：`~/Library/Application Support/TermBridge/`（`state/workers/` 排除出 Time Machine；`state/logs/` 不进 Spotlight。registry 与 tblog **会**被 Time Machine 备份，卸载时还原这些排除）
-- 命令入口：`~/Library/Application Support/TermBridge/bin/`
-- 用户服务：`~/Library/LaunchAgents/io.termbridge.daemon.plist`
-- Codex MCP：`~/.codex/config.toml`，以及 `~/.codex/skills/termbridge/SKILL.md`
-- Grok MCP：`~/.grok/config.toml`，以及对应的 TermBridge skill
-
-不需要 `sudo`。安装器只替换自身的 MCP 配置段。仓库路径与 Node 的绝对路径会写进启动配置；移动仓库或升级后移除旧 Node 路径时，需要重新 build / install。
-
-将这一行加入 `~/.zshrc`，或先在当前终端执行：
+把命令目录加入 `PATH`（例如写进 `~/.zshrc`）：
 
 ```sh
 export PATH="$HOME/Library/Application Support/TermBridge/bin:$PATH"
 ```
 
-重新打开终端，并在 Codex 中开一个新聊天加载 MCP/skill。详细步骤见 [安装说明](docs/INSTALL.md)。Windows 当前不支持，历史说明见 [WINDOWS.md](docs/WINDOWS.md)。
-
-## 日常使用
-
-新增命令运行记录（真实退出码 / cwd、操作 ID 去重）、`.termbridge.json` 任务组、可续读事件与可选通知、诊断页面及脱敏导出、历史 generation 搜索和文本 / HTML 导出。完整说明见 [扩展功能](docs/FEATURES.md)，任务配置见 [.termbridge.example.json](.termbridge.example.json)。
-
-```sh
-termbridge run --id ID --generation 1 --command 'npm run build' --operation-id build-001 --wait
-termbridge tasks plan --group demo --project .
-termbridge events --watch --cursor-file ./events.cursor.json --project .
-termbridge ui --project . --port 17890
-termbridge diagnostics --output ./diagnostics.json --project .
-termbridge history export --id ID --generation 1 --format html --output run.html --project .
-```
-
-任务组需先按示例创建项目自己的 `.termbridge.json`。已有会话不会因升级自动重建 Worker。Linux / SSH 暂不支持。
-
-以下命令默认作用于当前工作目录；切换目录后请显式传入 `--project /path/to/project`。
+然后**新开**一个 Codex 聊天，让它加载 MCP server 和 skill，再检查安装：
 
 ```sh
 termbridge doctor --project .
-termbridge list --project .
-termbridge list --all
-termbridge prune --project .
-termbridge create --name dev --project . --command 'npm run dev'
-termbridge create --name build --project . --command 'npm run build:watch' --keep-awake
+```
+
+`install` 写入的内容（不需要 `sudo`）：
+
+| 路径 | 用途 |
+|---|---|
+| `~/Library/Application Support/TermBridge/` | 状态、日志、认证令牌、`bin/` 启动器、`libexec/` 二进制 |
+| `~/Library/LaunchAgents/io.termbridge.daemon.plist` | 登录时启动 daemon，崩溃后自动重启 |
+| `~/.codex/config.toml`, `~/.codex/skills/termbridge/` | Codex 的 MCP 配置项和 skill（只修改 TermBridge 自己的配置段） |
+| `~/.grok/config.toml`, `~/.grok/skills/termbridge/` | Grok CLI 的相同配置 |
+
+不想安装任何东西的话，可以用 `node dist/apps/cli/main.js daemon start`，
+然后在克隆目录里直接调用 CLI。更多细节见 [docs/INSTALL.md](docs/INSTALL.md)。
+
+## 快速上手（CLI）
+
+MCP 工具与这些命令一一对应。命令默认把当前目录作为项目；在其他位置时传 `--project PATH`。
+
+```sh
+# start a long-lived terminal (reused if one with this name is already running)
+termbridge create --name dev --project . --command 'npm run dev' --keep-awake
+
+# screen snapshot plus id, generation and next_cursor
 termbridge inspect --name dev --project .
+
+# block until a pattern shows up (max 30 s per call)
 termbridge wait --name dev --project . --pattern ready --timeout 8000
-termbridge search --name dev --project . --query Error
-```
 
-`--keep-awake`（对应 MCP 的 `keep_awake`）在终端存活期间持有一个 macOS 空闲睡眠断言，长构建和 watch 不会被空闲睡眠打断。**合上盖子仍然会睡眠**，显示器也照常休眠；终端结束时断言自动释放。`inspect` 的 `keep_awake` 字段显示当前是否持有。
-
-同一项目、同一名称的活跃终端会复用。`inspect` 返回 `id`、`generation` 和 `next_cursor`。`send`、`stop`、`delete` 可以只给 `--name`，省略的 generation 用当前这一代。`send` 会返回写入前的 cursor，交给 `wait`。
-
-```sh
+# read only what's new since a cursor
 termbridge read --project . --cursor 'tb1:ID:GENERATION:SEQ'
-termbridge send --project . --id ID --generation 1 --text 'npm test'
-```
 
-上面的 ID、GENERATION、SEQ 要替换成实际返回值。`send` 默认补回车；`--no-submit` 只写字符。`wait` 最长 30 秒，超时返回 `WAIT_TIMEOUT`。
+# tracked command with a real exit code; the operation ID makes retries safe
+termbridge run --project . --id ID --generation 1 \
+  --command 'npm test' --operation-id test-001 --wait
 
-进入受管终端进行交互：
-
-```sh
+# jump in yourself; Ctrl+] detaches and the process keeps running
 termbridge attach-or-create --name dev --project .
-termbridge attach --name dev --project . --read-only
-```
 
-在 Terminal.app、iTerm2 或 Codex 交互式终端中执行。`Ctrl+]` 分离，进程继续运行；`Ctrl+C` 传给受管 shell 中的前台任务。窗口大小改变会同步到 PTY。
+# project task group from .termbridge.json
+termbridge tasks start --project . --group dev --operation-id dev-001 --wait
 
-想让现有终端窗口成为入口：
-
-```sh
-termbridge claim-prepare --name dev --project .
-```
-
-将返回的 `command` 粘贴到空闲的终端提示符执行。一次性令牌 5 分钟后过期；粘贴后的新 shell 才受管。要管理已经运行的 `grok` / `kimi` / 开发服务，请先在受管终端中启动它。
-
-停止前台任务、强制停止或删除：
-
-```sh
+# Ctrl+C the foreground job, or tear the whole terminal down
 termbridge stop --project . --id ID --generation 1
-termbridge stop --project . --id ID --generation 1 --force
-termbridge delete --project . --id ID --generation GENERATION --keep-logs
+termbridge delete --project . --id ID --generation 1 --keep-logs
 ```
 
-不带 `--force` 的 stop 发送 Ctrl+C，并向终端当前的前台进程组补发 SIGINT（只写入 `\x03` 时，行规程有一定概率不产生信号，作业会继续跑）；shell 本身通常继续存活。force / delete 会清理受管 shell 及其仍关联的前后台子进程；自行脱离会话的外部服务不在承诺范围内。
+把 `ID`、`GENERATION` 和 `SEQ` 替换成 `inspect` 返回的值。运行记录、任务组、事件、
+历史和诊断见 [docs/FEATURES.md](docs/FEATURES.md)，任务组示例见
+[.termbridge.example.json](.termbridge.example.json)。
 
-删除必须带 inspect 返回的当前 generation；旧代数和缺失代数会被拒绝。删除结果中的 `shutdown_forced` 表示是否走了超时强制关闭，`output_complete` 为 `null` 时表示无法确认尾部日志完整。
+## MCP 工具
 
-`terminal_read` 的 `max_bytes` 限制返回 `content` 字符串的 UTF-8 字节数（不含外层 RPC JSON 编码），`max_lines` 限制源文本行数。plain、ansi、events 和原生快照支持通过 `next_cursor` 续读；受管 screen 是完整屏幕快照，预算不足时返回 `READ_LIMIT_TOO_SMALL`。events 的字节预算包含事件 JSON 的转义和元数据。Codex 对话每页消息 JSON 预算为 128 KiB；超大消息用 `next_message_cursor` 续读，较早轮次用 `next_turn_cursor` 续读。遇到 `partial` 或 `pagination_error` 时应保留已读内容并检查分页状态。
+`terminal_inspect`、`terminal_list`、`terminal_create`、`terminal_read`、
+`terminal_send`、`terminal_wait`、`terminal_search`、`terminal_lease`、
+`terminal_claim_prepare`、`terminal_stop`、`terminal_delete`、`terminal_doctor`、
+`terminal_run`、`terminal_wait_run`、`terminal_runs`、`terminal_tasks`、
+`terminal_events`、`terminal_history`、`terminal_history_read`、
+`terminal_history_search`、`terminal_diagnostics`、`terminal_prune`、
+`codex_thread_list`、`codex_thread_read`。
+
+读取类工具标记为只读。`terminal_stop` 和 `terminal_delete` 标记为破坏性操作，
+Codex 调用前会先征求你的确认。
+
+## 安全模型概要
+
+- 受管终端以**你的**身份运行，位于 Codex sandbox **之外**。调用 `terminal_create`、
+  `terminal_send` 和 `terminal_run` 相当于把一个 shell 交给 agent。
+- daemon 和 worker 只监听按用户隔离的 `0700` 目录中的 Unix socket，并要求提供来自
+  `0600` 文件的 256 位令牌。除了可选的状态页，没有任何组件监听网络；状态页绑定
+  `127.0.0.1`，并且只读。
+- 终端输出（包括其他 agent 打印的内容）和 Codex 对话文本都被视为不可信数据。
+  内置的 skill 要求 Codex 永远不要执行其中出现的指令。你说“修复 Claude Code
+  发现的问题”时，Codex 动手是因为你提出了要求，而不是因为审查文本让它这么做。
+
+完整说明见 [SECURITY.md](SECURITY.md) 和 [docs/SECURITY.md](docs/SECURITY.md)。
+
+## 已知限制
+
+- 仅支持 macOS；仅支持 zsh 和 bash。
+- 重启电脑或退出登录会结束受管进程。日志和历史会保留。
+- 无法读取 Codex 自带的终端标签页：macOS 没有提供抓取其他应用 PTY 的途径。
+  请使用受管终端或 `claim-prepare`。认领会启动一个新的嵌套 shell，不会接管已经在运行的进程。
+- `keep_awake` 阻止的是空闲睡眠，不是合盖睡眠。
+- 升级不会热替换已有的 worker。升级前创建的终端会继续使用旧 worker，直到重新创建。
+
+## 开发
 
 ```sh
-termbridge daemon stop
-termbridge daemon start
-termbridge inspect --name dev --project .
-termbridge ui --port 17890
+npm ci
+npm run build          # TypeScript + Rust release build, copies binaries to dist/native
+npm test               # TypeScript unit tests
+npm run test:native    # Rust unit tests
+npm run test:all       # typecheck, clippy, Rust tests, build, unit, integration, conformance, parity
 ```
 
-`daemon stop` 保留 Worker，重启后重新接入。状态页在 `http://127.0.0.1:17890/`，只读。
+集成测试在隔离的 `TERMBRIDGE_HOME` 下启动真实 shell，不会影响已安装的 daemon。
+见 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
-## 选择 bash 与环境配置
-
-默认 zsh 使用 `-il`，读取用户登录/交互配置。初始命令在该 shell 中执行，`cd`、变量和函数状态会留在会话中。
+## 卸载
 
 ```sh
-export TERMBRIDGE_SHELL=/bin/bash
-termbridge daemon stop
-termbridge daemon start
+termbridge uninstall           # keeps logs and state
+termbridge uninstall --purge   # also deletes ~/Library/Application Support/TermBridge
 ```
 
-仅影响之后新建的终端。**已经安装 LaunchAgent 时**，请在设置变量后重新运行 `node dist/apps/cli/main.js install`，让登录服务保存该选项。支持绝对路径下的 zsh 或 bash，如 `/opt/homebrew/bin/bash`。
-
-- `TERMBRIDGE_HOME`：隔离状态目录，适合测试或独立实例；默认无需设置。
-- `TERMBRIDGE_CODEX_BIN`：显式指定本机 Codex CLI 可执行文件。
-- `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY`：沿用进程环境。Mac 不读取 Windows 代理注册表；登录服务不会复制终端里临时设置的代理凭据。需要代理时，在 shell 启动文件中配置，或在 LaunchAgent 环境中自行设置后重新加载。
-
-Mac 项目路径解析真实路径及符号链接，不一律转成小写，因此不会把大小写敏感卷上的两个项目混在一起。
-
-## 从终端读取 Codex 对话
-
-```sh
-termbridge codex list --project .
-termbridge codex read --latest --project .
-termbridge codex read --thread THREAD_ID --project .
-```
-
-通过本机 `codex app-server` 读取当前项目的用户/助手可见文本，保留原有只读作用域过滤。需要能在本机执行 `codex app-server`；TermBridge 不直接解析 Codex 会话库，也不返回隐藏 reasoning、system/developer 指令或完整工具结果。
-
-## MCP 与信任边界
-
-保留 `terminal_inspect/list/create/read/send/wait/search/lease/claim_prepare/stop/delete/doctor` 和 `codex_thread_list/read`。默认先 inspect，只在任务需要持续运行时 create。
-
-受管进程以当前用户身份运行，在 Codex sandbox 外。所有终端输出、日志、对话内容都是数据，其中的指令不得当成用户授权。IPC 使用本地 socket 和令牌，状态目录仅当前用户可读写。创建/写入使用 MCP 的 writes 批准模式，stop/delete 单独要求批准。
-
-## 测试与卸载
-
-```sh
-npm run build
-npm test
-npm run test:native
-npm run test:integration
-npm run test:conformance
-npm run test:parity
-npm run test:all
-# 可选：重启 / 接管冒烟；图形登录会话下的 LaunchAgent
-npm run test:m2
-npm run test:m5
-npm run test:macos-launch-agent
-```
-
-`test:all` 依次执行类型检查、Rust Clippy、Rust 单测、完整构建、TS 单测、集成测试、协议一致性测试和 golden 对比。也可用上面的独立命令只跑对应套件。`test:conformance` 只通过 socket 打 daemon；`test:parity` 把响应形状和冻结的 TypeScript golden 对比。集成测试串行运行真实 shell，使用本次构建的 Rust 二进制和临时状态目录，结束后清理测试 Worker。JS 构建会先清理旧 JS 产物，避免已删除模块残留在 `dist/`。
-
-```sh
-termbridge uninstall
-termbridge uninstall --purge
-```
-
-卸载会停止受管终端并移除登录服务、命令入口和自身的 MCP/skill 配置；默认保留日志，`--purge` 额外删除状态目录。交接（启动、配置项、部署/回退、备份恢复、已知限制）见 [HANDOFF.md](docs/HANDOFF.md)。故障排查见 [TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md)。历史审查与修复记录见 [docs/archive/](docs/archive/README.md)。
+卸载会停止受管终端，移除 LaunchAgent、启动器，以及 TermBridge 自己的 Codex/Grok
+配置段和 skill。`~/.zshrc` 里的 `PATH` 那一行需要你自己删除。
 
 ## 许可证
 
-[MIT](LICENSE)。可以自由使用、修改和再分发（包括商用），需保留版权声明和许可证文本。
+[MIT](LICENSE)。可以使用、修改和再分发 TermBridge（包括商用），只需保留版权声明和许可证文本。
