@@ -1,20 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { resolveClientPaths } from "../../packages/ipc-client/paths.js";
-import { quoteWindowsArg } from "../../packages/process-control/index.js";
 import { isLocalUiRequest } from "../../apps/cli/ui.js";
 import { replayGap } from "../../apps/cli/attach-output.js";
 
 test("MCP defaults and relative paths are resolved in caller cwd", () => {
   assert.equal(resolveClientPaths({}, "/tmp/client").project_root, "/tmp/client");
   assert.deepEqual(resolveClientPaths({ project_root: "..", cwd: "sub" }, "/tmp/client"), { project_root: "/tmp", cwd: "/tmp/client/sub" });
-});
-
-test("Windows argv quoting preserves whitespace, quotes and trailing slashes", () => {
-  assert.equal(quoteWindowsArg(""), '""');
-  assert.equal(quoteWindowsArg("plain"), "plain");
-  assert.equal(quoteWindowsArg("C:\\Program Files\\"), '"C:\\Program Files\\\\"');
-  assert.equal(quoteWindowsArg('a"b'), '"a\\"b"');
 });
 
 test("UI refuses foreign Host, Origin and cross-site browser requests", () => {

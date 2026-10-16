@@ -10,7 +10,6 @@ export function quotePosixArg(value: string): string {
 
 export const LAUNCH_AGENT_LABEL = "io.termbridge.daemon";
 
-export const DAEMON_TASK_NAME = "TermBridgeDaemon";
 
 export function execFileHidden(file: string, args: readonly string[] = [], options: ExecFileSyncOptions = {}): string {
   return execFileSync(file, args, {

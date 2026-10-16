@@ -16,8 +16,7 @@ import {
   repairUnusableAllowedShells,
   stripTomlPrefix,
   upsertTomlBlock,
-  validatePluginLayout,
-  windowsCmdWrapper
+  validatePluginLayout
 } from "../../apps/cli/install.js";
 import { DEFAULT_CONFIG } from "../../packages/config/index.js";
 
@@ -130,16 +129,6 @@ test("committed .mcp.json is a portable shim, not a machine-absolute launch", ()
   assert.deepEqual(onDisk.mcpServers.termbridge, onDisk.termbridge);
   assert.ok(onDisk.termbridge.args.every((part) => part.startsWith("./")));
   assert.ok(fs.existsSync(path.join(repoRootFromTest(), "bin", "termbridge-mcp.mjs")));
-});
-
-test("Windows cmd wrappers pin TERMBRIDGE_HOME without eating spaces", () => {
-  const home = "C:\\Users\\me\\App Data\\TermBridge";
-  const node = "C:\\Program Files\\nodejs\\node.exe";
-  const body = windowsCmdWrapper(node, `"cli.js"`, home);
-  assert.equal(
-    body,
-    `@echo off\r\nset "TERMBRIDGE_HOME=${home}"\r\n"${node}" "cli.js" %*\r\n`
-  );
 });
 
 test("allowed_shells repair resets only an unusable allowlist", () => {

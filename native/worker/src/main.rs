@@ -164,9 +164,6 @@ async fn run() -> i32 {
         }
         base_env.insert("TERMBRIDGE_ZSH_SHIM".into(), shim.into());
     }
-    if let Some(dir) = &user_zdot {
-        base_env.insert("TERMBRIDGE_USER_ZDOTDIR".into(), dir.as_os_str().to_owned());
-    }
     base_env.insert("TERMBRIDGE_HISTFILE".into(), hist_file.into());
     base_env.insert("TERMBRIDGE_INTEGRATION".into(), boot.paths.run_dir.join("integration.sh").into());
     let env = pty::managed_env(&base_env, &launch, &boot.command, &boot.cwd);

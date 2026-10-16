@@ -1,9 +1,7 @@
 import { spawn } from "node:child_process";
 import fs from "node:fs";
-import path from "node:path";
 
 import { execFileHidden, execFileHiddenAsync } from "../platform/index.js";
-import { stateRoot } from "../state-paths/index.js";
 import { cacheExtra, cacheHit, cacheMiss } from "../protocol/cache-stats.js";
 
 export type KillTreeOptions = {
@@ -137,10 +135,6 @@ function planStillRunning(plan: KillPlan): boolean {
 
 export function killProcessTree(pid?: number | null, options?: KillTreeOptions): void {
   if (!pid || !processExists(pid)) return;
-  if (process.platform === "win32") {
-    killWindowsTree(pid);
-    return;
-  }
   const plan = planKill(pid, options);
   beginKill(plan);
   const deadline = Date.now() + (options?.waitMs ?? 1500);
@@ -158,10 +152,6 @@ export function killProcessTree(pid?: number | null, options?: KillTreeOptions):
  */
 export async function killProcessTreeAsync(pid?: number | null, options?: KillTreeOptions): Promise<void> {
   if (!pid || !processExists(pid)) return;
-  if (process.platform === "win32") {
-    await killWindowsTreeAsync(pid);
-    return;
-  }
   // Every read here is asynchronous too: in the daemon a synchronous `ps` stalls
   // every terminal and client, not just the one being killed.
   const plan = await planKillAsync(pid, options);
@@ -173,30 +163,6 @@ export async function killProcessTreeAsync(pid?: number | null, options?: KillTr
   // The grace period is long enough for a pid to be reused: verify survivors again.
   if (plan.targets.some((target) => processExists(target.pid))) plan.refreshed = await refreshPlanAsync(plan);
   signalPlan(plan, "SIGKILL", true);
-}
-
-function killWindowsTree(pid: number): void {
-  try {
-    execFileHidden("taskkill.exe", ["/T", "/F", "/PID", String(pid)], { stdio: "ignore" });
-  } catch {
-    try {
-      process.kill(pid);
-    } catch {
-      // ignore
-    }
-  }
-}
-
-async function killWindowsTreeAsync(pid: number): Promise<void> {
-  try {
-    await execFileHiddenAsync("taskkill.exe", ["/T", "/F", "/PID", String(pid)]);
-  } catch {
-    try {
-      process.kill(pid);
-    } catch {
-      // ignore
-    }
-  }
 }
 
 function sleepSync(ms: number): void {
@@ -282,8 +248,7 @@ export async function refreshStartTimesAsync(pids: number[]): Promise<boolean> {
 
 /**
  * Read the start time of every pid now and cache it, a pid that no longer exists
- * as unknown. One `ps -p` spawn on macOS, /proc reads elsewhere, one PowerShell
- * call per pid on Windows. False when the read itself failed, so nothing was
+ * as unknown. One `ps -p` spawn on macOS, /proc reads elsewhere. False when the read itself failed, so nothing was
  * learned and callers must not treat the cache as fresh.
  */
 async function rememberStartTimesAsync(pids: number[]): Promise<boolean> {
@@ -359,11 +324,11 @@ function primeStartTimes(pids: number[]): boolean {
   return true;
 }
 
-// Windows reuses PIDs quickly, so a live PID is not proof it is still our process.
+// PIDs are reused, so a live PID is not proof it is still our process.
 // The process start time is the cheap identity check used before every kill.
 const START_TIME_CACHE_MS = 60_000;
 const START_TIME_CACHE_MAX = 4096;
-const START_TIME_TOLERANCE_MS = process.platform === "win32" ? 10_000 : process.platform === "darwin" ? 1500 : 0;
+const START_TIME_TOLERANCE_MS = process.platform === "darwin" ? 1500 : 0;
 const startTimeCache = new Map<number, { at: number; value: number | null }>();
 
 function rememberStartTime(pid: number, value: number | null): number | null {
@@ -446,31 +411,11 @@ function readProcessStartTime(pid: number): number | null {
       return null;
     }
   }
-  if (process.platform !== "win32") {
-    return procStartTimeMs(pid);
-  }
-  try {
-    const output = execFileHidden("powershell.exe", ["-NoProfile", "-Command", windowsStartTimeScript(pid)]).trim();
-    const ms = Number(output);
-    return Number.isFinite(ms) ? ms : null;
-  } catch {
-    return null;
-  }
+  return procStartTimeMs(pid);
 }
 
 async function readProcessStartTimeAsync(pid: number): Promise<number | null> {
-  if (process.platform !== "win32") return procStartTimeMs(pid);
-  try {
-    const output = (await execFileHiddenAsync("powershell.exe", ["-NoProfile", "-Command", windowsStartTimeScript(pid)])).trim();
-    const ms = Number(output);
-    return Number.isFinite(ms) ? ms : null;
-  } catch {
-    return null;
-  }
-}
-
-function windowsStartTimeScript(pid: number): string {
-  return `[DateTimeOffset]::new((Get-Process -Id ${Math.floor(pid)} -ErrorAction Stop).StartTime.ToUniversalTime()).ToUnixTimeMilliseconds()`;
+  return procStartTimeMs(pid);
 }
 
 export function processMatchesStart(
@@ -566,7 +511,7 @@ function procGroups(pid: number): TerminalGroups | null {
 
 /** The shell's own process group and the foreground group of its terminal. */
 export function terminalProcessGroups(pid: number): TerminalGroups | null {
-  if (!Number.isInteger(pid) || pid <= 0 || process.platform === "win32") return null;
+  if (!Number.isInteger(pid) || pid <= 0) return null;
   try {
     if (process.platform === "darwin") {
       return parsePsGroups(execFileHidden("/bin/ps", ["-p", String(pid), ...PS_GROUP_ARGS], { timeout: 2000 }));
@@ -679,19 +624,9 @@ export function startDetachedProcess(input: {
   cwd: string;
   env?: NodeJS.ProcessEnv;
 }): number | undefined {
-  if (process.platform === "win32" && canInheritCurrentEnvironment(input.env)) {
-    try {
-      const pid = startBreakawayProcess(input);
-      if (pid) return pid;
-    } catch {
-      // Fall back to Node's detached process behavior when the host Job Object
-      // does not allow breakaway or the native helper cannot start.
-    }
-  }
   const child = spawn(input.executable, input.args, {
     detached: true,
     stdio: "ignore",
-    windowsHide: true,
     cwd: input.cwd,
     env: (input.env as NodeJS.ProcessEnv) ?? process.env
   });
@@ -701,161 +636,6 @@ export function startDetachedProcess(input: {
   child.unref();
   return child.pid;
 }
-
-function startBreakawayProcess(input: {
-  executable: string;
-  args: string[];
-  cwd: string;
-  env?: NodeJS.ProcessEnv;
-}): number | undefined {
-  const script = breakawayScriptPath();
-  const commandLine = [input.executable, ...input.args].map(quoteWindowsArg).join(" ");
-  const output = execFileHidden("powershell.exe", [
-    "-NoProfile",
-    "-ExecutionPolicy",
-    "Bypass",
-    "-File",
-    script,
-    "-ApplicationName",
-    input.executable,
-    "-CommandLine",
-    commandLine,
-    "-WorkingDirectory",
-    input.cwd
-  ]).trim();
-  const pid = Number(output.split(/\r?\n/).pop() ?? "");
-  return Number.isInteger(pid) && pid > 0 ? pid : undefined;
-}
-
-function canInheritCurrentEnvironment(env?: NodeJS.ProcessEnv): boolean {
-  if (!env) return true;
-  const keys = new Set([...Object.keys(process.env), ...Object.keys(env)]);
-  for (const key of keys) {
-    if (env[key] !== process.env[key]) return false;
-  }
-  return true;
-}
-
-function breakawayScriptPath(): string {
-  const dir = path.join(stateRoot(), "bin");
-  fs.mkdirSync(dir, { recursive: true });
-  const file = path.join(dir, "termbridge-breakaway.ps1");
-  try {
-    if (!fs.existsSync(file) || fs.readFileSync(file, "utf8") !== BREAKAWAY_SCRIPT) {
-      fs.writeFileSync(file, BREAKAWAY_SCRIPT, "utf8");
-    }
-  } catch {
-    // Let the caller fall back to Node's detached process path.
-  }
-  return file;
-}
-
-export function quoteWindowsArg(value: string): string {
-  if (value.length > 0 && !/[\s"]/.test(value)) return value;
-  let result = '"';
-  let slashes = 0;
-  for (const char of value) {
-    if (char === "\\") {
-      slashes += 1;
-      continue;
-    }
-    if (char === '"') {
-      result += "\\".repeat(slashes * 2 + 1);
-      result += '"';
-      slashes = 0;
-      continue;
-    }
-    result += "\\".repeat(slashes);
-    result += char;
-    slashes = 0;
-  }
-  result += "\\".repeat(slashes * 2);
-  return `${result}"`;
-}
-
-const BREAKAWAY_SCRIPT = String.raw`
-param(
-  [Parameter(Mandatory=$true)][string]$ApplicationName,
-  [Parameter(Mandatory=$true)][string]$CommandLine,
-  [Parameter(Mandatory=$true)][string]$WorkingDirectory
-)
-$ErrorActionPreference = 'Stop'
-Add-Type @"
-using System;
-using System.ComponentModel;
-using System.Runtime.InteropServices;
-using System.Text;
-public static class TbBreakaway {
-  [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)]
-  public struct STARTUPINFO {
-    public int cb;
-    public string lpReserved;
-    public string lpDesktop;
-    public string lpTitle;
-    public int dwX;
-    public int dwY;
-    public int dwXSize;
-    public int dwYSize;
-    public int dwXCountChars;
-    public int dwYCountChars;
-    public int dwFillAttribute;
-    public int dwFlags;
-    public short wShowWindow;
-    public short cbReserved2;
-    public IntPtr lpReserved2;
-    public IntPtr hStdInput;
-    public IntPtr hStdOutput;
-    public IntPtr hStdError;
-  }
-  [StructLayout(LayoutKind.Sequential)]
-  public struct PROCESS_INFORMATION {
-    public IntPtr hProcess;
-    public IntPtr hThread;
-    public int dwProcessId;
-    public int dwThreadId;
-  }
-  [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
-  public static extern bool CreateProcess(
-    string lpApplicationName,
-    [In, Out] StringBuilder lpCommandLine,
-    IntPtr lpProcessAttributes,
-    IntPtr lpThreadAttributes,
-    bool bInheritHandles,
-    uint dwCreationFlags,
-    IntPtr lpEnvironment,
-    string lpCurrentDirectory,
-    ref STARTUPINFO lpStartupInfo,
-    out PROCESS_INFORMATION lpProcessInformation
-  );
-  [DllImport("kernel32.dll", SetLastError=true)]
-  public static extern bool CloseHandle(IntPtr hObject);
-}
-"@
-$startup = New-Object TbBreakaway+STARTUPINFO
-$startup.cb = [Runtime.InteropServices.Marshal]::SizeOf($startup)
-$info = New-Object TbBreakaway+PROCESS_INFORMATION
-$flags = 0x00000008 -bor 0x00000200 -bor 0x01000000
-$command = New-Object System.Text.StringBuilder $CommandLine
-$created = [TbBreakaway]::CreateProcess(
-  $ApplicationName,
-  $command,
-  [IntPtr]::Zero,
-  [IntPtr]::Zero,
-  $false,
-  [uint32]$flags,
-  [IntPtr]::Zero,
-  $WorkingDirectory,
-  [ref]$startup,
-  [ref]$info
-)
-if (-not $created) {
-  $code = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
-  throw "CreateProcess breakaway failed with Win32 error $code"
-}
-[void][TbBreakaway]::CloseHandle($info.hThread)
-[void][TbBreakaway]::CloseHandle($info.hProcess)
-Write-Output $info.dwProcessId
-`.trim();
 
 export function processExists(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false;
