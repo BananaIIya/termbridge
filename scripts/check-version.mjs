@@ -1,0 +1,42 @@
+#!/usr/bin/env node
+// Every place that states the product version must agree with package.json, and
+// CHANGELOG.md must have a section for it. The release workflow runs this before
+// packaging; tests/unit/release-hygiene.test.ts runs it on every `npm test`.
+//
+//   node scripts/check-version.mjs            check, print the version
+//   node scripts/check-version.mjs 0.2.0      also require this version (a tag)
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const read = file => fs.readFileSync(path.join(root, file), "utf8");
+const match = (file, pattern) => read(file).match(pattern)?.[1] ?? null;
+
+const expected = JSON.parse(read("package.json")).version;
+const lock = JSON.parse(read("package-lock.json"));
+const sources = {
+  "package-lock.json": lock.version,
+  "package-lock.json packages[\"\"]": lock.packages?.[""]?.version,
+  "packages/protocol/constants.ts PRODUCT_VERSION": match("packages/protocol/constants.ts", /^export const PRODUCT_VERSION = "([^"]+)";/m),
+  "native/Cargo.toml [workspace.package]": match("native/Cargo.toml", /\[workspace\.package\][^[]*?^version = "([^"]+)"/ms),
+  ".codex-plugin/plugin.json": JSON.parse(read(".codex-plugin/plugin.json")).version,
+  "docs/packaging/homebrew/termbridge.rb": match("docs/packaging/homebrew/termbridge.rb", /^\s*version "([^"]+)"/m)
+};
+
+const errors = [];
+const wanted = process.argv[2]?.replace(/^v/, "");
+if (wanted && wanted !== expected) errors.push(`requested ${wanted} but package.json is ${expected}`);
+for (const [where, version] of Object.entries(sources)) {
+  if (version !== expected) errors.push(`${where} is ${version ?? "missing"}, package.json is ${expected}`);
+}
+const escaped = expected.replace(/\./g, "\\.");
+if (!new RegExp(`^## \\[?${escaped}\\]?(\\s|$)`, "m").test(read("CHANGELOG.md"))) {
+  errors.push(`CHANGELOG.md has no "## ${expected}" section`);
+}
+
+if (errors.length) {
+  for (const error of errors) process.stderr.write(`version mismatch: ${error}\n`);
+  process.exit(1);
+}
+process.stdout.write(`${expected}\n`);

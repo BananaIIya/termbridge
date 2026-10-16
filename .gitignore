@@ -9,3 +9,6 @@ Thumbs.db
 native/target/
 native/worker/target/
 review-artifacts/
+
+# Local Claude Code state (worktrees, local settings, agent memory)
+.claude/

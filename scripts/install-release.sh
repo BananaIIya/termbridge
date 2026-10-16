@@ -1,6 +1,7 @@
 #!/bin/sh
 # Install a prebuilt TermBridge release (macOS only). DRAFT: nothing has been
-# released yet, so this script has not been run end to end. See docs/RELEASING.md.
+# released yet, so this script has not been run end to end against a real
+# release. See docs/RELEASING.md.
 #
 #   curl -fsSL https://raw.githubusercontent.com/BananaIIya/codex_terminal/main/scripts/install-release.sh | sh
 #
@@ -45,9 +46,29 @@ fi
 case "$VERSION" in
   v*) VERSION="${VERSION#v}" ;;
 esac
-case "$VERSION" in
-  *[!0-9A-Za-z.-]*|"") die "unexpected version '$VERSION'" ;;
+# Strict X.Y.Z[-pre]: the version becomes a directory name that is removed and
+# replaced, so "..", "/" or an empty segment must never get through.
+is_version() {
+  printf '%s\n' "$1" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$'
+}
+is_version "$VERSION" || die "unexpected version '$VERSION'"
+
+# APP_DIR is pruned below, so it must be a directory this script owns: never /,
+# $HOME or one of its parents, and, when it already has contents, one that
+# carries the marker written on first use.
+MARKER=".termbridge-app"
+case "$APP_DIR" in
+  /) die "TERMBRIDGE_APP_DIR must not be /" ;;
+  /*) ;;
+  *) die "TERMBRIDGE_APP_DIR must be an absolute path" ;;
 esac
+APP_DIR="${APP_DIR%/}"
+case "$HOME/" in
+  "$APP_DIR"/*) die "TERMBRIDGE_APP_DIR must not be $HOME or a parent of it: $APP_DIR" ;;
+esac
+if [ -d "$APP_DIR" ] && [ ! -e "$APP_DIR/$MARKER" ] && [ -n "$(ls -A "$APP_DIR")" ]; then
+  die "$APP_DIR is not empty and was not created by this installer; choose an empty TERMBRIDGE_APP_DIR"
+fi
 
 NAME="termbridge-$VERSION-darwin-$ARCH"
 BASE="https://github.com/$REPO/releases/download/v$VERSION"
@@ -64,6 +85,7 @@ actual=$(shasum -a 256 "$TMP/$NAME.tar.gz" | awk '{ print $1 }')
 [ "$expected" = "$actual" ] || die "checksum mismatch for $NAME.tar.gz"
 
 mkdir -p "$APP_DIR"
+: > "$APP_DIR/$MARKER"
 DEST="$APP_DIR/$VERSION"
 rm -rf "$DEST.partial"
 mkdir "$DEST.partial"
@@ -78,7 +100,14 @@ node "$DEST/dist/apps/cli/main.js" install
 
 # Keep this version and the one before it (open Codex chats may still be running
 # an MCP server from the previous one); remove anything older.
-ls -1t "$APP_DIR" | grep -v '\.partial$' | tail -n +3 | while IFS= read -r old; do
+# Only unpacked releases are candidates: a version-named directory that holds
+# TermBridge's package.json. Anything else in APP_DIR is left alone.
+ls -1t "$APP_DIR" | while IFS= read -r old; do
+  is_version "$old" || continue
+  [ -d "$APP_DIR/$old" ] && [ ! -L "$APP_DIR/$old" ] || continue
+  grep -q '"name": "termbridge"' "$APP_DIR/$old/package.json" 2>/dev/null || continue
+  printf '%s\n' "$old"
+done | tail -n +3 | while IFS= read -r old; do
   rm -rf "${APP_DIR:?}/$old"
 done
 

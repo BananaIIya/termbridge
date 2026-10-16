@@ -52,7 +52,9 @@ jobs:
 
   native:
     name: Build termbridged + termbridge-worker (${{ matrix.arch }})
-    runs-on: macos-15 # Apple silicon; x64 is cross-compiled (pure Rust, no C deps)
+    # Apple silicon; x64 is cross-compiled. rusqlite's `bundled` feature compiles
+    # sqlite3.c with the cc crate, which Xcode's clang handles for both targets.
+    runs-on: macos-15
     strategy:
       fail-fast: true
       matrix:
@@ -102,21 +104,14 @@ jobs:
         id: version
         run: |
           set -euo pipefail
-          pkg=$(node -p "require('./package.json').version")
-          # The CLI and (via native/common/build.rs) the Rust binaries report this one.
-          product=$(sed -nE 's/^export const PRODUCT_VERSION = "([^"]+)";/\1/p' packages/protocol/constants.ts)
-          if [ "$product" != "$pkg" ]; then
-            echo "::error::PRODUCT_VERSION $product in packages/protocol/constants.ts does not match package.json $pkg"
-            exit 1
-          fi
+          # package.json, the lockfile, PRODUCT_VERSION (which the Rust binaries
+          # report via native/common/build.rs), Cargo, plugin.json, the Homebrew
+          # formula and a CHANGELOG section must all agree.
           if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
-            tag="${GITHUB_REF_NAME#v}"
-            if [ "$tag" != "$pkg" ]; then
-              echo "::error::tag v$tag does not match package.json version $pkg"
-              exit 1
-            fi
+            pkg=$(node scripts/check-version.mjs "${GITHUB_REF_NAME}")
             echo "version=$pkg" >> "$GITHUB_OUTPUT"
           else
+            pkg=$(node scripts/check-version.mjs)
             echo "version=$pkg-dev.${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
           fi
       - run: npm ci

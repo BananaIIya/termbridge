@@ -66,6 +66,11 @@ node dist/apps/cli/main.js install
   `~/Desktop`. Those folders are TCC-protected and the launchers point into the
   unpacked folder. `curl` doesn't set `com.apple.quarantine`, so Gatekeeper
   doesn't block the unsigned binaries.
+  Because the releases live in the state directory, `termbridge uninstall
+  --purge` removes them along with the state. Plain `uninstall` keeps them.
+  The script only prunes version-named folders that hold TermBridge's
+  `package.json`, and refuses a `TERMBRIDGE_APP_DIR` that is `/`, `$HOME` or a
+  parent of it, or a non-empty folder it did not create.
 
 ### 2. Homebrew tap (small extra step)
 
