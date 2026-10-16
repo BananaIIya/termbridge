@@ -165,7 +165,7 @@ Other tools connect coding agents in other ways. Pick by how you work:
 ## Install
 
 ```sh
-git clone https://github.com/BananaIIya/codex_terminal.git termbridge
+git clone https://github.com/BananaIIya/termbridge.git termbridge
 cd termbridge
 npm ci
 npm run build

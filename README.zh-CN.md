@@ -141,7 +141,7 @@ TermBridge 就是用来和其他 agent 对话的。下面这些功能让它用�
 ## 安装
 
 ```sh
-git clone https://github.com/BananaIIya/codex_terminal.git termbridge
+git clone https://github.com/BananaIIya/termbridge.git termbridge
 cd termbridge
 npm ci
 npm run build

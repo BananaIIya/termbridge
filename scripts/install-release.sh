@@ -3,14 +3,14 @@
 # released yet, so this script has not been run end to end against a real
 # release. See docs/RELEASING.md.
 #
-#   curl -fsSL https://raw.githubusercontent.com/BananaIIya/codex_terminal/vX.Y.Z/scripts/install-release.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/BananaIIya/termbridge/vX.Y.Z/scripts/install-release.sh | sh
 #
 # Fetch the script from a release tag, not main, so what you run is the
 # reviewed version for that release.
 #
 # Environment:
 #   TERMBRIDGE_VERSION   release to install, e.g. 0.1.0 (default: latest)
-#   TERMBRIDGE_REPO      GitHub owner/name (default: BananaIIya/codex_terminal)
+#   TERMBRIDGE_REPO      GitHub owner/name (default: BananaIIya/termbridge)
 #   TERMBRIDGE_APP_DIR   where releases are unpacked
 #                        (default: ~/Library/Application Support/TermBridge/app)
 #
@@ -20,7 +20,7 @@
 
 set -eu
 
-REPO="${TERMBRIDGE_REPO:-BananaIIya/codex_terminal}"
+REPO="${TERMBRIDGE_REPO:-BananaIIya/termbridge}"
 VERSION="${TERMBRIDGE_VERSION:-latest}"
 APP_DIR="${TERMBRIDGE_APP_DIR:-$HOME/Library/Application Support/TermBridge/app}"
 

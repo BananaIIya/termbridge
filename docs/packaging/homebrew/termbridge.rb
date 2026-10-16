@@ -4,16 +4,16 @@
 # See docs/RELEASING.md for the caveats.
 class Termbridge < Formula
   desc "Let Codex see and drive agent CLIs in managed local terminals over MCP"
-  homepage "https://github.com/BananaIIya/codex_terminal"
+  homepage "https://github.com/BananaIIya/termbridge"
   version "0.1.0"
   license "MIT"
 
   on_arm do
-    url "https://github.com/BananaIIya/codex_terminal/releases/download/v#{version}/termbridge-#{version}-darwin-arm64.tar.gz"
+    url "https://github.com/BananaIIya/termbridge/releases/download/v#{version}/termbridge-#{version}-darwin-arm64.tar.gz"
     sha256 "TODO"
   end
   on_intel do
-    url "https://github.com/BananaIIya/codex_terminal/releases/download/v#{version}/termbridge-#{version}-darwin-x64.tar.gz"
+    url "https://github.com/BananaIIya/termbridge/releases/download/v#{version}/termbridge-#{version}-darwin-x64.tar.gz"
     sha256 "TODO"
   end
 

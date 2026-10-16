@@ -59,7 +59,7 @@ node dist/apps/cli/main.js install
   keeps the current and previous version. One line for users:
 
   ```sh
-  curl -fsSL https://raw.githubusercontent.com/BananaIIya/codex_terminal/v0.1.0/scripts/install-release.sh | sh
+  curl -fsSL https://raw.githubusercontent.com/BananaIIya/termbridge/v0.1.0/scripts/install-release.sh | sh
   ```
 
   Point the one-liner at a release tag, never `main`, so a later push cannot
