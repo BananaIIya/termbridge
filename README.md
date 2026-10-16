@@ -126,9 +126,10 @@ dependable, and they work for any long-running job:
 
 Other tools connect coding agents in other ways. Pick by how you work:
 
-| | tmux pane bridges<br>([tmux-bridge-mcp](https://github.com/howardpen9/tmux-bridge-mcp), [cc-tmux-agents](https://github.com/phuongduyphan/cc-tmux-agents)) | Agent-as-a-tool wrappers<br>(e.g. [codex-mcp-server](https://github.com/tuannvm/codex-mcp-server)) | Orchestrators<br>(e.g. [cli-agent-orchestrator](https://github.com/awslabs/cli-agent-orchestrator)) | TermBridge |
+| | tmux pane bridges<br>([tmux-bridge-mcp](https://github.com/howardpen9/tmux-bridge-mcp), [cc-tmux-agents](https://github.com/phuongduyphan/cc-tmux-agents)) | Agent-as-a-tool wrappers<br>([claude-mcp-for-codex](https://github.com/daron4ever/claude-mcp-for-codex); [codex-mcp-server](https://github.com/tuannvm/codex-mcp-server) for the other direction) | Orchestrators<br>([tmux-agents](https://github.com/woonyong-choi/tmux-agents), [cli-agent-orchestrator](https://github.com/awslabs/cli-agent-orchestrator)) | TermBridge |
 |---|---|---|---|---|
 | Model | agents read and type into each other's tmux panes (via an MCP server or skills plus shell scripts) | one agent calls another headlessly as an MCP tool and gets the final answer | a supervisor spawns worker agents in tmux sessions | Codex reads and types into terminals you run other agents in |
+| The other agent's context | its own long-lived session | a fresh conversation per call that sees only the text passed in (claude-mcp-for-codex also disables Claude's tools) | sessions the supervisor started | the session you started, with its own context, tools and history |
 | You see and steer the other agent live | yes, in tmux | no, it runs inside a tool call | yes, in tmux | yes, in any terminal app via `attach` |
 | Needs tmux | yes | no | yes | no |
 | Reading output | recent lines captured from the pane | the tool's return value | pane capture | cursor-based log reads plus a rendered screen |
@@ -138,8 +139,11 @@ Other tools connect coding agents in other ways. Pick by how you work:
 
 - If you already live in tmux or need Linux, a tmux pane bridge is the shorter
   path.
-- If you only want a one-shot second opinion and don't need to watch or steer
-  the other agent, an agent-as-a-tool wrapper is simpler.
+- If you only want a one-shot, read-only second opinion and don't need to watch
+  or steer the other agent, an agent-as-a-tool wrapper such as
+  claude-mcp-for-codex is simpler.
+- If one agent should spawn and manage a team of worker agents, use an
+  orchestrator.
 - TermBridge is for working without tmux on a Mac, with Codex reading and
   driving agents in terminals you can also watch and take over.
 
