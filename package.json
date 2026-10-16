@@ -4,6 +4,7 @@
   "private": true,
   "type": "module",
   "description": "Let Codex see and drive agent CLIs and other programs in managed local terminals via MCP",
+  "license": "MIT",
   "bin": {
     "termbridge-mcp": "./dist/apps/mcp-server/main.js",
     "termbridge": "./dist/apps/cli/main.js"

@@ -208,3 +208,7 @@ termbridge uninstall --purge
 ```
 
 卸载会停止受管终端并移除登录服务、命令入口和自身的 MCP/skill 配置；默认保留日志，`--purge` 额外删除状态目录。交接（启动、配置项、部署/回退、备份恢复、已知限制）见 [HANDOFF.md](docs/HANDOFF.md)。故障排查见 [TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md)。历史审查与修复记录见 [docs/archive/](docs/archive/README.md)。
+
+## 许可证
+
+[MIT](LICENSE)。可以自由使用、修改和再分发（包括商用），需保留版权声明和许可证文本。

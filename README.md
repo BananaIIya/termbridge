@@ -305,4 +305,4 @@ line from `~/.zshrc` yourself.
 
 ## License
 
-TODO: license not chosen yet. Until a LICENSE file is added, no license is granted.
+[MIT](LICENSE). You can use, modify and redistribute TermBridge, including commercially, as long as the copyright notice and license text are kept.

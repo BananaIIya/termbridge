@@ -6,7 +6,7 @@ class Termbridge < Formula
   desc "Let Codex see and drive agent CLIs in managed local terminals over MCP"
   homepage "https://github.com/BananaIIya/codex_terminal"
   version "0.1.0"
-  license "TODO" # MIT or Apache-2.0, matching LICENSE
+  license "MIT"
 
   on_arm do
     url "https://github.com/BananaIIya/codex_terminal/releases/download/v#{version}/termbridge-#{version}-darwin-arm64.tar.gz"

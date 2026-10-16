@@ -3,6 +3,7 @@ name = "termbridge-daemon"
 description = "TermBridge daemon (drop-in replacement for apps/daemon/main.ts)"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 publish.workspace = true
 build = "build.rs"
 

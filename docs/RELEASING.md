@@ -95,6 +95,9 @@ uses.
 
 ## Decisions before the first release
 
+- **License: decided.** MIT ([LICENSE](../LICENSE)), also declared in
+  `package.json`, the Cargo workspace, `.codex-plugin/plugin.json` and the
+  Homebrew draft.
 - **Code signing and notarization.** The arm64 binaries are only ad-hoc signed
   by the linker, and the x64 ones are unsigned. That's fine for `curl` and
   Homebrew installs. A browser download gets quarantined, and macOS will refuse
