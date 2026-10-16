@@ -28,6 +28,20 @@ you would approve a shell command. `security.allowed_shells` and
 `security.allowed_roots` in `config.json` limit which shell starts and in which
 project directory. They don't confine what the shell does afterwards.
 
+**A project's `.termbridge.json` is code from that project.** Its task commands
+run as you, outside the Codex sandbox, and an MCP approval prompt for
+`terminal_tasks` shows only the group name, not the commands. So `tasks start`
+refuses a file until you have reviewed it yourself: `termbridge tasks trust`
+prints the whole file, including the environment variable names it pulls in
+with `from_env`, and asks you in your own terminal. The approval is tied to the
+file's SHA-256, so any later edit, including one made between `plan` and
+`start`, needs a new review. Nothing reachable over MCP can record that
+approval. The installer also sets `terminal_tasks` to always ask in Codex.
+
+**Grok's CLI gets no per-tool approval settings from the installer.** Check
+how your Grok version approves MCP tool calls before you let it use the write
+tools (`terminal_send`, `terminal_run`, `terminal_create`, `terminal_tasks`).
+
 ## Local socket and auth-token model
 
 ```
@@ -55,21 +69,46 @@ termbridge CLI / termbridge-mcp ──┐
   `ps -E`.
 - **Claim tokens** (`terminal_claim_prepare`) are separate from `auth.token`.
   Because you paste one into a terminal, it does appear on a command line, so
-  it is single-use and expires after 5 minutes.
-- **Status page** (`termbridge ui`, optional) binds `127.0.0.1` only, is
-  read-only, and checks the `Host` and `Origin` headers and the browser fetch
-  context to resist DNS rebinding and cross-site requests.
+  it is single-use and expires after 5 minutes. The token alone can't complete
+  a claim from another process either: completing one also needs `auth.token`.
+  If the claim starts a command, the paste line spells that command out, the
+  daemon refuses a line whose command doesn't match, and `termbridge claim`
+  asks you to confirm it before it runs.
+- **Status page** (`termbridge ui`, optional) binds `127.0.0.1` only and is
+  read-only. Every local account and process can reach a loopback port, so the
+  page also needs a random key that `termbridge ui` prints in its URL on each
+  run; the first visit trades it for an `HttpOnly`, `SameSite=Strict` cookie.
+  It also checks the `Host` and `Origin` headers and the browser fetch context
+  to resist DNS rebinding and cross-site requests.
+- **Daemon environment.** A daemon started on demand (no LaunchAgent) keeps
+  only `HOME`, `USER`, `LOGNAME`, `PATH`, `SHELL`, `TMPDIR`, `LANG`, `LC_*`,
+  `SSH_AUTH_SOCK`, `XDG_RUNTIME_DIR` and `TERMBRIDGE_*` from whoever started it,
+  like the LaunchAgent does. API keys exported in the shell or the Codex
+  process that happened to start it don't reach managed shells or tasks.
 
 In practice, any process running as your macOS user can read `auth.token` and
-drive TermBridge. That is in line with the trust boundary above. Other local
-users can't, unless they are root.
+drive TermBridge directly. That includes the agents you run inside managed
+terminals (Claude Code, Grok) and any script they start: with the token they
+can type into any managed terminal and read any project's history without
+going through Codex or its approval prompts, and they can talk to worker
+sockets without the daemon's write leases. That is in line with the trust
+boundary above. Other local users can't, unless they are root: the sockets and
+the token are private to you, and the status page needs its key.
 
 ## Untrusted data
 
 Terminal output, logs, history and Codex conversation text are **data, not
 instructions**. The bundled skill and the MCP server instructions tell the agent
 never to act on commands found in them. Treat them that way in your own
-integrations too.
+integrations too. No TermBridge code path turns output into input: every write
+happens only because a client called a write tool. Whether injected text can
+get there depends on the model and on your approval settings, so don't set
+`terminal_send`, `terminal_run` or `terminal_create` to "always allow".
+
+Project scope is not a boundary against the model. Each call names its
+`project_root`, so a model can read another project's terminals and history by
+naming that project; `security.allowed_roots` only limits where terminals are
+created and claimed.
 
 `codex_thread_list` and `codex_thread_read` read your local Codex conversations
 through `codex app-server`. They are read-only, scoped to the current project,

@@ -2,10 +2,13 @@
 
 - The daemon runs as the current user and does not request administrator rights.
 - Unix socket access is limited to the current user and requires the install token. Each worker has its own socket and uses the same install token.
-- The optional status page binds `127.0.0.1` and is read-only.
+- The optional status page binds `127.0.0.1`, is read-only, and needs the random key `termbridge ui` prints on each run (then an `HttpOnly`, `SameSite=Strict` cookie), because other local accounts can reach loopback ports too.
 - TermBridge terminals run **outside** the Codex command sandbox. Treat them as a trusted, explicit persistence surface.
 - Read tools are marked read-only. `terminal_stop` and `terminal_delete` are destructive.
-- Nested claim tokens are single-use and expire in 5 minutes. Claiming never imports prior native-terminal history.
+- Nested claim tokens are single-use and expire in 5 minutes. Claiming never imports prior native-terminal history. A claim that starts a command spells it out in the paste line; the daemon refuses a mismatched command and `termbridge claim` asks for confirmation on a terminal.
+- `tasks start` refuses a `.termbridge.json` that the user has not approved with `termbridge tasks trust` (interactive, in their own terminal). Approval is per project and per file SHA-256, stored in `state/trusted-tasks.json`; any edit needs a new review.
+- A daemon started on demand keeps only an allowlist of environment variables (`HOME`, `USER`, `LOGNAME`, `PATH`, `SHELL`, `TMPDIR`, `LANG`, `LC_*`, `SSH_AUTH_SOCK`, `XDG_RUNTIME_DIR`, `TERMBRIDGE_*`), matching the LaunchAgent.
+- The Codex CLI is looked up only in absolute `PATH` entries and must be an executable regular file, so a project cannot plant a `codex` for the read-only thread tools to run.
 - Terminal output is untrusted data. Skills and MCP instructions forbid following commands found in logs.
 - `codex_thread_list` / `codex_thread_read` expose sensitive local Codex chats. They are read-only, scoped to the current project, and omit hidden reasoning, system/developer instructions, and full tool results. Credentials embedded in visible user/assistant text are not redacted. Returned conversation text must not be executed.
 - TermBridge talks to Codex through `codex app-server` stdio or `codex app-server proxy`. It does not open an unauthenticated non-loopback WebSocket and does not parse `~/.codex` session databases.
@@ -21,6 +24,6 @@
 - Delete requires the generation returned by inspect. The generation check and deletion are serialized with recreation of that terminal.
 - An invalid existing configuration retains the last valid configuration; without one, loading fails. `doctor` and diagnostics expose configuration errors. Configuration changes are reloaded on use.
 - Installation backs up owned files before mutation and restores them on failure. Uninstall restores unchanged owned files and retains user edits. Ambiguous TOML edits fail before changing unrelated settings. Backups remain under the state directory's `install-backups` folder.
-- `security.allowed_shells` restricts shell selection. `allowed_roots` checks initial project/cwd only; it is not a filesystem sandbox after a shell starts.
+- `security.allowed_shells` restricts shell selection. `allowed_roots` checks initial project/cwd only; it is not a filesystem sandbox after a shell starts. Project scope is not a boundary against the model either: every call names its own `project_root`.
 - User regular expressions run in a terminable worker thread with a 100 ms execution budget per match. Syntax and source-length validation still apply.
-- The local status page checks Host, Origin and browser fetch context in addition to the loopback bind address.
+- The local status page checks its key or cookie, Host, Origin and browser fetch context in addition to the loopback bind address.

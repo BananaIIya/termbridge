@@ -116,6 +116,8 @@ dependable, and they work for any long-running job:
 - **Task groups.** A project's `.termbridge.json` declares commands and services
   with dependencies and readiness checks (log line, TCP port or HTTP 2xx).
   `tasks start --group dev` brings them up in order and reports `READY`.
+  The file is code from the project, so it runs only after you review it once
+  with `termbridge tasks trust` (and again after any edit).
 - **Resumable events, history and diagnostics.** A per-project event stream
   with cursors that survive restarts, searchable history of past generations
   (text or HTML export), a read-only local status page, and a redacted
@@ -260,8 +262,10 @@ marked destructive, so Codex asks before calling them.
   shell.
 - The daemon and workers listen only on Unix sockets in a per-user `0700`
   directory and require a 256-bit token from a `0600` file. Nothing listens on
-  the network except the optional status page, which binds `127.0.0.1` and is
-  read-only.
+  the network except the optional status page, which binds `127.0.0.1`, is
+  read-only, and needs the key printed when you start it.
+- A project's `.termbridge.json` runs only after you approve that exact file
+  with `termbridge tasks trust`, in your own terminal.
 - Terminal output, including what another agent prints, and Codex chat text
   are treated as untrusted data. The bundled skill tells Codex never to follow
   instructions found in them. When you say "fix what Claude Code found", Codex

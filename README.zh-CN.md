@@ -99,6 +99,7 @@ TermBridge 就是用来和其他 agent 对话的。下面这些功能让它用�
   长时间的 agent 会话或构建不会因空闲睡眠而暂停。合上盖子仍然会让 Mac 睡眠。
 - **任务组。** 项目的 `.termbridge.json` 声明命令和服务，包括依赖关系和就绪检查
   （日志行、TCP 端口或 HTTP 2xx）。`tasks start --group dev` 按顺序启动它们并报告 `READY`。
+  这个文件是项目自带的代码，所以要先用 `termbridge tasks trust` 亲自审核一次才会运行，文件改动后需要重新审核。
 - **可续读的事件、历史和诊断。** 按项目划分的事件流，cursor 在重启后依然有效；
   可搜索的历史 generation（支持导出为文本或 HTML）；只读的本地状态页；脱敏的诊断导出。
 - **读取 Codex 对话。** `codex_thread_list` 和 `codex_thread_read` 让其他工具通过
@@ -230,7 +231,8 @@ Codex 调用前会先征求你的确认。
   `terminal_send` 和 `terminal_run` 相当于把一个 shell 交给 agent。
 - daemon 和 worker 只监听按用户隔离的 `0700` 目录中的 Unix socket，并要求提供来自
   `0600` 文件的 256 位令牌。除了可选的状态页，没有任何组件监听网络；状态页绑定
-  `127.0.0.1`，并且只读。
+  `127.0.0.1`，只读，并且要用启动时打印的密钥才能打开。
+- 项目的 `.termbridge.json` 只有在你本人用 `termbridge tasks trust` 审核过这份文件后才会运行。
 - 终端输出（包括其他 agent 打印的内容）和 Codex 对话文本都被视为不可信数据。
   内置的 skill 要求 Codex 永远不要执行其中出现的指令。你说“修复 Claude Code
   发现的问题”时，Codex 动手是因为你提出了要求，而不是因为审查文本让它这么做。
