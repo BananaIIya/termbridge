@@ -6,6 +6,7 @@ import { DaemonClient } from "../../packages/ipc-client/index.js";
 import { escapeHtml, type ActivityEvent, type CommandRun } from "../../packages/command-runs/index.js";
 import { atomicWriteFileSync } from "../../packages/fs-safe/index.js";
 import { resultExitCode } from "./result.js";
+import { reviewAndTrust } from "./task-trust.js";
 
 const option = (flag: string, fallback?: string): string | undefined => { const i = process.argv.indexOf(flag); return i >= 0 ? process.argv[i + 1] : fallback; };
 const flag = (name: string) => process.argv.includes(name);
@@ -48,14 +49,24 @@ export async function runExtensionCommand(client: DaemonClient, command: string,
     return true;
   }
   if (command === "tasks") {
-    if (sub === "plan" || sub === "start") {
+    if (sub === "trust") {
+      const result = await client.request<{ plan?: { project_root: string; file: string; digest: string } }>("tasks.plan", common);
+      if (!result.ok || !result.plan) { print(result); return true; }
+      if (!await reviewAndTrust(result.plan)) process.exitCode = 1;
+    } else if (sub === "plan" || sub === "start") {
       const operation = sub === "start" ? option("--operation-id") ?? randomUUID() : undefined;
-      const result = await client.request<{ group?: { group_id: string } }>(`tasks.${sub}`, { ...common, group: option("--group"), tasks: option("--tasks")?.split(","), operation_id: operation });
+      const params = { ...common, group: option("--group"), tasks: option("--tasks")?.split(","), operation_id: operation };
+      let result = await client.request<{ group?: { group_id: string }; code?: string; file?: string; digest?: string }>(`tasks.${sub}`, params);
+      // Starting from your own terminal is the moment to review an untrusted file.
+      if (sub === "start" && result.code === "AUTH_SCOPE_DENIED" && result.digest && process.stdin.isTTY && process.stdout.isTTY) {
+        const plan = await client.request<{ plan?: { project_root: string; file: string; digest: string } }>("tasks.plan", common);
+        if (plan.ok && plan.plan && await reviewAndTrust(plan.plan)) result = await client.request(`tasks.${sub}`, params);
+      }
       if (result.ok && result.group && flag("--wait")) await waitForGroup(client, project, result.group.group_id);
       else print({ ...result, ...(operation ? { operation_id: operation } : {}) });
     } else if (sub === "stop") print(await client.request("tasks.stop", { ...common, group_id: required("--group-id") }, 120000));
     else if (sub === "status" || !sub) print(await client.request("tasks.status", { ...common, group_id: option("--group-id") }));
-    else throw new Error("tasks supports plan, start, status and stop");
+    else throw new Error("tasks supports plan, trust, start, status and stop");
     return true;
   }
   return false;
@@ -187,6 +198,7 @@ export const EXTENSIONS_HELP = `
   termbridge wait-run --run-id ID [--timeout 30000]
   termbridge run-status --run-id ID
   termbridge runs [--id ID] [--generation N]
+  termbridge tasks trust   review .termbridge.json yourself; start refuses an unreviewed file
   termbridge tasks plan|start [--group NAME|--tasks a,b] [--operation-id KEY] [--wait]
   termbridge tasks status [--group-id ID]
   termbridge tasks stop --group-id ID

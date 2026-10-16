@@ -311,6 +311,8 @@ test("project tasks run to completion and stop their own terminals", async () =>
   const plan = await call("tasks.plan");
   assert.deepEqual(plan.plan.order, ["prep", "main"]);
   assert.doesNotMatch(JSON.stringify(plan), /hidden-literal/);
+  const { recordTaskTrust } = await import("../../apps/cli/task-trust.js");
+  recordTaskTrust(plan.plan.project_root, plan.plan.digest);
   const started = await call("tasks.start", { operation_id: "conf-tasks" });
   assert.equal(started.ok, true, JSON.stringify(started));
   const deadline = Date.now() + 30000;

@@ -286,6 +286,39 @@ fn parse_url(text: &str) -> Option<Url> {
     Some(Url { scheme, host, port: if port == 0 { default_port } else { port }, path, credentials })
 }
 
+/// Where `termbridge tasks trust` records the .termbridge.json files a person
+/// reviewed: `{"version":1,"entries":[{"project_root","digest",...}]}`.
+pub fn task_trust_file() -> PathBuf {
+    crate::layout::state_root().join("state").join("trusted-tasks.json")
+}
+
+/// A plan runs only when a person approved this exact file content for this
+/// project. The digest covers the whole file, so any edit after the review
+/// (or between plan and start) needs a new review. An MCP client cannot
+/// record trust: only the CLI writes this file, after an interactive prompt.
+pub fn plan_trusted(plan: &TaskPlan) -> bool {
+    let Ok(text) = std::fs::read_to_string(task_trust_file()) else { return false };
+    let Ok(store) = serde_json::from_str::<Value>(&text) else { return false };
+    store["entries"].as_array().is_some_and(|entries| {
+        entries.iter().any(|entry| entry["project_root"].as_str() == Some(plan.project_root.as_str()) && entry["digest"].as_str() == Some(plan.digest.as_str()))
+    })
+}
+
+/// Tests stand in for the person running `termbridge tasks trust`.
+#[cfg(test)]
+pub fn trust_for_test(project: &str) {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let plan = load_task_plan(project, None, None).expect("plan");
+    let file = task_trust_file();
+    let mut store = std::fs::read_to_string(&file).ok().and_then(|text| serde_json::from_str::<Value>(&text).ok()).unwrap_or_else(|| serde_json::json!({ "version": 1, "entries": [] }));
+    if let Some(entries) = store["entries"].as_array_mut() {
+        entries.push(serde_json::json!({ "project_root": plan.project_root, "digest": plan.digest }));
+    }
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, store.to_string()).unwrap();
+}
+
 /// loadTaskPlan.
 pub fn load_task_plan(project: &str, group: Option<&str>, tasks: Option<&[String]>) -> Result<TaskPlan, String> {
     let root = std::fs::canonicalize(project).map_err(|e| node_fs_error(&e, "realpath", Path::new(project)))?;

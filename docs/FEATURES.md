@@ -55,10 +55,13 @@ termbridge runs --project . --id ID
 
 ```sh
 termbridge tasks plan --project . --group dev
+termbridge tasks trust --project .   # 亲自审核整份文件；文件改动后需重新审核
 termbridge tasks start --project . --group dev --operation-id dev-001 --wait
 termbridge tasks status --project . --group-id GROUP_ID
 termbridge tasks stop --project . --group-id GROUP_ID
 ```
+
+`.termbridge.json` 里的命令以你的身份在 Codex 沙箱外运行，Codex 的审批框只显示任务组名。所以未审核或审核后被改过的文件，`tasks start` 一律返回 `AUTH_SCOPE_DENIED` 并给出 `trust_command`；审核只能在交互式终端里由你本人完成，MCP 无法代为记录。从自己的终端运行 `tasks start` 时，会直接弹出审核。
 
 `plan` 只检查并返回执行顺序。启动前验证依赖、循环、目录和全部环境引用；依赖按拓扑顺序依次启动，共有依赖只执行一次。最多 30 个任务，配置文件最多 1 MiB，单条命令最多 64 KiB。任务名最多 24 个字符。`cwd` 必须是项目内部目录，符号链接逃逸也会拒绝。任务配置不能设置保留的 `TERMBRIDGE_*` 变量。
 

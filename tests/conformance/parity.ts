@@ -146,7 +146,10 @@ async function scenario(): Promise<Step[]> {
     await call("claim.complete.invalid", "terminal.claim_complete", { token: "nope", project_root });
     await call("tasks.plan.missing", "tasks.plan", { project_root });
     fs.writeFileSync(path.join(home, ".termbridge.json"), JSON.stringify({ version: 1, tasks: { build: { command: "printf 'TASK%s\\n' DONE", env: { A: "secret" } } } }));
-    await call("tasks.plan", "tasks.plan", { project_root });
+    const plan = await call("tasks.plan", "tasks.plan", { project_root });
+    // Out of band, as the person running `termbridge tasks trust` would.
+    const { recordTaskTrust } = await import("../../apps/cli/task-trust.js");
+    recordTaskTrust(plan.plan.project_root, plan.plan.digest);
     const started = await call("tasks.start", "tasks.start", { operation_id: "parity-tasks", project_root });
     const deadline = Date.now() + 15000;
     let status = await client.request<any>("tasks.status", { group_id: started.group?.group_id, project_root });

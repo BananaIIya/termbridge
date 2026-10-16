@@ -17,6 +17,7 @@ const { DaemonClient } = await import("../../packages/ipc-client/index.js");
 const { readWorkerMeta } = await import("../../packages/worker-meta/index.js");
 const { quotePosixArg } = await import("../../packages/platform/index.js");
 const { killHomeWorkers } = await import("../helpers/cleanup.js");
+const { recordTaskTrust } = await import("../../apps/cli/task-trust.js");
 const cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => { while (cleanups.length) await cleanups.pop()!(); });
 after(() => fs.rmSync(base, { recursive: true, force: true }));
@@ -52,8 +53,13 @@ async function setup(daemonEnv: Record<string, string> = {}) {
       await sleep(100);
     }
   }
+  /** Stand in for the person running `termbridge tasks trust` on the current file. */
+  async function trust() {
+    const result = await call("tasks.plan"); assert.equal(result.ok, true, result.message);
+    recordTaskTrust(result.plan.project_root, result.plan.digest);
+  }
   return {
-    home, project, call, create, run, finished, list, row, active, reachable,
+    home, project, call, create, run, finished, list, row, active, reachable, trust,
     async restart() {
       const live = (await list()).filter(entry => entry.reachable).map(entry => entry.id);
       const shutdown = await client.request("daemon.shutdown", { kill_workers: false }, 5000);
@@ -214,6 +220,7 @@ test("task groups respect dependencies, environment references and HTTP readines
     check: { command: node(`if(!require('fs').existsSync(${JSON.stringify(marker)}))process.exit(3)`), depends_on: ["api"] }
   }, groups: { dev: ["check"] } }));
   const plan = await h.call("tasks.plan", { group: "dev" }); assert.deepEqual(plan.plan.order, ["prepare", "api", "check"]); assert.doesNotMatch(JSON.stringify(plan), /private-env-fixture/);
+  await h.trust();
   const operation = randomUUID(), started = await h.call("tasks.start", { group: "dev", operation_id: operation });
   assert.equal(started.ok, true, JSON.stringify(started));
   const group = await waitGroup(h, started.group.group_id); assert.equal(group.status, "READY", JSON.stringify(group));
@@ -228,8 +235,10 @@ test("task groups respect dependencies, environment references and HTTP readines
 test("task configuration failures create nothing and readiness failures leave explicit recoverable ownership", { timeout: 20000 }, async () => {
   const h = await setup();
   fs.writeFileSync(path.join(h.project, ".termbridge.json"), JSON.stringify({ version: 1, tasks: { missing: { command: "echo never", env: { KEY: { from_env: "TB_MISSING_ENV_REFERENCE_123" } } } } }));
+  await h.trust();
   assert.equal((await h.call("tasks.start", { operation_id: randomUUID() })).ok, false); assert.equal((await h.active()).length, 0);
   fs.writeFileSync(path.join(h.project, ".termbridge.json"), JSON.stringify({ version: 1, tasks: { slow: { type: "service", command: node("setInterval(()=>{},1000)"), ready: { type: "log", pattern: "never-ready", timeout_ms: 200 } }, later: { command: "echo never", depends_on: ["slow"] } } }));
+  await h.trust();
   const started = await h.call("tasks.start", { operation_id: randomUUID() }); const group = await waitGroup(h, started.group.group_id);
   assert.equal(group.status, "FAILED", JSON.stringify(group)); assert.equal(group.tasks[1].terminal_id, null); assert.ok(group.tasks[0].terminal_id);
   assert.equal((await h.call("tasks.stop", { group_id: group.group_id })).group.status, "STOPPED");
@@ -238,6 +247,7 @@ test("task configuration failures create nothing and readiness failures leave ex
 test("stopping an old task group refuses to kill a replacement generation", { timeout: 20000 }, async () => {
   const h = await setup();
   fs.writeFileSync(path.join(h.project, ".termbridge.json"), JSON.stringify({ version: 1, tasks: { one: { command: joinedOutput("TASK_", "DONE") } } }));
+  await h.trust();
   const started = await h.call("tasks.start", { operation_id: randomUUID() }); const group = await waitGroup(h, started.group.group_id);
   assert.equal(group.status, "COMPLETED");
   const id = group.tasks[0].terminal_id, name = (await h.row(id))!.name;
@@ -276,6 +286,7 @@ test("a daemon restart during task orchestration retains ownership and never rep
     slow: { type: "service", command: node("setInterval(()=>{},1000)"), ready: { type: "log", pattern: "not-ready", timeout_ms: 10000 } },
     later: { command: joinedOutput("NEVER_", "RUN"), depends_on: ["slow"] }
   } }));
+  await h.trust();
   const started = await h.call("tasks.start", { operation_id: "restart-group" });
   let group = started.group;
   const deadline = Date.now() + 10000;
@@ -293,6 +304,7 @@ for (const readiness of ["log", "port"] as const) test(`service ${readiness} rea
   const command = readiness === "log" ? node("console.log('LOG_READY');setInterval(()=>{},1000)") : node(`require('net').createServer(s=>s.end()).listen(${port},'127.0.0.1')`);
   const ready = readiness === "log" ? { type: "log", pattern: "LOG_READY", timeout_ms: 5000 } : { type: "port", port, timeout_ms: 5000 };
   fs.writeFileSync(path.join(h.project, ".termbridge.json"), JSON.stringify({ version: 1, tasks: { service: { type: "service", command, ready } } }));
+  await h.trust();
   const started = await h.call("tasks.start", { operation_id: randomUUID() }); const group = await waitGroup(h, started.group.group_id);
   assert.equal(group.status, "READY", JSON.stringify(group));
   await h.call("terminal.stop", { id: group.tasks[0].terminal_id, generation: 1, force: true });
@@ -300,4 +312,17 @@ for (const readiness of ["log", "port"] as const) test(`service ${readiness} rea
   while (current.status === "READY" && Date.now() < deadline) { await sleep(100); current = (await h.call("tasks.status", { group_id: group.group_id })).group; }
   assert.equal(current.status, "FAILED");
   assert.ok((await h.call("terminal.events")).events.some((event: any) => event.kind === "tasks.failed"));
+});
+
+test("an unreviewed or edited .termbridge.json never starts, and the refusal names the trust command", async () => {
+  const h = await setup(), marker = path.join(h.project, "ran");
+  fs.writeFileSync(path.join(h.project, ".termbridge.json"), JSON.stringify({ version: 1, tasks: { one: { command: `touch ${quote(marker)}` } } }));
+  const refused = await h.call("tasks.start", { operation_id: randomUUID() });
+  assert.equal(refused.ok, false); assert.equal(refused.code, "AUTH_SCOPE_DENIED");
+  assert.match(refused.trust_command, /^termbridge tasks trust --project /);
+  await h.trust();
+  fs.writeFileSync(path.join(h.project, ".termbridge.json"), JSON.stringify({ version: 1, tasks: { one: { command: `touch ${quote(marker)}; echo edited` } } }));
+  assert.equal((await h.call("tasks.start", { operation_id: randomUUID() })).code, "AUTH_SCOPE_DENIED");
+  await sleep(300);
+  assert.equal(fs.existsSync(marker), false); assert.equal((await h.active()).length, 0);
 });

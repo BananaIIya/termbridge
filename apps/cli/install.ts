@@ -179,6 +179,9 @@ approval_mode = "approve"
 
 [mcp_servers.termbridge.tools.terminal_delete]
 approval_mode = "approve"
+
+[mcp_servers.termbridge.tools.terminal_tasks]
+approval_mode = "approve"
 `.trim();
 }
 
