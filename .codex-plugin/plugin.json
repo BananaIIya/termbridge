@@ -1,7 +1,7 @@
 {
   "name": "termbridge",
   "version": "0.1.0",
-  "description": "Persistent local terminals for Codex via MCP",
+  "description": "Let Codex see and drive agent CLIs and other programs in managed local terminals via MCP",
   "license": "MIT",
   "keywords": [
     "terminal",
@@ -15,8 +15,8 @@
   "mcpServers": "./.mcp.json",
   "interface": {
     "displayName": "TermBridge",
-    "shortDescription": "Cross-chat persistent terminals",
-    "longDescription": "Keeps zsh/bash sessions on macOS alive across chats. The plugin bundles the TermBridge skill and a local STDIO MCP server. Terminals run outside the Codex sandbox.",
+    "shortDescription": "Read and drive other agents' terminals",
+    "longDescription": "Lets Codex read and type into managed zsh/bash terminals on macOS, such as one running Claude Code or Grok, and keeps them alive across chats. The plugin bundles the TermBridge skill and a local STDIO MCP server. Terminals run outside the Codex sandbox.",
     "category": "Productivity",
     "capabilities": [
       "Read",

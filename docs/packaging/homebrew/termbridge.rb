@@ -3,7 +3,7 @@
 # Release exists; fill in the version and sha256 values from its SHA256SUMS.
 # See docs/RELEASING.md for the caveats.
 class Termbridge < Formula
-  desc "Persistent local terminals for Codex over MCP"
+  desc "Let Codex see and drive agent CLIs in managed local terminals over MCP"
   homepage "https://github.com/BananaIIya/codex_terminal"
   version "0.1.0"
   license "TODO" # MIT or Apache-2.0, matching LICENSE

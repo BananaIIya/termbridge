@@ -2,6 +2,17 @@
 
 [English](README.md)
 
+**让 Codex 看到并操作你终端里运行的其他 agent（Claude Code / Grok / Kimi 等）。**
+
+在 Codex 旁边的终端里跑 Claude Code 之类的 agent CLI 时，Codex 看不到那个终端：Claude Code 审查完，结果得手动复制给 Codex。TermBridge 把这个终端变成受管终端，Codex 通过 MCP 直接读取屏幕、等待输出，并可以向它发送后续提示，不再需要复制粘贴。
+
+```sh
+termbridge attach-or-create --name review --project .   # 在 Codex 终端面板或 Terminal.app 中执行
+claude                                                   # 在受管 shell 里启动 Claude Code
+```
+
+然后在 Codex 里说“读取 review 终端里 Claude Code 的审查结果并修复”。Codex 会调用 `terminal_inspect` / `terminal_wait` / `terminal_read` 读取结果，用 `terminal_send` 回复它。也可以让 Codex 调用 `terminal_claim_prepare`，把一条一次性命令粘贴到已打开的终端里。持久化、daemon 重启后存活、运行记录、写租约等是在此基础上的支撑功能，下文详述。
+
 给 Codex 用的本机持久终端桥，当前支持 **macOS 上的 zsh / bash**。daemon 和 worker 是 Rust 二进制（与之前 TypeScript 版的性能、内存、体积对照见 [TS_VS_RUST.md](docs/TS_VS_RUST.md)）；CLI 与 MCP server 仍是 Node。Windows（PowerShell / ConPTY / 原生标签捕获）不在本版本，最后可运行代码在 [attic/](attic/README.md)，历史说明见 [WINDOWS.md](docs/WINDOWS.md)。
 
 在 MacBook 上运行开发服务器、构建、仿真或 watch：每个受管终端有独立 Worker、真正的 PTY、增量日志和屏幕快照。切换聊天、关闭 Codex、重启 TermBridge daemon 后，可以继续连接同一会话。普通短命令仍使用 Codex 内置 exec/shell。

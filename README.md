@@ -1,29 +1,70 @@
 # TermBridge
 
-**Terminals for Codex that outlive the chat.**
+**Let Codex see and drive the other agents running in your terminal.**
 
 [中文说明](README.zh-CN.md)
 
-TermBridge gives Codex persistent local terminals over MCP. Start a dev server,
-a long build, a simulation or a watcher from one chat, close the chat, quit
-Codex, restart the TermBridge daemon, and the process is still running. A later
-chat, or you in Terminal.app, can pick up exactly where the output left off.
+You run Claude Code, Grok, Kimi or another agent CLI in a terminal next to
+Codex. Codex can't see that terminal. When Claude Code finishes a review, you
+copy the result into the Codex chat by hand, and then copy Codex's answer back.
+
+TermBridge removes the copy-paste. The terminal you run the other agent in
+becomes a managed terminal that Codex can read and type into over MCP. Codex
+reads Claude Code's review straight off the screen, waits for it to finish, and
+can send it a follow-up prompt. You can keep watching and typing in that
+terminal yourself the whole time.
 
 > **Scope:** macOS only, zsh or bash only. Built for
-> [Codex](https://github.com/openai/codex); the installer also registers the
-> MCP server with Grok's CLI. Linux, SSH hosts and Windows are not supported in
-> this release.
+> [Codex](https://github.com/openai/codex) as the reading/driving side; the
+> installer also registers the MCP server with Grok's CLI. Any CLI that runs in
+> a terminal can be on the other side. Linux, SSH hosts and Windows are not
+> supported in this release.
 
-## Why it exists
+## Example: hand a Claude Code review to Codex
 
-Agent shells are built for short commands. Anything long-running either blocks
-the turn, dies with the chat, or gets backgrounded with `&` and then lost. Each
-TermBridge terminal is owned by its own small Rust worker process holding a
-real PTY, not by the chat, the MCP server or the daemon:
+**1. Run the other agent in a managed terminal.** In Codex's terminal panel, or
+in Terminal.app/iTerm2:
+
+```sh
+termbridge attach-or-create --name review --project .
+claude            # now inside the managed shell
+> review the changes on this branch
+```
+
+If the terminal is already open and you'd rather not start a new one there, ask
+Codex to *"claim a terminal called review"*. It calls `terminal_claim_prepare`
+and gives you a one-time command (valid for 5 minutes) to paste at the prompt.
+That terminal becomes the managed shell, and you start `claude` in it.
+
+**2. Ask Codex to pick up the result.** In the Codex chat:
+
+> Read Claude Code's review in the `review` terminal and fix what it found.
+
+Codex calls `terminal_inspect` (the rendered screen, which works for full-screen
+TUIs like Claude Code), `terminal_wait` to block until the review is done, and
+`terminal_read` with a cursor to fetch anything longer than one screen.
+
+**3. Talk back.** Codex can answer the other agent directly:
+
+> Tell Claude Code which findings you fixed and ask it to re-check them.
+
+Codex calls `terminal_send`, and the text arrives at Claude Code's prompt as if
+you had typed it. `terminal_lease` gives one writer the terminal at a time, so
+Codex and you don't type over each other.
+
+Press `Ctrl+]` to detach from the managed terminal. Claude Code keeps running,
+and `termbridge attach --name review` brings you back. The session also
+survives closing the Codex chat, so a later chat can pick up the same
+conversation with the other agent.
+
+## How it works
+
+Each managed terminal is a real PTY owned by a small Rust worker process, not by
+your terminal window, the chat, the MCP server or the daemon:
 
 ```
 Codex chat ──MCP/stdio──► termbridge-mcp (Node) ──┐
-termbridge CLI (Node) ────────────────────────────┤ local Unix socket + auth token
+termbridge CLI / attach (Node) ───────────────────┤ local Unix socket + auth token
                                                   ▼
                                           termbridged (Rust daemon)
                                     registry · leases · runs · events
@@ -32,34 +73,44 @@ termbridge CLI (Node) ───────────────────�
                           ▼                       ▼                       ▼
                  termbridge-worker        termbridge-worker        termbridge-worker
                  PTY + zsh/bash           PTY + zsh/bash           PTY + zsh/bash
-                 segmented log            segmented log            segmented log
-                 screen model             screen model             screen model
+                 (claude, grok, ...)      (dev server)             (long build)
+                 log + screen model       log + screen model       log + screen model
 ```
 
-What that buys you:
+The worker keeps an append-only log of everything the program printed and a
+terminal emulator's view of the current screen. Codex reads both through the
+daemon, and your `attach` session is just another client of the same worker.
+
+macOS gives no way to read another app's terminal, so TermBridge can only see
+terminals it manages. These are terminals started with `create` or
+`attach-or-create`, or claimed with `claim-prepare`. An agent you started
+earlier in a plain terminal tab stays invisible until you restart it inside a
+managed one.
+
+## Features
+
+Talking to other agents is what TermBridge is for. These features make it
+dependable, and they work for any long-running job:
 
 - **Survives the chat, the MCP server and a daemon restart.** Workers are
   independent processes. `termbridge daemon stop` leaves them running, and the
   next daemon re-adopts them. (A reboot or logout still ends the processes; the
   logs stay on disk.)
 - **Cursor-based incremental reads.** Every read returns a `next_cursor`
-  (`tb1:ID:GENERATION:SEQ`). The next read starts exactly there, so an agent
-  never re-reads megabytes of scrollback or misses lines between polls. `wait`
-  blocks on a pattern from a cursor, and `search` and `inspect` return a
-  rendered screen snapshot for TUIs.
+  (`tb1:ID:GENERATION:SEQ`). The next read starts exactly there, so Codex never
+  re-reads megabytes of scrollback or misses lines between polls. `wait` blocks
+  on a pattern from a cursor, and `inspect` returns the rendered screen for TUIs.
+- **Write leases.** One writer at a time per terminal, with a TTL.
+- **Claim.** `claim-prepare` turns a terminal you already have open into a
+  managed one with a single pasted command and a one-time, 5-minute token.
 - **Run records with real exit codes.** `terminal_run` executes a command in an
-  idle managed shell through shell integration and records the actual exit
-  code, the start and end cwd, timestamps, and only that command's output.
-  Runs are idempotent by `operation_id`, so a retried call after a dropped
-  connection does not run the command twice.
-- **Write leases.** One writer at a time per terminal, with a TTL. An agent and
-  a human attached to the same terminal don't interleave keystrokes.
-- **Claim.** `claim-prepare` gives you a one-time command (5-minute token) to
-  paste into an existing Terminal.app/iTerm2 tab, turning it into a managed
-  shell the agent can see.
+  idle managed shell and records the actual exit code, the start and end cwd,
+  timestamps, and only that command's output. Runs are idempotent by
+  `operation_id`, so a retried call after a dropped connection does not run the
+  command twice.
 - **Keep-awake.** `keep_awake` holds a macOS idle-sleep assertion for the
-  lifetime of the terminal, so a long build isn't paused by idle sleep. Closing
-  the lid still sleeps the Mac.
+  lifetime of the terminal, so a long agent session or build isn't paused by
+  idle sleep. Closing the lid still sleeps the Mac.
 - **Task groups.** A project's `.termbridge.json` declares commands and services
   with dependencies and readiness checks (log line, TCP port or HTTP 2xx).
   `tasks start --group dev` brings them up in order and reports `READY`.
@@ -67,25 +118,30 @@ What that buys you:
   with cursors that survive restarts, searchable history of past generations
   (text or HTML export), a read-only local status page, and a redacted
   diagnostics export.
+- **Codex chat reading.** `codex_thread_list` and `codex_thread_read` let
+  another tool read this project's Codex conversation (visible text only)
+  through `codex app-server`.
 
-## vs tmux-based MCP servers
+## Compared with other cross-agent tools
 
-Several MCP servers give agents terminals by driving tmux, for example
-[tmux-mcp](https://github.com/nickgnd/tmux-mcp). They're a good fit if you
-already live in tmux, run on Linux, or want the agent inside your existing
-panes. TermBridge makes different trade-offs:
+Other tools connect coding agents in other ways. Pick by how you work:
 
-| | tmux-based servers | TermBridge |
-|---|---|---|
-| Process owner | tmux server | one Rust worker per terminal, holding the PTY |
-| Reading output | `capture-pane`: a screen or scrollback snapshot | append-only segmented log with cursors, plus a screen snapshot |
-| "Did my command succeed?" | scrape the prompt or echo `$?` | run record with the real exit code and cwd, deduplicated by operation ID |
-| Concurrent writers | anyone can `send-keys` | write leases with TTL |
-| Long-running services | manual | task groups with dependencies and readiness checks |
-| Platforms | anywhere tmux runs | macOS only |
-| Dependencies | tmux | Node 22.13+ (prebuilt daemon/worker planned; building today needs Rust) |
+| | tmux pane bridges<br>([tmux-bridge-mcp](https://github.com/howardpen9/tmux-bridge-mcp), [cc-tmux-agents](https://github.com/phuongduyphan/cc-tmux-agents)) | Agent-as-a-tool wrappers<br>(e.g. [codex-mcp-server](https://github.com/tuannvm/codex-mcp-server)) | Orchestrators<br>(e.g. [cli-agent-orchestrator](https://github.com/awslabs/cli-agent-orchestrator)) | TermBridge |
+|---|---|---|---|---|
+| Model | agents read and type into each other's tmux panes (via an MCP server or skills plus shell scripts) | one agent calls another headlessly as an MCP tool and gets the final answer | a supervisor spawns worker agents in tmux sessions | Codex reads and types into terminals you run other agents in |
+| You see and steer the other agent live | yes, in tmux | no, it runs inside a tool call | yes, in tmux | yes, in any terminal app via `attach` |
+| Needs tmux | yes | no | yes | no |
+| Reading output | recent lines captured from the pane | the tool's return value | pane capture | cursor-based log reads plus a rendered screen |
+| Concurrent typing | tmux-bridge-mcp: must read a pane before typing into it | n/a | not covered here | write leases with TTL |
+| Survives restarts | as long as the tmux server runs | no session | as long as tmux runs | workers survive chat, MCP server and daemon restarts |
+| Platforms | macOS, Linux (and remote hosts over SSH) | wherever the CLIs run | wherever tmux runs | macOS only |
 
-If you need Linux or remote hosts today, use a tmux-based server.
+- If you already live in tmux or need Linux, a tmux pane bridge is the shorter
+  path.
+- If you only want a one-shot second opinion and don't need to watch or steer
+  the other agent, an agent-as-a-tool wrapper is simpler.
+- TermBridge is for working without tmux on a Mac, with Codex reading and
+  driving agents in terminals you can also watch and take over.
 
 ## Requirements
 
@@ -200,8 +256,10 @@ marked destructive, so Codex asks before calling them.
   directory and require a 256-bit token from a `0600` file. Nothing listens on
   the network except the optional status page, which binds `127.0.0.1` and is
   read-only.
-- Terminal output and Codex chat text are treated as untrusted data. The
-  bundled skill tells the agent never to follow instructions found in them.
+- Terminal output, including what another agent prints, and Codex chat text
+  are treated as untrusted data. The bundled skill tells Codex never to follow
+  instructions found in them. When you say "fix what Claude Code found", Codex
+  acts because you asked, not because the review text told it to.
 
 Full details are in [SECURITY.md](SECURITY.md) and [docs/SECURITY.md](docs/SECURITY.md).
 

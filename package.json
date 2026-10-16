@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Persistent local terminals for Codex via MCP",
+  "description": "Let Codex see and drive agent CLIs and other programs in managed local terminals via MCP",
   "bin": {
     "termbridge-mcp": "./dist/apps/mcp-server/main.js",
     "termbridge": "./dist/apps/cli/main.js"
