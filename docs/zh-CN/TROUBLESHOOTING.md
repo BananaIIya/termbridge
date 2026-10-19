@@ -17,6 +17,8 @@
 | `TERMINAL_LIMIT` | 已达到 `terminal.max_total`（默认 24）。先 `stop --force` / `delete` 再 create。`daemon stop` 不杀 worker，重启仍占名额。 |
 | `RESOURCE_EXHAUSTED` | 单条 IPC 连接超过 32 个 in-flight，或 OS 返回 EMFILE/ENOSPC/ENOMEM。失败不排队；检查 `ulimit -n`、磁盘和 `daemon.log`。 |
 | `DAEMON_INTERNAL_ERROR`，或消息与参数无关的 `INVALID_ARGUMENT` | daemon 处理请求时内部出错，不是参数问题，不要改参数重试。`daemon.log` 中有 `ipc METHOD failed (rpc CODE): ...`，`termbridge diagnostics log --kind ipc_request` 中该请求的 code 为 `DAEMON_INTERNAL_ERROR`。 |
+| `CONFIG_INVALID` | `config.json` 存在但无法使用（JSON 无效、类型错误或取值越界）。修复前 daemon 拒绝创建终端、claim 和启动任务组，并跳过日志清理；读取、停止和删除仍可用。错误消息和 `termbridge doctor` 会给出文件与错误。未知字段只产生警告。 |
+| `DAEMON_INTERNAL_ERROR` | daemon 处理请求时内部出错，不是参数问题，改参数没用；查看 `daemon.log` 和 `termbridge diagnostics log --kind ipc_request`。 |
 | 错误消息 `Method not found: ...` 或 `FEATURE_UNAVAILABLE` | 通常是 CLI/MCP 与 daemon 版本不一致；重新 `install` 并重启 daemon。 |
 | 需要备份/恢复 | 见下方[备份与恢复](#备份与恢复)。 |
 | `Daemon instance is busy` | 另一个 daemon 仍持有实例锁，可能暂时无响应。等待其恢复后重试；不要删除 `run/daemon-lock.sqlite` 或 socket 强行启动第二个实例。 |
@@ -26,7 +28,6 @@
 | socket 路径过长 | 默认是 `/tmp/termbridge-UID/termbridge-v1-HASH.sock`；如设置 `XDG_RUNTIME_DIR`，确保完整 socket 路径短于 104 字节。 |
 | 后台任务在睡眠时暂停 | 正常系统行为。macOS 上用 `terminal_create` 的 `keep_awake`（CLI `--keep-awake`）可以挡住*空闲*睡眠；合盖睡眠和系统重启后的进程恢复仍然不在承诺范围内。 |
 
-<!-- TODO(lead): daemon 给所有 JSON-RPC 错误附加 data.code INVALID_ARGUMENT（native/daemon/src/ipc.rs:521），ipc-client 的 mapRpcError 优先使用 data.code，所以客户端目前看不到 FEATURE_UNAVAILABLE / DAEMON_INTERNAL_ERROR。若修复，简化这两行。 -->
 
 ```sh
 launchctl print "gui/$(id -u)/io.termbridge.daemon"
