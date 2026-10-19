@@ -786,10 +786,23 @@ async fn flush_until_idle(shared: &Shared, ms: u64, require_eof: bool) {
     shared.borrow_mut().pump.closed = was_closed;
 }
 
+/// A requested orderly shutdown commonly makes zsh exit(1) or bash die on
+/// SIGHUP. Those are successful terminal shutdowns; keep unexpected codes,
+/// SIGKILL and unknown results intact. Natural exits and force stops stay raw.
+fn terminal_exit_status(teardown: Option<Teardown>, code: Option<i64>, sig: i32) -> (Option<i64>, i32) {
+    let shutdown = matches!(teardown, Some(Teardown::Shutdown | Teardown::Sigterm | Teardown::Orphaned));
+    if shutdown && ((sig == 0 && matches!(code, Some(0 | 1))) || (code.is_none() && matches!(sig, libc::SIGHUP | libc::SIGTERM))) {
+        (Some(0), 0)
+    } else {
+        (code, sig)
+    }
+}
+
 /// Flush, checkpoint and close the journal, then announce the exit. Every
 /// orderly exit announces; the daemon records LOST only when a worker dies
 /// without getting here (SIGKILL, or a critical task panicking in `supervise`).
-pub async fn finalize_exit(shared: Shared, code: Option<i64>, sig: i32) {
+pub async fn finalize_exit(shared: Shared, raw_code: Option<i64>, raw_sig: i32) {
+    let (code, sig) = terminal_exit_status(shared.borrow().lifecycle.teardown(), raw_code, raw_sig);
     {
         let mut w = shared.borrow_mut();
         if !w.lifecycle.begin_finalize(code) {
@@ -848,6 +861,8 @@ pub async fn finalize_exit(shared: Shared, code: Option<i64>, sig: i32) {
                 "outcome": reason,
                 "announced": true,
                 "exit_code": code,
+                "raw_exit_code": raw_code,
+                "raw_exit_signal": if raw_sig != 0 { Value::from(raw_sig) } else { Value::Null },
                 "exit_signal": if sig != 0 { Value::from(sig) } else { Value::Null },
                 "output_complete": output_complete,
                 "output_unread": output_unread,
@@ -1152,6 +1167,22 @@ const DEAD_SOCKET_RECHECK_MS: u64 = 150;
 mod tests {
     use super::*;
     use std::time::Instant;
+
+    #[test]
+    fn orderly_shutdown_normalizes_hangup_but_preserves_failures() {
+        for teardown in [Teardown::Shutdown, Teardown::Sigterm, Teardown::Orphaned] {
+            assert_eq!(terminal_exit_status(Some(teardown), Some(1), 0), (Some(0), 0));
+            assert_eq!(terminal_exit_status(Some(teardown), None, libc::SIGHUP), (Some(0), 0));
+            assert_eq!(terminal_exit_status(Some(teardown), None, libc::SIGTERM), (Some(0), 0));
+            assert_eq!(terminal_exit_status(Some(teardown), Some(7), 0), (Some(7), 0));
+            assert_eq!(terminal_exit_status(Some(teardown), None, libc::SIGKILL), (None, libc::SIGKILL));
+            assert_eq!(terminal_exit_status(Some(teardown), None, 0), (None, 0));
+        }
+        for teardown in [None, Some(Teardown::ForceStop)] {
+            assert_eq!(terminal_exit_status(teardown, Some(1), 0), (Some(1), 0));
+            assert_eq!(terminal_exit_status(teardown, None, libc::SIGHUP), (None, libc::SIGHUP));
+        }
+    }
 
     #[test]
     fn short_output_is_never_paced() {

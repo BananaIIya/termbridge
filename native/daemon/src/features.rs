@@ -522,6 +522,8 @@ impl Daemon {
                     "output_complete" => row.output_complete.map(|v| v != 0),
                     "unpersisted_bytes" => row.unpersisted_bytes,
                     "reconnect_attempts" => reconnect.attempts,
+                    "reconnect_failures" => reconnect.consecutive_failures,
+                    "reconnect_refusal" => reconnect.last_refusal,
                     "last_error" => reconnect.last_error,
                     "last_error_at" => reconnect.last_error_at,
                     "last_connected_at" => reconnect.last_connected_at,

@@ -230,9 +230,12 @@ for (const failPing of [1, 2]) test(`failed adoption ping ${failPing} releases e
   assert.match(String(entry.last_error ?? ""), /handshake failed|pid mismatch/, `the handshake failure must be reported: ${JSON.stringify(entry)}`);
   assert.equal(entry.worker, null);
   assert.equal(sockets.size, 0, "no socket may stay open after a failed handshake");
+  const records = fs.readFileSync(path.join(home, "diagnostics.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
+  const failure = records.find((entry) => entry.kind === "reconnect" && entry.id === id && entry.outcome === "failed");
+  assert.equal(failure?.reason.message, "handshake failed", "the persisted log must retain the actual error");
 });
 
-for (const code of [0, 7, null]) test(`terminal exit preserves ${code === null ? "signal" : `code ${code}`} across persistence and inspect`, { skip: code === null && process.platform === "win32" }, async () => {
+for (const code of [0, 1, 7, null]) test(`terminal exit preserves ${code === null ? "signal" : `code ${code}`} across persistence and inspect`, { skip: code === null && process.platform === "win32" }, async () => {
   const { id, generation } = await create(`exit-result-${code ?? "signal"}`);
   const sent = await client().request("terminal.send", { id, generation, text: code === null ? "kill -KILL $$" : `exit ${code}`, submit: true, project_root: home });
   assert.equal(sent.ok, true, sent.message);
@@ -251,6 +254,33 @@ for (const code of [0, 7, null]) test(`terminal exit preserves ${code === null ?
   assert.equal(completion!.exit_code, code);
   assert.equal(completion!.exit_signal, code === null ? 9 : null);
   assert.equal(completion!.termination_reason, code === null ? "signal" : "exit");
+});
+
+for (const shell of ["/bin/zsh", "/bin/bash"]) test(`${shell}: orderly shutdown reports success in the registry, exit file and diagnostics`, { timeout: 30000 }, async () => {
+  await shutdownKeepingWorkers();
+  daemon = await startDaemon(home, { TERMBRIDGE_SHELL: shell });
+  const { id } = await create(`shutdown-${path.basename(shell)}`);
+  const meta = readWorkerMeta(id)!;
+  const worker = new WorkerClient(meta.pipe);
+  try {
+    await worker.request("send", { text: "printf 'SHUTDOWN_%s\\n' 'READY'", submit: true });
+    await poll(() => worker.request<{ recent_output: string }>("inspect"), (r) => r.recent_output.includes("SHUTDOWN_READY"), "shell must reach its prompt");
+    await worker.request("shutdown");
+  } finally { worker.close(); }
+  const exited = await poll(() => row(id), (r) => r.status === "EXITED", "shutdown must be recorded");
+  assert.equal(exited.exit_code, 0);
+  assert.equal(exited.exit_signal, null);
+  assert.equal(exited.termination_reason, "shutdown");
+  const completion = readTerminalExit(id, 1)!;
+  assert.equal(completion.exit_code, 0);
+  assert.equal(completion.exit_signal, null);
+  assert.equal(completion.termination_reason, "shutdown");
+  const records = fs.readFileSync(path.join(home, "diagnostics.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
+  const exit = records.find((entry) => entry.kind === "worker_exit" && entry.id === id);
+  assert.ok(exit, "shutdown diagnostics must be persisted");
+  assert.equal(exit.exit_code, 0);
+  assert.equal(exit.raw_exit_code, shell.endsWith("zsh") ? 1 : null);
+  assert.equal(exit.raw_exit_signal, shell.endsWith("bash") ? 1 : null);
 });
 
 test("a shell that exits while the daemon is disconnected recovers its final result", { timeout: 40000 }, async () => {

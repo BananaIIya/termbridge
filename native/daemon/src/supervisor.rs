@@ -42,7 +42,7 @@ pub enum StartOutcome {
 }
 
 fn classify_error(message: &str) -> Value {
-    // The error class, never its text beyond a code-like token.
+    // The coarse class, plus the concrete cause for the local diagnostics log.
     let lower = message.to_lowercase();
     let kind = if lower.contains("timeout") || lower.contains("timed out") {
         "timeout"
@@ -53,7 +53,19 @@ fn classify_error(message: &str) -> Value {
     } else {
         "error"
     };
-    json!({ "name": "Error", "code": kind })
+    json!({ "name": "Error", "code": kind, "message": message })
+}
+
+/// Both handshake pings must come from the worker the metadata names: a pid or
+/// generation that changes between them means another process took the socket.
+fn check_identity(identity: &PingReply, generation: u64, pid: u64) -> Result<(), String> {
+    if identity.generation != generation {
+        return Err(format!("worker generation mismatch: expected {generation}, found {}", identity.generation));
+    }
+    if identity.pid != pid {
+        return Err(format!("worker pid mismatch during handshake: expected {pid}, found {}", identity.pid));
+    }
+    Ok(())
 }
 
 impl Daemon {
@@ -73,8 +85,20 @@ impl Daemon {
         });
     }
 
+    /// Counters for the terminal's current generation; a respawned generation
+    /// never inherits the previous one's failures or backoff.
     pub fn connection_diagnostics(&self, id: &str) -> ConnectionStats {
-        self.reconnect_stats.borrow().get(id).cloned().unwrap_or_default()
+        let stats = self.reconnect_stats.borrow().get(id).cloned().unwrap_or_default();
+        match self.registry.get(id) {
+            Some(row) if stats.generation != row.generation => ConnectionStats { generation: row.generation, ..Default::default() },
+            _ => stats,
+        }
+    }
+
+    /// The row is still this terminal's current, active generation. A delete or
+    /// respawn can finish while a reconnect awaits I/O.
+    fn is_current(&self, row: &TerminalRow) -> bool {
+        self.registry.get(&row.id).is_some_and(|current| current.generation == row.generation && matches!(current.status.as_str(), state::RUNNING | state::DETACHED))
     }
 
     pub async fn recover(self: &Rc<Self>) -> usize {
@@ -171,6 +195,9 @@ impl Daemon {
     }
 
     pub async fn reconnect(self: &Rc<Self>, row: &TerminalRow) -> bool {
+        if !self.is_current(row) {
+            return false;
+        }
         let existing = self.reconnect_in_flight.borrow().get(&row.id).cloned();
         if let Some(flight) = existing {
             return flight.wait().await;
@@ -188,9 +215,12 @@ impl Daemon {
 
     /// Only background readopt counts failures: a client polling inspect or
     /// attach must not push a terminal toward READOPT_GIVE_UP_AFTER.
-    fn note_readopt_failure(&self, id: &str) {
+    fn note_readopt_failure(&self, row: &TerminalRow) {
+        if !self.is_current(row) {
+            return;
+        }
         let now = termbridge_common::util::now_ms();
-        if let Some(stats) = self.reconnect_stats.borrow_mut().get_mut(id) {
+        if let Some(stats) = self.reconnect_stats.borrow_mut().get_mut(&row.id).filter(|stats| stats.generation == row.generation) {
             stats.consecutive_failures = stats.consecutive_failures.saturating_add(1);
             stats.retry_at = now + readopt_delay_ms(stats.consecutive_failures);
         }
@@ -208,6 +238,9 @@ impl Daemon {
         let attempts = {
             let mut stats = self.reconnect_stats.borrow_mut();
             let entry = stats.entry(row.id.clone()).or_default();
+            if entry.generation != row.generation {
+                *entry = ConnectionStats { generation: row.generation, ..Default::default() };
+            }
             entry.attempts += 1;
             entry.attempts
         };
@@ -287,12 +320,7 @@ impl Daemon {
         }));
         client.connect(3000).await?;
         let identity: PingReply = client.call("ping", json!({}), 2500).await?;
-        if identity.generation != generation {
-            return Err(format!("worker generation mismatch: expected {generation}, found {}", identity.generation));
-        }
-        if identity.pid != meta.pid {
-            return Err("worker pid mismatch during handshake".into());
-        }
+        check_identity(&identity, generation, meta.pid)?;
         let protocol = check_protocol(&identity)?;
         if let Some(previous) = self.live(id) {
             previous.client.close();
@@ -321,6 +349,7 @@ impl Daemon {
             tokio::task::spawn_local(async move { daemon.ensure_body_subscribed(&sub_id).await });
         }
         let watermark: PingReply = client.call("ping", json!({}), 2500).await?;
+        check_identity(&watermark, generation, meta.pid)?;
         if let Some(seq) = watermark.durable_seq.filter(|s| *s > 0) {
             self.note_output(id, seq as i64);
         }
@@ -634,7 +663,7 @@ impl Daemon {
                 continue;
             }
             if !self.reconnect(&row).await {
-                self.note_readopt_failure(&row.id);
+                self.note_readopt_failure(&row);
                 self.give_up_readopt(&row).await;
             }
         }
@@ -885,5 +914,77 @@ mod tests {
             let _ = child.kill();
             let _ = child.wait();
         }
+    }
+
+    #[test]
+    fn a_respawned_generation_does_not_inherit_reconnect_failures() {
+        let (daemon, registry, id) = stuck_terminal(None);
+        block_on(async {
+            for _ in 0..READOPT_GIVE_UP_AFTER {
+                daemon.readopt_pending(u64::MAX).await;
+            }
+            assert_eq!(daemon.connection_diagnostics(&id).consecutive_failures, READOPT_GIVE_UP_AFTER);
+            assert_eq!(status(&registry, &id), state::DETACHED);
+
+            assert!(daemon.states.mark_respawned(&id, 2, &[], None).unwrap());
+            let fresh = daemon.connection_diagnostics(&id);
+            assert_eq!(fresh.generation, 2);
+            assert_eq!((fresh.attempts, fresh.consecutive_failures, fresh.retry_at), (0, 0, 0), "generation 2 must start with a fresh budget");
+            // Generation 1's row is stale now: reconnecting it does nothing.
+            let mut stale = registry.get(&id).unwrap();
+            stale.generation = 1;
+            assert!(!daemon.reconnect(&stale).await);
+            assert_eq!(daemon.connection_diagnostics(&id).attempts, 0);
+        });
+        registry.close();
+    }
+
+    #[test]
+    fn a_handshake_identity_change_fails_adoption_and_closes_the_socket() {
+        use termbridge_common::protocol::{encode_frame, FrameParser};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UnixListener;
+        for (mismatch, fail_ping) in [("pid", 1), ("generation", 1), ("pid", 2), ("generation", 2)] {
+            let (daemon, registry, id) = stuck_terminal(None);
+            block_on(async {
+                let meta = disk::read_worker_meta(&id).unwrap();
+                let _ = std::fs::remove_file(&meta.pipe);
+                let listener = UnixListener::bind(&meta.pipe).unwrap();
+                let server = tokio::task::spawn_local(async move {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let mut parser = FrameParser::default();
+                    let mut buf = [0u8; 4096];
+                    let mut pings = 0;
+                    loop {
+                        let n = stream.read(&mut buf).await.unwrap();
+                        if n == 0 { break; }
+                        for request in parser.push(&buf[..n]).unwrap() {
+                            pings += 1;
+                            let reply = json!({ "jsonrpc": "2.0", "id": request["id"], "result": {
+                                "pid": meta.pid + u64::from(mismatch == "pid" && pings == fail_ping),
+                                "generation": 1 + u64::from(mismatch == "generation" && pings == fail_ping),
+                                "protocol_version": termbridge_common::contract::WORKER_PROTOCOL_VERSION
+                            }});
+                            stream.write_all(&encode_frame(&reply)).await.unwrap();
+                        }
+                    }
+                });
+                assert!(!daemon.reconnect(&registry.get(&id).unwrap()).await);
+                let stats = daemon.connection_diagnostics(&id);
+                assert!(stats.last_error.as_deref().is_some_and(|e| e.contains(&format!("{mismatch} mismatch"))), "{mismatch} at ping {fail_ping}: {:?}", stats.last_error);
+                assert!(!daemon.has_live(&id), "{mismatch} at ping {fail_ping} left the impostor published");
+                // The socket is closed, so the fake worker's read loop ends.
+                tokio::time::timeout(Duration::from_secs(2), server).await.unwrap().unwrap();
+                let _ = std::fs::remove_file(&meta.pipe);
+            });
+            registry.close();
+        }
+    }
+
+    #[test]
+    fn diagnostic_errors_keep_the_concrete_cause() {
+        let message = "connect /tmp/worker.sock: Connection refused (os error 61)";
+        assert_eq!(classify_error(message), json!({ "name": "Error", "code": "error", "message": message }));
+        assert_eq!(classify_error("worker RPC timeout")["code"], "timeout");
     }
 }

@@ -143,6 +143,8 @@ pub struct LiveWorker {
 
 #[derive(Clone, Default)]
 pub struct ConnectionStats {
+    /// The terminal generation these counters describe; a respawn starts fresh.
+    pub generation: u64,
     pub attempts: u64,
     pub last_error: Option<String>,
     pub last_error_at: Option<u64>,

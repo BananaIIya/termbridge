@@ -97,3 +97,25 @@ What differs by design:
 | `ping.cache` with `TERMBRIDGE_CACHE_STATS` | per-cache counters | an empty object |
 | `runtime` | Node version in `node` | `node: "rust-daemon <version>"`, plus `daemon_impl` |
 | Client socket send buffer | the system default (8 KB on macOS) | 256 KB, so one burst of relayed output frames does not trip the 16 KiB high-water mark |
+
+## Reconnect limits
+
+Background readopt retries a disconnected worker with exponential backoff,
+from three seconds up to a five-minute cap. Only background readopt counts
+toward the limit; clients polling inspect, attach or send never push a terminal
+toward it. After eight consecutive failures the terminal stops reading as
+`RUNNING`:
+
+- A refusal that proves the worker gone (`no_meta`, `pid_gone`,
+  `identity_mismatch`), when the registry's own pid and start time do not prove
+  it alive, reaps the terminal: `LOST`, or `EXITED` if it left an exit record.
+- Anything else, such as a live worker that does not answer or metadata naming
+  another socket, leaves it `DETACHED`. Its processes are never signalled, and
+  it keeps being retried at the capped delay, so it recovers once the cause
+  goes away.
+
+Both handshake pings must report the generation and pid the metadata names.
+Counters belong to one generation; a respawned terminal starts with a fresh
+budget. `terminal.diagnostics` reports `reconnect_attempts`,
+`reconnect_failures`, `reconnect_refusal` and `last_error`, and reconnect
+failure logs carry the concrete error in `reason.message`.

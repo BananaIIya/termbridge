@@ -105,8 +105,10 @@ the wait ends as soon as nothing is left). Interactive zsh and bash ignore
 SIGTERM, so before this every stop waited out the full grace period and
 SIGKILLed the shell; now the shell exits in milliseconds and runs its own exit
 handling (history file, logout hooks) instead of being killed mid-session.
-zsh then reports exit code 1 and bash signal 1, where both used to report
-signal 9. `termination_reason` is unchanged. The wait does not block the event
+On orderly shutdown, zsh's hangup exit code 1 and bash's hangup signal 1
+are reported as terminal exit code 0 with no exit signal. Diagnostics retain
+`raw_exit_code` and `raw_exit_signal`. Natural exits, force stops, unexpected
+exit codes and SIGKILL keep their actual results. `termination_reason` is unchanged. The wait does not block the event
 loop, so the PTY keeps being read while the shell writes its way out.
 
 What is ended, by worker:
