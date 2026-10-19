@@ -41,7 +41,10 @@ impl Daemon {
         let independent = crate::procs::independence_report().await;
         let is_independent = independent["independent"].as_bool().unwrap_or(false);
         let listed = self.list(&project.display, false);
-        let (bytes, segments) = crate::disk::disk_usage();
+        let (bytes, segments) = match crate::journal::blocking(|_| Ok(crate::disk::disk_usage())).await {
+            Ok(usage) => usage,
+            Err(error) => return crate::results::fail(code::WORKER_UNREACHABLE, &error),
+        };
         let config = self.config();
         let env: std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString> = std::env::vars_os().collect();
         let shell = match termbridge_common::shell::resolve_shell(&env) {

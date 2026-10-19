@@ -969,7 +969,7 @@ impl StoreView {
     /// offsets count UTF-16 code units, as JavaScript strings do, so both
     /// workers cut a long line at the same places and return the same hits.
     /// `query_len` is in UTF-16 code units too.
-    fn lines(&self, start: u64, query_len: usize, emit: &mut dyn FnMut(Line) -> ControlFlow<()>) {
+    fn lines(&self, start: u64, query_len: usize, deadline: Instant, emit: &mut dyn FnMut(Line) -> ControlFlow<()>) -> Result<(), String> {
         let window = (64 * 1024).max(query_len * 2);
         let overlap = 4096usize.max(query_len);
         let mut pending = String::new();
@@ -979,6 +979,7 @@ impl StoreView {
         let mut carry: Vec<u8> = Vec::new();
         let mut seen: HashSet<(u64, usize)> = HashSet::new();
         let mut stopped = false;
+        let mut expired = false;
         let mut push = |seq: u64, ts: u64, text: &str, at: usize, stopped: &mut bool| {
             if seen.insert((seq, at)) && emit(Line { seq, ts, text: text.to_string() }).is_break() {
                 *stopped = true;
@@ -986,6 +987,12 @@ impl StoreView {
         };
         let mut parser = crate::ansi::AnsiStripper::default();
         visit_events(self.events.iter(), &self.segments, &self.log_dir, self.latest_seq, start, &mut |event| {
+            // ANSI control strings can consume many records without emitting
+            // any lines. Budget raw traversal, not just batches of plain text.
+            if Instant::now() >= deadline {
+                expired = true;
+                return ControlFlow::Break(());
+            }
             if pending.is_empty() && carry.is_empty() {
                 seq = event.seq;
                 ts = event.ts;
@@ -1030,8 +1037,11 @@ impl StoreView {
             }
             ControlFlow::Continue(())
         });
+        if expired || Instant::now() >= deadline {
+            return Err("Search query exceeded its execution budget".into());
+        }
         if stopped {
-            return;
+            return Ok(());
         }
         if !carry.is_empty() {
             pending.push_str(&parser.push(&String::from_utf8_lossy(&carry)));
@@ -1039,6 +1049,7 @@ impl StoreView {
         if !pending.is_empty() {
             push(seq, ts, &pending, offset, &mut stopped);
         }
+        Ok(())
     }
 
     /// `deadline` is fixed when the request arrives, so time spent queued for a
@@ -1067,7 +1078,7 @@ impl StoreView {
             }
             Ok(())
         };
-        self.lines(from_seq.unwrap_or(self.oldest_seq), query.encode_utf16().count(), &mut |line| {
+        self.lines(from_seq.unwrap_or(self.oldest_seq), query.encode_utf16().count(), deadline, &mut |line| {
             chars += line.text.len();
             batch.push(line);
             if chars >= 256 * 1024 || batch.len() >= 4096 {
@@ -1081,7 +1092,7 @@ impl StoreView {
                 }
             }
             ControlFlow::Continue(())
-        });
+        })?;
         if let Some(error) = failure {
             return Err(error);
         }
@@ -1109,6 +1120,15 @@ fn snippet_around(text: &str, query: &str, regex: Option<&Regex>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expired_search_rejects_control_only_output_without_waiting_for_plain_lines() {
+        with_home(|dir| {
+            let mut store = Store::open(dir, 1024, 1024 * 1024).unwrap();
+            store.append(b"\x1b]0;hidden control payload", None).unwrap();
+            assert!(matches!(store.view().search("missing", None, None, 1, Instant::now()), Err(error) if error.contains("budget")));
+        });
+    }
 
     fn with_home<F: FnOnce(&Path)>(f: F) {
         let dir = std::env::temp_dir().join(format!("tb-rust-store-{}", crate::paths::random_hex(6)));

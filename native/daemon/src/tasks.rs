@@ -7,7 +7,6 @@ use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use serde_json::{Map, Value};
-use termbridge_common::store::Store;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::obj;
@@ -449,8 +448,7 @@ pub async fn task_ready(task: &ProjectTask, id: &str, generation: u64) -> bool {
     let Some(ready) = &task.ready else { return true };
     match &ready.kind {
         ReadyKind::Log(pattern) => {
-            let Some(store) = Store::open_read_only(&crate::layout::log_dir_for(id, generation)) else { return false };
-            crate::sessions::store_search(&store, pattern, None, None, 1).is_ok_and(|hits| !hits.is_empty())
+            crate::journal::search(crate::layout::log_dir_for(id, generation), pattern.clone(), None, 1).await.is_ok_and(|hits| hits.is_some_and(|hits| !hits.is_empty()))
         }
         ReadyKind::Port(port) => {
             let address = SocketAddr::from(([127, 0, 0, 1], *port as u16));

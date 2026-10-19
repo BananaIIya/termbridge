@@ -48,7 +48,7 @@ pub async fn kill_tree_if_started(pid: Option<i64>, started_at: Option<i64>, han
     if !matches_start_strict(pid, started_at) {
         return false;
     }
-    kill_tree(pid as i32, hangup).await;
+    kill_tree(Identity { pid: pid as i32, started_at: started_at.map(|time| time as u64) }, hangup).await;
     true
 }
 
@@ -68,24 +68,29 @@ fn signal_group(pid: i32, sig: libc::c_int) {
 
 /// SIGHUP (when asked) and SIGTERM to the tree and its group, a grace period
 /// that does not block, then SIGKILL for whatever is left.
-pub async fn kill_tree(pid: i32, hangup: bool) {
-    if !process_exists(pid) {
+async fn kill_tree(root: Identity, hangup: bool) {
+    let pid = root.pid;
+    if !root.still_same() {
         return;
     }
     let mut targets = descendants(pid);
     targets.reverse();
-    if hangup {
+    if hangup && root.still_same() {
         signal(pid, libc::SIGHUP);
         signal_targets(&targets, libc::SIGHUP);
     }
     signal_targets(&targets, libc::SIGTERM);
-    signal_group(pid, libc::SIGTERM);
+    if root.still_same() {
+        signal_group(pid, libc::SIGTERM);
+    }
     let deadline = Instant::now() + Duration::from_millis(1500);
     while Instant::now() < deadline && (process_exists(pid) || targets.iter().any(|t| process_exists(t.pid))) {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     signal_targets(&targets, libc::SIGKILL);
-    signal_group(pid, libc::SIGKILL);
+    if root.still_same() {
+        signal_group(pid, libc::SIGKILL);
+    }
 }
 
 thread_local! {

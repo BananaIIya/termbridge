@@ -4,13 +4,11 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use serde::Deserialize;
 use serde_json::Value;
-use termbridge_common::paths::atomic_write;
 use termbridge_common::store::{load_or_rebuild_index_with, SegmentMeta, StoreIndex};
 
 use crate::layout::{checkpoint_path, exit_file_path, log_dir_for, logs_root, run_directory, screens_root, worker_boot_dir, worker_boot_path, worker_meta_path, workers_dir};
@@ -59,7 +57,7 @@ pub fn read_worker_meta(id: &str) -> Option<WorkerMeta> {
 }
 
 pub fn remove_worker_meta(id: &str) {
-    let _ = fs::remove_file(worker_meta_path(id));
+    remove_owned_file(&worker_meta_path(id));
 }
 
 /// `<id>.json` directly in the workers directory; logs and old boot files are not metas.
@@ -195,12 +193,12 @@ pub fn list_log_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     let Ok(terminals) = fs::read_dir(logs_root()) else { return dirs };
     for terminal in terminals.flatten() {
-        if !terminal.path().is_dir() {
+        if !terminal.file_type().is_ok_and(|kind| kind.is_dir()) {
             continue;
         }
         let Ok(generations) = fs::read_dir(terminal.path()) else { continue };
         for generation in generations.flatten() {
-            if generation.path().is_dir() {
+            if generation.file_type().is_ok_and(|kind| kind.is_dir()) {
                 dirs.push(generation.path());
             }
         }
@@ -215,7 +213,9 @@ fn written_at(segment: &SegmentMeta) -> u64 {
 fn write_index(dir: &Path, index: &StoreIndex) {
     if let Ok(mut json) = serde_json::to_vec(index) {
         json.push(b'\n');
-        let _ = atomic_write(&dir.join("index.json"), &json, false);
+        if let Ok(relative) = dir.join("index.json").strip_prefix(crate::layout::state_root()) {
+            let _ = crate::owned_files::write(&crate::layout::state_root(), relative, &json);
+        }
     }
 }
 
@@ -225,6 +225,7 @@ fn segment_bytes_on_disk(dir: &Path) -> u64 {
         .unwrap_or(0)
 }
 
+#[derive(Default)]
 pub struct SweepResult {
     pub deleted_segments: u64,
     pub deleted_dirs: u64,
@@ -232,27 +233,27 @@ pub struct SweepResult {
 
 /// sweepRetention: drop directories past max age, then the oldest segments
 /// until the total fits, never touching a directory a live worker owns.
-pub fn sweep_retention(max_disk_bytes: f64, max_age_ms: f64, protect: &HashSet<PathBuf>) -> SweepResult {
+pub fn sweep_retention(max_disk_bytes: f64, max_age_ms: f64, dirs: &[PathBuf], protect: &HashSet<PathBuf>) -> SweepResult {
     let now = termbridge_common::util::now_ms();
-    let dirs = list_log_dirs();
     let mut indexes: HashMap<PathBuf, StoreIndex> = HashMap::new();
     let mut deleted_dirs = 0;
-    for dir in &dirs {
+    for dir in dirs {
         if protect.contains(dir) {
             continue;
         }
-        let index = load_or_rebuild_index_with(dir, true);
+        let index = load_or_rebuild_index_with(dir, false);
         let newest = index.segments.last().map(written_at).unwrap_or(0);
         if newest > 0 && (now.saturating_sub(newest)) as f64 > max_age_ms {
-            let _ = fs::remove_dir_all(dir);
-            deleted_dirs += 1;
+            if remove_owned(dir) {
+                deleted_dirs += 1;
+            }
         } else {
             indexes.insert(dir.clone(), index);
         }
     }
     let mut candidates: Vec<(PathBuf, SegmentMeta)> = Vec::new();
     let mut total = 0u64;
-    for dir in &dirs {
+    for dir in dirs {
         if !dir.exists() {
             continue;
         }
@@ -273,7 +274,7 @@ pub fn sweep_retention(max_disk_bytes: f64, max_age_ms: f64, protect: &HashSet<P
         if (total as f64) <= max_disk_bytes {
             break;
         }
-        if fs::remove_file(dir.join(&segment.file)).is_ok() || !dir.join(&segment.file).exists() {
+        if remove_owned_file(&dir.join(&segment.file)) {
             total = total.saturating_sub(segment.bytes);
             deleted_segments += 1;
             removed.entry(dir).or_default().insert(segment.file.clone());
@@ -305,41 +306,34 @@ pub fn sweep_screen_checkpoints(protect: &HashSet<String>) {
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
         if !protect.contains(&name) {
-            let _ = fs::remove_dir_all(entry.path());
+            remove_owned(&entry.path());
         }
     }
 }
 
-fn chmod_tree(dir: &Path) {
-    if fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).is_err() {
-        return;
-    }
-    let Ok(entries) = fs::read_dir(dir) else { return };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            chmod_tree(&path);
-        } else {
-            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
-        }
-    }
+fn remove_owned(target: &Path) -> bool {
+    target.strip_prefix(crate::layout::state_root()).is_ok_and(|relative| crate::owned_files::remove(&crate::layout::state_root(), relative).is_ok())
+}
+
+fn remove_owned_file(target: &Path) -> bool {
+    target.strip_prefix(crate::layout::state_root()).is_ok_and(|relative| crate::owned_files::remove_file(&crate::layout::state_root(), relative).is_ok())
 }
 
 /// True when logs, screens and command dirs for this id are gone.
 pub fn remove_terminal_files(id: &str, generation: u64) -> bool {
     let commands = run_directory(id, generation).parent().map(Path::to_path_buf).unwrap_or_default();
     let targets = [logs_root().join(id), screens_root().join(id), commands];
-    for target in &targets {
-        if target.exists() {
-            chmod_tree(target);
-            let _ = fs::remove_dir_all(target);
-        }
+    // Evaluate every tree even when one fails. Only a successful unlink (or
+    // ENOENT) means absent; dangling links and permission failures are distinct.
+    let mut removed = true;
+    for target in targets {
+        removed &= remove_owned(&target);
     }
-    targets.iter().all(|target| !target.exists())
+    removed
 }
 
 pub fn discard_worker_boot(id: &str) {
-    let _ = fs::remove_file(worker_boot_path(id));
+    remove_owned_file(&worker_boot_path(id));
 }
 
 /// Boot files older than `max_age_ms`, and `<id>.boot.json` left by older builds.
@@ -357,7 +351,7 @@ pub fn sweep_stale_worker_boots(max_age_ms: u64) -> usize {
             if now - mtime < max_age_ms as f64 {
                 continue;
             }
-            if fs::remove_file(entry.path()).is_ok() {
+            if remove_owned_file(&entry.path()) {
                 removed += 1;
             }
         }

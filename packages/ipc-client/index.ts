@@ -24,6 +24,7 @@ import { processExists, startDetachedProcess } from "../process-control/index.js
 import { recordThrottled } from "../diagnostics/index.js";
 import { readOrCreateToken } from "../auth/index.js";
 import { readPidFile } from "../fs-safe/index.js";
+import { loadConfig } from "../config/index.js";
 
 export class DaemonClient {
   private readonly session: IpcSession;
@@ -69,8 +70,8 @@ export class DaemonClient {
     throw lastError instanceof Error ? lastError : new Error("daemon not reachable");
   }
 
-  async ensureDaemon(): Promise<void> {
-    await ensureDaemonRunning(this);
+  async ensureDaemon(options: { explicitStart?: boolean } = {}): Promise<void> {
+    await ensureDaemonRunning(this, options);
   }
 
   close(): void {
@@ -78,15 +79,20 @@ export class DaemonClient {
   }
 }
 
-export async function ensureDaemonRunning(client?: DaemonClient): Promise<void> {
+export async function ensureDaemonRunning(client?: DaemonClient, options: { explicitStart?: boolean } = {}): Promise<void> {
   const probe = client ?? new DaemonClient();
   try {
+    const config = loadConfig();
+    const automaticStart = config.daemon.autostart && config.daemon.start_mode !== "manual";
     const pid = readPidFile();
-    if (pid && processExists(pid.pid)) {
+    if ((pid && processExists(pid.pid)) || (!automaticStart && !options.explicitStart)) {
       try {
         await probe.ensureReady(2000);
         return;
-      } catch {
+      } catch (error) {
+        if (!automaticStart && !options.explicitStart) {
+          throw Object.assign(new Error("Daemon is unavailable and automatic startup is disabled; run termbridge daemon start explicitly.", { cause: error }), { code: ReasonCode.DAEMON_UNAVAILABLE });
+        }
         // fall through to restart
       }
     }
@@ -302,7 +308,8 @@ export function mapRpcError(raw: JsonRpcFailure): ReturnType<typeof failResult> 
 }
 
 export function startDaemonDetached(): number | undefined {
-  if (process.platform === "darwin") {
+  const mode = loadConfig().daemon.start_mode;
+  if (process.platform === "darwin" && mode === "launch_agent") {
     try {
       const file = launchAgentPlistPath();
       if (fs.existsSync(file)) {

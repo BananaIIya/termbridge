@@ -269,15 +269,29 @@ test("events long poll wakes for completion and CLI cursor files resume without 
   const second = await cli(h, ["events", "--cursor-file", file]); assert.equal(second.code, 0); assert.equal(second.result.events.length, 0);
 });
 
-test("deleting without retained logs removes command bodies and historical files", async () => {
-  const h = await setup(), id = await h.create();
-  const started = await h.run(id, joinedOutput("DELETE_", "BODY")); await h.finished(started.run.run_id);
+for (const keepLogs of [false, true]) test(`deletion applies keep_logs=${keepLogs} to initial commands, runs and all generations`, async () => {
+  const h = await setup();
+  const created = await h.call("terminal.create", { name: "initial-command", command: "printf INITIAL_GENERATION_ONE" });
+  assert.equal(created.ok, true, created.message);
+  const id = created.terminal.id;
+  assert.equal((await h.call("terminal.stop", { id, generation: 1, force: true })).ok, true);
+  const next = await h.call("terminal.create", { name: "initial-command", command: "printf INITIAL_GENERATION_TWO" });
+  assert.equal(next.terminal.generation, 2);
+  const started = await h.run(id, joinedOutput("DELETE_", "BODY"), randomUUID(), 2); await h.finished(started.run.run_id);
   assert.ok(fs.existsSync(path.join(h.home, "state", "commands", id)));
-  assert.equal((await h.call("terminal.delete", { generation: 1, id })).ok, true);
+  const deleted = await h.call("terminal.delete", { generation: 2, id, keep_logs: keepLogs });
+  assert.equal(deleted.ok, true, deleted.message);
+  assert.equal(deleted.logs_retained, keepLogs);
+  const history = await h.call("terminal.history", { id });
+  assert.equal(history.generations.length, 2);
+  for (const entry of history.generations) {
+    assert.equal(entry.command, keepLogs ? `printf INITIAL_GENERATION_${entry.generation === 1 ? "ONE" : "TWO"}` : null);
+    assert.equal(entry.logs_available, keepLogs);
+  }
   const forgotten = await h.call("terminal.wait_run", { run_id: started.run.run_id, timeout_ms: 0 });
-  assert.equal(forgotten.ok, false, JSON.stringify(forgotten));
-  assert.equal(fs.existsSync(path.join(h.home, "state", "commands", id)), false);
-  assert.equal((await h.call("terminal.history_read", { id, generation: 1 })).ok, false);
+  assert.equal(forgotten.ok, keepLogs, JSON.stringify(forgotten));
+  assert.equal(fs.existsSync(path.join(h.home, "state", "commands", id)), keepLogs);
+  assert.equal((await h.call("terminal.history_read", { id, generation: 1 })).ok, keepLogs);
 });
 
 test("a daemon restart during task orchestration retains ownership and never replays pending tasks", async () => {

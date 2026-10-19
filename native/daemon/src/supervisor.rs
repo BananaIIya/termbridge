@@ -466,15 +466,22 @@ impl Daemon {
         let meta = disk::read_worker_meta(id);
         let row = self.registry.get(id);
         if let Some(expected) = expected_generation {
-            if row.as_ref().map(|r| r.generation) != Some(expected) {
+            if row.as_ref().map(|r| r.generation) != Some(expected) || live.as_ref().is_some_and(|live| live.generation != expected) || meta.as_ref().is_some_and(|meta| meta.generation != expected) {
                 return Err("Shutdown targeted an old generation".into());
             }
         }
         if let Some(live) = &live {
             let _ = live.client.request("shutdown", json!({}), 2000).await;
         }
-        let pid = live.as_ref().map(|l| l.worker_pid).or(meta.as_ref().map(|m| m.pid as i64));
-        let started_at = live.as_ref().and_then(|l| l.worker_started_at).or(meta.as_ref().and_then(|m| m.started_at.map(|s| s as i64)));
+        // Keep each PID paired with its own identity; never combine an old
+        // metadata timestamp with a different live/registry process.
+        let (pid, started_at) = if let Some(live) = &live {
+            (Some(live.worker_pid), live.worker_started_at)
+        } else if let Some(meta) = &meta {
+            (Some(meta.pid as i64), meta.started_at.map(|s| s as i64))
+        } else {
+            (row.as_ref().and_then(|r| r.worker_pid), row.as_ref().and_then(|r| r.worker_started_at))
+        };
         let still_owned = |candidate: Option<i64>, identity: Option<i64>| -> bool {
             let Some(candidate) = candidate else { return false };
             if !procs::exists(candidate) {
@@ -491,20 +498,18 @@ impl Daemon {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         }
-        let forced = still_owned(pid, started_at);
-        kill_tree_if_started(pid, started_at, false).await;
-        if let Some(row) = &row {
-            kill_tree_if_started(row.pid, row.pid_started_at, true).await;
-        }
-        if let Some(meta) = &meta {
-            kill_tree_if_started(meta.pty_pid.map(|p| p as i64), meta.pty_started_at.map(|s| s as i64), true).await;
-        }
         let targets = [
-            (pid, started_at),
-            (row.as_ref().and_then(|r| r.pid), row.as_ref().and_then(|r| r.pid_started_at)),
-            (meta.as_ref().and_then(|m| m.pty_pid.map(|p| p as i64)), meta.as_ref().and_then(|m| m.pty_started_at.map(|s| s as i64))),
+            (pid, started_at, false),
+            (row.as_ref().and_then(|r| r.worker_pid), row.as_ref().and_then(|r| r.worker_started_at), false),
+            (meta.as_ref().map(|m| m.pid as i64), meta.as_ref().and_then(|m| m.started_at.map(|s| s as i64)), false),
+            (row.as_ref().and_then(|r| r.pid), row.as_ref().and_then(|r| r.pid_started_at), true),
+            (meta.as_ref().and_then(|m| m.pty_pid.map(|p| p as i64)), meta.as_ref().and_then(|m| m.pty_started_at.map(|s| s as i64)), true),
         ];
-        let any_owned = || targets.iter().any(|(p, t)| still_owned(*p, *t));
+        let any_owned = || targets.iter().any(|(p, t, _)| still_owned(*p, *t));
+        let forced = any_owned();
+        for (pid, identity, hangup) in targets {
+            kill_tree_if_started(pid, identity, hangup).await;
+        }
         let deadline = std::time::Instant::now() + Duration::from_millis(1500);
         while std::time::Instant::now() < deadline && any_owned() {
             tokio::time::sleep(Duration::from_millis(10)).await;

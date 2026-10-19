@@ -134,7 +134,7 @@ impl TerminalStateMachine {
             let unpersisted = details.and_then(|d| d.unpersisted_bytes);
             let applied = self.registry.transition_status(
                 id,
-                &ALIVE,
+                if reason == "force_stop" { &[RUNNING, DETACHED, LOST] } else { &ALIVE },
                 EXITED,
                 &[
                     Col::Int("exit_code", exit_code),

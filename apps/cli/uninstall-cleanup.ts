@@ -9,7 +9,7 @@ export async function stopForUninstall(options: { force?: boolean } = {}): Promi
   const workers = listWorkerMetas();
   try {
     // ensureDaemon re-adopts workers left by a normal daemon stop.
-    await client.ensureDaemon();
+    await client.ensureDaemon({ explicitStart: true });
     const daemon = readPidFile();
     const result = await client.request("daemon.shutdown", { kill_workers: true }, 8000);
     if (!result.ok) throw new Error(result.message || "Daemon refused shutdown");

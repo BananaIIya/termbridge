@@ -10,6 +10,7 @@ import {
   grokMcpConfigBlock,
   grokSkillMarkdown,
   installLibexec,
+  installLogonTask,
   localMarketplace,
   pluginManifest,
   portableMcpConfig,
@@ -19,6 +20,23 @@ import {
   validatePluginLayout
 } from "../../apps/cli/install.js";
 import { DEFAULT_CONFIG } from "../../packages/config/index.js";
+import { launchAgentPlistPath } from "../../packages/state-paths/index.js";
+
+test("installation respects disabled autostart and non-LaunchAgent modes", { skip: process.platform !== "darwin" }, () => {
+  const previous = process.env.TERMBRIDGE_HOME;
+  for (const daemon of [{ autostart: false, start_mode: "launch_agent" }, { autostart: true, start_mode: "manual" }, { autostart: true, start_mode: "detached" }]) {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "tb-install-policy-"));
+    process.env.TERMBRIDGE_HOME = home;
+    try {
+      fs.writeFileSync(path.join(home, "config.json"), JSON.stringify({ daemon }));
+      assert.match(installLogonTask(), /disabled by configuration/);
+      assert.equal(fs.existsSync(launchAgentPlistPath()), false);
+    } finally {
+      if (previous === undefined) delete process.env.TERMBRIDGE_HOME; else process.env.TERMBRIDGE_HOME = previous;
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  }
+});
 
 test("native reinstall preserves open executable images and launches the new version", { skip: process.platform === "win32" }, () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "tb-reinstall-"));

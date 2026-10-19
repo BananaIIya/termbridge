@@ -25,8 +25,8 @@ node dist/apps/cli/main.js doctor --project .
 
 | 键 | 默认 | 含义 |
 |---|---|---|
-| `daemon.autostart` | true | CLI 在 daemon 不在时是否拉起 |
-| `daemon.start_mode` | `launch_agent` | macOS 登录服务；隔离 HOME 用带 hash 的 label |
+| `daemon.autostart` | true | CLI / MCP 在 daemon 不可用时是否自动拉起；关闭后仍可连接已运行的 daemon，重新安装也不会注册登录服务 |
+| `daemon.start_mode` | `launch_agent` | `manual` 禁止自动拉起，`detached` 直接启动，`launch_agent` 优先使用当前 HOME 的 macOS 登录服务（隔离 HOME 使用带 hash 的 label） |
 | `retention.max_memory_mb_per_terminal` | 4 | 每终端内存日志尾 |
 | `retention.max_disk_mb_total` | 200 | 全部 tblog 预算（MiB），上限 1TiB |
 | `retention.max_age_days` | 2 | 非当前分段的最长保留天数，最小 1 |

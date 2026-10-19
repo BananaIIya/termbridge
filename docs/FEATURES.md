@@ -124,6 +124,10 @@ termbridge history export --project . --id ID --generation 1 --format html --out
 
 历史读取使用独立的 `tbh1:` 游标，可读取旧 generation；普通实时 `tb1:` 游标依然拒绝跨 generation 使用。读取结果包含 `gap`、`truncated`、`next_cursor` 和 `done`。日志保留策略已经清除的内容无法恢复。`delete --keep-logs` 后仍可用原终端 ID 读取历史。
 
+不保留日志的删除会清除所有 generation 的初始命令和运行记录，并清理日志、屏幕与命令文件。清理不会沿状态树内的符号链接操作外部内容；遇到不安全的父目录或无法打开的目录，会保留这些文件并返回 `logs_retained: true`，调用方应检查该字段。
+
+历史读取、离线搜索和日志就绪检查共用有并发上限的后台磁盘队列；排队、索引重建和扫描计入 5 秒请求预算。超时会明确失败，daemon 仍能响应其他请求。
+
 实时和历史分页会把未结束控制序列的解析状态带入下一页，plain 输出不会回显 OSC 标题或链接载荷。调用方应原样保存并传回 `next_cursor`，不要自行删减其字段。
 
 CLI 遍历该 generation 的保留日志，纯文本去掉 ANSI 样式，HTML 转义终端内容。导出默认上限 50 MiB，超过时清理临时文件并失败，可显式增加 `--max-bytes`。有日志缺口时插入可见标记。默认不覆盖已有文件。页面的 Save displayed text 仅保存当前显示页 / 搜索结果，整份导出使用 CLI。

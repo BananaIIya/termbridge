@@ -85,6 +85,13 @@ function replaceExecutable(source: string, destination: string): void {
 
 export function installLogonTask(): string {
   if (process.platform === "darwin") {
+    const { daemon } = loadConfig();
+    if (!daemon.autostart || daemon.start_mode !== "launch_agent") {
+      // Reinstall must not restore a login service the user's policy disables.
+      // The instance-specific path/label keeps other HOMEs untouched.
+      if (fs.existsSync(launchAgentPath())) uninstallLaunchAgent();
+      return "skipped (automatic LaunchAgent startup is disabled by configuration)";
+    }
     const wrapper = path.join(stateRoot(), "bin", "termbridged");
     // Not the repo: a checkout under ~/Desktop or ~/Documents is TCC-protected,
     // and a launchd job whose cwd sits there blocks in getcwd/dyld on a consent

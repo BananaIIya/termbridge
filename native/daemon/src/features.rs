@@ -7,7 +7,6 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use termbridge_common::protocol::compile_user_regex;
-use termbridge_common::store::Store;
 
 use crate::activity::parse_event_cursor;
 use crate::daemon::{Daemon, Flight};
@@ -16,7 +15,7 @@ use crate::params::{js_number_of, js_string, truthy};
 use crate::registry::TerminalRow;
 use crate::results::{code, code_of, fail, fail_with, fields, is_ok, message_of, ok, ok_with, Obj};
 use crate::scope::normalize_path;
-use crate::sessions::{store_search, CreateInput};
+use crate::sessions::CreateInput;
 use crate::tasks::{load_task_plan, task_environment, TaskPlan};
 use crate::util::{clamp_positive_int, now_ms, utf16_len};
 
@@ -426,7 +425,6 @@ impl Daemon {
         if !known {
             return fail(code::NOT_FOUND, "Generation does not exist in this project");
         }
-        let Some(store) = Store::open_read_only(&crate::layout::log_dir_for(&id, generation)) else { return fail(code::NOT_FOUND, "Logs were not retained for this generation") };
         if search {
             let query = params.get("query").map(js_string).unwrap_or_default();
             if query.is_empty() || utf16_len(&query) > 4096 {
@@ -441,14 +439,19 @@ impl Daemon {
                 None
             };
             let max_hits = clamp_positive_int(params.get("max_hits"), 20, termbridge_common::contract::MAX_SEARCH_HITS, 1);
-            return match store_search(&store, &query, regex.as_ref(), None, max_hits as usize) {
-                Ok(hits) => ok(obj! { "id" => id, "generation" => generation, "hits" => hits }),
+            return match crate::journal::search(crate::layout::log_dir_for(&id, generation), query, regex, max_hits as usize).await {
+                Ok(Some(hits)) => ok(obj! { "id" => id, "generation" => generation, "hits" => hits }),
+                Ok(None) => fail(code::NOT_FOUND, "Logs were not retained for this generation"),
                 Err(error) => fail(code::SEARCH_FAILED, &error),
             };
         }
         let max_bytes = clamp_positive_int(params.get("max_bytes"), 32 * 1024, termbridge_common::contract::MAX_READ_BYTES, 1);
         let max_lines = clamp_positive_int(params.get("max_lines"), 200, termbridge_common::contract::MAX_READ_LINES, 1);
-        let slice = store.read(seq, offset, max_bytes, max_lines);
+        let slice = match crate::journal::read(crate::layout::log_dir_for(&id, generation), move |store, _| Ok(store.read(seq, offset, max_bytes, max_lines))).await {
+            Ok(Some(slice)) => slice,
+            Ok(None) => return fail(code::NOT_FOUND, "Logs were not retained for this generation"),
+            Err(error) => return fail(code::WORKER_UNREACHABLE, &error),
+        };
         if let Some(required) = slice.required_bytes.filter(|r| *r > 0) {
             return fail_with(
                 code::READ_LIMIT_TOO_SMALL,

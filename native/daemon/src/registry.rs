@@ -239,6 +239,16 @@ impl Registry {
         ActivityStore { db: &self.db }
     }
 
+    /// Erase every persisted command body while retaining generation tombstones.
+    /// Both representations must disappear together, or deletion stays retryable.
+    pub fn erase_terminal_commands(&self, id: &str) -> rusqlite::Result<()> {
+        self.transaction(|| {
+            self.db.execute("DELETE FROM command_runs WHERE terminal_id = ?", [id])?;
+            self.db.execute("UPDATE terminal_generations SET command = NULL WHERE terminal_id = ?", [id])?;
+            Ok(())
+        })
+    }
+
     pub fn transaction<T>(&self, run: impl FnOnce() -> rusqlite::Result<T>) -> rusqlite::Result<T> {
         let id = self.savepoint.get() + 1;
         self.savepoint.set(id);
@@ -526,6 +536,20 @@ impl Registry {
 mod tests {
     use super::*;
     use rusqlite::Connection;
+
+    #[test]
+    fn command_erasure_rolls_back_both_representations_on_database_failure() {
+        let home = crate::layout::init_test_home();
+        let registry = Registry::open(&home.join("erase-commands.db")).unwrap();
+        registry.db.execute_batch("INSERT INTO terminal_generations (terminal_id,generation,command,started_at) VALUES ('erase',1,'initial',1), ('erase',2,'next',2); INSERT INTO command_runs VALUES ('run','project','op','erase',2,'COMPLETED',1,'{}'); CREATE TRIGGER refuse_erasure BEFORE UPDATE ON terminal_generations BEGIN SELECT RAISE(FAIL,'injected'); END;").unwrap();
+        assert!(registry.erase_terminal_commands("erase").is_err());
+        assert!(registry.activity().run_by_operation("project", "op").is_some());
+        assert_eq!(registry.last_command("erase", None).as_deref(), Some("next"));
+        registry.db.execute_batch("DROP TRIGGER refuse_erasure").unwrap();
+        registry.erase_terminal_commands("erase").unwrap();
+        assert!(registry.activity().run_by_operation("project", "op").is_none());
+        assert!(registry.generations("erase").iter().all(|entry| entry["command"].is_null()));
+    }
 
     #[test]
     fn audit_rows_are_batched_but_visible_to_every_reader() {

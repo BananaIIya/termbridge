@@ -9,7 +9,6 @@ use regex::Regex;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use termbridge_common::protocol::{compile_user_regex, invalid_input_text};
-use termbridge_common::store::Store;
 
 use crate::daemon::{digest, AttachEvent, AttachListener, Daemon, Flight};
 use crate::disk;
@@ -472,11 +471,13 @@ impl Daemon {
         }
         if !used_worker {
             screen = disk::read_screen_checkpoint(&row.id, row.generation);
-            let store = Store::open_read_only(&crate::layout::log_dir_for(&row.id, row.generation));
-            recent = store.as_ref().map(|s| s.recent_text(8 * 1024)).unwrap_or_default();
-            latest_seq = store.as_ref().map(|s| s.latest_seq as i64).unwrap_or(row.latest_seq);
+            let retained = crate::journal::read(crate::layout::log_dir_for(&row.id, row.generation), |store, _| Ok((store.recent_text(8 * 1024), store.latest_seq as i64, store.oldest_seq as i64))).await;
+            let retained = match retained {
+                Ok(retained) => retained,
+                Err(error) => return fail(code::WORKER_UNREACHABLE, &error),
+            };
+            (recent, latest_seq, oldest_seq) = retained.unwrap_or_else(|| (String::new(), row.latest_seq, row.oldest_seq));
             durable_seq = latest_seq;
-            oldest_seq = store.as_ref().map(|s| s.oldest_seq as i64).unwrap_or(row.oldest_seq);
         }
         let generation = row.generation;
         let screen_dropped = screen.as_ref().and_then(|s| s["dropped_bytes"].as_i64()).unwrap_or(0);
@@ -612,13 +613,13 @@ impl Daemon {
                 }
             }
         }
-        let Some(store) = Store::open_read_only(&crate::layout::log_dir_for(&row.id, generation)) else {
+        let slice = crate::journal::read(crate::layout::log_dir_for(&row.id, generation), move |store, _| Ok(store.read(next_seq, byte_offset, max_bytes, max_lines))).await.map_err(|error| fail(code::WORKER_UNREACHABLE, &error))?;
+        let Some(slice) = slice else {
             if row.status == LOST {
                 return Err(fail(code::STALE_REGISTRY, "Terminal record exists but no retained output is available"));
             }
             return Err(fail(code::WORKER_UNREACHABLE, "Cannot read: PTY is not attached and no log exists"));
         };
-        let slice = store.read(next_seq, byte_offset, max_bytes, max_lines);
         Ok(Slice {
             events: slice.events.into_iter().map(|e| SliceEvent { seq: e.seq, ts: e.ts, bytes: e.bytes.to_vec() }).collect(),
             next_seq: slice.next_seq,
@@ -798,6 +799,30 @@ impl Daemon {
         if !is_ok(&gate) && ![code::WORKER_UNREACHABLE, code::TERMINAL_EXITED, code::STALE_REGISTRY].contains(&results::code_of(&gate)) {
             return Ok(gate);
         }
+        if force {
+            // Cooperation is optional for an explicit force stop. A timed-out
+            // RPC must still reach identity-checked process-tree escalation.
+            if let Some(live) = self.live(id) {
+                if live.generation != generation {
+                    return Ok(fail(code::GENERATION_MISMATCH, "Stop targeted a different worker generation"));
+                }
+                let _ = live.client.request("stop", json!({ "force": true }), 1000).await;
+            }
+            self.shutdown_worker(id, Some(generation)).await?;
+            let completion = disk::read_terminal_exit(id, generation);
+            let details = completion.as_ref().map(|exit| exit.details()).unwrap_or_else(|| state::ExitDetails {
+                termination_reason: Some("force_stop".into()),
+                ..Default::default()
+            });
+            self.states.mark_exited(id, generation, completion.as_ref().and_then(|exit| exit.exit_code), "force_stop", Some(&details));
+            self.leases.borrow_mut().delete(id);
+            self.audit(client_id, Some(id), "stop", None, Some(code::OK));
+            let stopped = self.registry.get(id);
+            if stopped.as_ref().is_none_or(|row| row.generation != generation || row.status != EXITED) {
+                return Err("Processes stopped but the exit state could not be persisted; retry stop".into());
+            }
+            return Ok(ok_with(obj! { "exit_code" => stopped.as_ref().and_then(|r| r.exit_code), "force" => true, "status" => stopped.map(|r| r.status).unwrap_or_else(|| EXITED.into()) }, "Killed the worker and PTY."));
+        }
         let mut live = self.live(id);
         if live.is_none() {
             if let Some(row) = self.registry.get(id).filter(|r| r.status == RUNNING || r.status == DETACHED) {
@@ -823,19 +848,7 @@ impl Daemon {
             self.states.mark_exited(id, generation, exit_code, "stop_confirmed_dead", None);
             return Ok(ok_with(obj! { "exit_code" => exit_code }, "Terminal was not live; marked exited"));
         };
-        let stopping_pid = live.worker_pid;
         live.client.request("stop", json!({ "force": force }), 20_000).await?;
-        if force {
-            let exit_by = Instant::now() + Duration::from_millis(1000);
-            while crate::procs::exists(stopping_pid) && Instant::now() < exit_by {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-            self.shutdown_worker(id, Some(generation)).await?;
-            self.leases.borrow_mut().delete(id);
-            self.audit(client_id, Some(id), "stop", None, Some(code::OK));
-            let stopped = self.registry.get(id);
-            return Ok(ok_with(obj! { "exit_code" => stopped.as_ref().and_then(|r| r.exit_code), "force" => true, "status" => stopped.map(|r| r.status).unwrap_or_else(|| EXITED.into()) }, "Killed the worker and PTY."));
-        }
         self.audit(client_id, Some(id), "stop", None, Some(code::OK));
         let row = self.registry.get(id);
         Ok(ok_with(
@@ -861,6 +874,9 @@ impl Daemon {
             return Ok(fail(code::GENERATION_MISMATCH, "Delete targeted an old generation"));
         }
         let shutdown = self.shutdown_worker(id, Some(generation)).await?;
+        if !keep_logs {
+            self.registry.erase_terminal_commands(id).map_err(|error| error.to_string())?;
+        }
         self.forget_terminal_state(id);
         self.states.mark_deleted(id);
         let mut logs_retained = keep_logs;
@@ -868,7 +884,6 @@ impl Daemon {
             logs_retained = !disk::remove_terminal_files(id, row.generation);
             if !logs_retained {
                 disk::forget_screen_checkpoint(id);
-                self.registry.activity().delete_runs(id);
             }
         }
         self.audit(client_id, Some(id), "delete", if logs_retained { Some("keep_logs".into()) } else { None }, Some(code::OK));
@@ -1105,12 +1120,12 @@ impl Daemon {
                 return ok_with(obj! { "hits" => hits.clone(), "count" => hits.len() }, message);
             }
         }
-        let Some(store) = Store::open_read_only(&crate::layout::log_dir_for(&row.id, row.generation)) else { return fail(code::NOT_FOUND, "No retained output to search") };
-        match store_search(&store, query, compiled.as_ref(), None, max_hits as usize) {
-            Ok(hits) => {
+        match crate::journal::search(crate::layout::log_dir_for(&row.id, row.generation), query.to_string(), compiled, max_hits as usize).await {
+            Ok(Some(hits)) => {
                 let message = if hits.is_empty() { "No matches" } else { "Matches found" };
                 ok_with(obj! { "hits" => hits.clone(), "count" => hits.len() }, message)
             }
+            Ok(None) => fail(code::NOT_FOUND, "No retained output to search"),
             Err(error) => fail(code::SEARCH_FAILED, &error),
         }
     }
@@ -1467,8 +1482,22 @@ impl Daemon {
     pub async fn sweep_logs(self: &Rc<Self>) -> disk::SweepResult {
         self.registry.prune_audit();
         let config = self.config();
-        let protect = self.owned_log_dirs();
-        let result = disk::sweep_retention(config.retention.max_disk_mb_total * 1024.0 * 1024.0, config.retention.max_age_days * 24.0 * 60.0 * 60.0 * 1000.0, &protect);
+        let mut protect = self.owned_log_dirs();
+        // Freeze the candidate set before yielding. New generations must never
+        // enter a sweep with an ownership snapshot from before their creation.
+        let dirs = disk::list_log_dirs();
+        for row in self.registry.list_all().iter().filter(|row| [RUNNING, DETACHED].contains(&row.status.as_str())) {
+            protect.insert(crate::layout::log_dir_for(&row.id, row.generation));
+        }
+        for dir in &dirs {
+            if dir.parent().and_then(|parent| parent.file_name()).is_some_and(|id| self.spawning.borrow().contains(id.to_string_lossy().as_ref())) {
+                protect.insert(dir.clone());
+            }
+        }
+        let result = crate::journal::blocking(move |_| Ok(disk::sweep_retention(config.retention.max_disk_mb_total * 1024.0 * 1024.0, config.retention.max_age_days * 24.0 * 60.0 * 60.0 * 1000.0, &dirs, &protect))).await.unwrap_or_else(|error| {
+            crate::log(&format!("retention sweep: {error}"));
+            disk::SweepResult::default()
+        });
         let mut ids: HashSet<String> = self.registry.all_ids().into_iter().collect();
         ids.extend(self.spawning.borrow().iter().cloned());
         disk::sweep_screen_checkpoints(&ids);
@@ -1479,13 +1508,6 @@ impl Daemon {
 pub fn base64_decode(text: &str) -> Vec<u8> {
     use base64::Engine;
     base64::engine::general_purpose::STANDARD.decode(text.as_bytes()).unwrap_or_default()
-}
-
-/// OutputStore.search over a journal on disk.
-pub fn store_search(store: &Store, query: &str, regex: Option<&Regex>, from_seq: Option<u64>, max_hits: usize) -> Result<Vec<Value>, String> {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let hits = store.view().search(query, regex, from_seq, max_hits.clamp(1, termbridge_common::contract::MAX_SEARCH_HITS as usize), deadline)?;
-    Ok(hits.into_iter().map(|hit| Value::Object(obj! { "seq" => hit.seq, "ts" => hit.ts, "text" => hit.text })).collect())
 }
 
 /// claimPasteCommand: the installed shim, or the CLI entry under Node, with the

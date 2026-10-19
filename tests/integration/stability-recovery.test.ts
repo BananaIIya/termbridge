@@ -25,6 +25,7 @@ const { readTerminalExit } = await import("../helpers/reference/disk.js");
 const { quotePosixArg } = await import("../../packages/platform/index.js");
 const { WorkerClient } = await import("../helpers/worker-client.js");
 const { killHomeWorkers } = await import("../helpers/cleanup.js");
+const { diagnosticsPath } = await import("../../packages/diagnostics/index.js");
 
 type Row = {
   id: string;
@@ -230,7 +231,7 @@ for (const failPing of [1, 2]) test(`failed adoption ping ${failPing} releases e
   assert.match(String(entry.last_error ?? ""), /handshake failed|pid mismatch/, `the handshake failure must be reported: ${JSON.stringify(entry)}`);
   assert.equal(entry.worker, null);
   assert.equal(sockets.size, 0, "no socket may stay open after a failed handshake");
-  const records = fs.readFileSync(path.join(home, "diagnostics.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
+  const records = fs.readFileSync(diagnosticsPath(), "utf8").trim().split("\n").map((line) => JSON.parse(line));
   const failure = records.find((entry) => entry.kind === "reconnect" && entry.id === id && entry.outcome === "failed");
   assert.equal(failure?.reason.message, "handshake failed", "the persisted log must retain the actual error");
 });
@@ -275,7 +276,7 @@ for (const shell of ["/bin/zsh", "/bin/bash"]) test(`${shell}: orderly shutdown 
   assert.equal(completion.exit_code, 0);
   assert.equal(completion.exit_signal, null);
   assert.equal(completion.termination_reason, "shutdown");
-  const records = fs.readFileSync(path.join(home, "diagnostics.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
+  const records = fs.readFileSync(diagnosticsPath(), "utf8").trim().split("\n").map((line) => JSON.parse(line));
   const exit = records.find((entry) => entry.kind === "worker_exit" && entry.id === id);
   assert.ok(exit, "shutdown diagnostics must be persisted");
   assert.equal(exit.exit_code, 0);

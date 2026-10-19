@@ -218,10 +218,6 @@ impl<'a> ActivityStore<'a> {
         self.record("SELECT record FROM task_groups WHERE group_id = ?", [id])
     }
 
-    pub fn delete_runs(&self, id: &str) {
-        let _ = self.db.execute("DELETE FROM command_runs WHERE terminal_id = ?", [id]);
-    }
-
     pub fn orphan_runs(&self) -> usize {
         self.db.query_row("SELECT COUNT(*) FROM command_runs r LEFT JOIN terminals t ON t.id = r.terminal_id WHERE t.id IS NULL", [], |row| row.get::<_, i64>(0)).unwrap_or(0) as usize
     }

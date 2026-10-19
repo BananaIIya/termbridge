@@ -26,6 +26,7 @@ test("uninstall cleanup re-adopts orphaned workers and confirms termination befo
     while (processExists(daemon.pid) && Date.now() < deadline) await sleep(50);
     assert.equal(processExists(daemon.pid), false);
     assert.equal(processExists(workers[0]!.pid), true, "normal daemon stop preserves worker");
+    fs.writeFileSync(path.join(home, "config.json"), JSON.stringify({ daemon: { autostart: false, start_mode: "manual" } }));
     await stopForUninstall();
     assert.equal(processExists(workers[0]!.pid), false);
     if (workers[0]!.ptyPid) assert.equal(processExists(workers[0]!.ptyPid!), false);
