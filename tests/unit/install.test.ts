@@ -114,7 +114,7 @@ test("upsertTomlBlock replaces an existing TermBridge block", () => {
 });
 
 test("grok MCP block is a stdio server without Codex approval keys", () => {
-  const block = grokMcpConfigBlock("C:\\\\Program Files\\\\nodejs\\\\node.exe", '"D:\\\\codex_terminal_plugin\\\\dist\\\\apps\\\\mcp-server\\\\main.js"');
+  const block = grokMcpConfigBlock("/usr/local/bin/node", '"/Users/test/project/dist/apps/mcp-server/main.js"');
   assert.match(block, /\[mcp_servers\.termbridge\]/);
   assert.match(block, /command = /);
   assert.doesNotMatch(block, /default_tools_approval_mode/);

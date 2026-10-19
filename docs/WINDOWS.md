@@ -51,7 +51,7 @@ TermBridge **不替代** Codex 当前聊天里的 exec/shell。短命令继续�
 在仓库根目录：
 
 ```powershell
-cd D:\codex_terminal_plugin
+cd D:\termbridge
 npm install
 npm run build
 npx tsx apps/cli/main.ts install

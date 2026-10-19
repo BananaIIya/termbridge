@@ -56,7 +56,7 @@ async function main(): Promise<void> {
     return;
   }
   if (cmd === "install") {
-    const result = runInstall();
+    const result = runInstall({ grok: has("--grok") });
     const client = new DaemonClient();
     startDaemonDetached();
     try {
@@ -436,7 +436,7 @@ function printHelp(): void {
   process.stdout.write(`termbridge ${PRODUCT_VERSION}
 
 Usage:
-  termbridge install
+  termbridge install [--grok]
   termbridge uninstall [--purge] [--force]
   termbridge plugin validate
   termbridge daemon start [--foreground]
@@ -461,9 +461,6 @@ Usage:
   termbridge lease --id ID --generation N [--ttl MS] [--release]
   termbridge ui [--port 17890]
   termbridge audit [--limit N]
-  termbridge codex list [--project PATH] [--limit N]
-  termbridge codex read --thread ID [--project PATH] [--limit N]
-  termbridge codex read --latest [--project PATH] [--limit N]
 
 Notes:
   attach     Shares the terminal: an agent can still type, and your keys are never blocked. --exclusive locks other clients out.
@@ -471,6 +468,7 @@ Notes:
   delete     Stops a running terminal, then removes its registry row. --name resolves the current generation. --keep-logs retains output logs.
   prune      Deletes LOST records and their logs. --keep-logs keeps the logs. --all is every project, not just --project.
   list       Add --json for the raw object. A terminal gets a short table; a pipe stays JSON.
+  install    Configures Grok's CLI too when ~/.grok exists; --grok configures it anyway.
   uninstall  Stops managed terminals first. --purge deletes local state. --force continues if stop fails.
 
 Extended terminal workflows (use --project PATH to select a project):

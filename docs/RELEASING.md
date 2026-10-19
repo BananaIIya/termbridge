@@ -107,6 +107,9 @@ uses.
 - **License: decided.** MIT ([LICENSE](../LICENSE)), also declared in
   `package.json`, the Cargo workspace, `.codex-plugin/plugin.json` and the
   Homebrew draft.
+- **Grok integration: decided.** `install` configures Grok's CLI
+  (`~/.grok/config.toml` and the Grok skill) only when `~/.grok` already exists
+  or `--grok` is passed; uninstall removes what it added.
 - **Code signing and notarization.** The arm64 binaries are only ad-hoc signed
   by the linker, and the x64 ones are unsigned. That's fine for `curl` and
   Homebrew installs. A browser download gets quarantined, and macOS will refuse
@@ -116,9 +119,6 @@ uses.
 - **Minimum macOS.** The workflow sets `MACOSX_DEPLOYMENT_TARGET=13.0`. Only
   macOS 26 on Apple silicon has actually been tested. Intel builds are
   cross-compiled and untested.
-- **Grok integration is unconditional.** `install` writes `~/.grok/config.toml`
-  and a Grok skill even on machines without Grok. For a public release, make it
-  opt-in (or skip it when `~/.grok` doesn't exist).
 
 ## Release checklist
 

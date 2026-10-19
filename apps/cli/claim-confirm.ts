@@ -1,4 +1,5 @@
 import readline from "node:readline/promises";
+import { escapeForDisplay, hasUnsafeDisplayChars } from "../../packages/protocol/display-safety.js";
 
 /**
  * A claim that starts a command asks first, on a terminal. The pasted line
@@ -10,7 +11,13 @@ export async function confirmClaimCommand(command: string, cwd: string, io: { in
     io.output.write("This claim starts a command, so it must be confirmed in an interactive terminal.\n");
     return false;
   }
-  io.output.write(`\nThis claim starts a new managed shell here and runs:\n\n  ${command}\n\nin ${cwd}, as you, outside any sandbox.\n`);
+  // Escape anything that could hide or reorder what is shown, and refuse it:
+  // the daemon never prepares such a command, so a pasted one was altered.
+  if (hasUnsafeDisplayChars(command)) {
+    io.output.write(`\nThis claim's command contains control or bidirectional formatting characters, which can make it look like something else:\n\n  ${escapeForDisplay(command)}\n\nNot running it.\n`);
+    return false;
+  }
+  io.output.write(`\nThis claim starts a new managed shell here and runs:\n\n  ${escapeForDisplay(command)}\n\nin ${escapeForDisplay(cwd)}, as you, outside any sandbox.\n`);
   const prompt = readline.createInterface({ input: io.input, output: io.output });
   try {
     const answer = (await prompt.question("Run it? [y/N] ")).trim().toLowerCase();

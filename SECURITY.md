@@ -32,11 +32,17 @@ project directory. They don't confine what the shell does afterwards.
 run as you, outside the Codex sandbox, and an MCP approval prompt for
 `terminal_tasks` shows only the group name, not the commands. So `tasks start`
 refuses a file until you have reviewed it yourself: `termbridge tasks trust`
-prints the whole file, including the environment variable names it pulls in
-with `from_env`, and asks you in your own terminal. The approval is tied to the
-file's SHA-256, so any later edit, including one made between `plan` and
-`start`, needs a new review. Nothing reachable over MCP can record that
-approval. The installer also sets `terminal_tasks` to always ask in Codex.
+prints the whole file and a per-task summary of each name, working directory
+and command (control and bidirectional formatting characters shown escaped),
+plus the environment variable names it pulls in with `from_env`, and asks you
+in your own terminal. It refuses to run inside a TermBridge-managed terminal,
+where an agent could answer for you. The approval is tied to the file's
+SHA-256, so any later edit, including one made between `plan` and `start`,
+needs a new review. No MCP tool records that approval, but it is a file under
+the state directory: a command that runs as you, including one sent through
+`terminal_send` or `terminal_run`, can write it directly, so approve those
+calls like any shell command. The installer also sets `terminal_tasks` to
+always ask in Codex.
 
 **Grok's CLI gets no per-tool approval settings from the installer.** Check
 how your Grok version approves MCP tool calls before you let it use the write
@@ -77,7 +83,10 @@ termbridge CLI / termbridge-mcp ──┐
 - **Status page** (`termbridge ui`, optional) binds `127.0.0.1` only and is
   read-only. Every local account and process can reach a loopback port, so the
   page also needs a random key that `termbridge ui` prints in its URL on each
-  run; the first visit trades it for an `HttpOnly`, `SameSite=Strict` cookie.
+  run. The key is in the URL fragment, which the browser never sends; the page
+  keeps it in memory and sends it in a request header. It is never a cookie,
+  because cookies aren't port-isolated: a page on any other loopback port,
+  including another local user's, would receive it.
   It also checks the `Host` and `Origin` headers and the browser fetch context
   to resist DNS rebinding and cross-site requests.
 - **Daemon environment.** A daemon started on demand (no LaunchAgent) keeps

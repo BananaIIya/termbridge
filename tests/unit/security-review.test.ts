@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
@@ -10,20 +11,50 @@ const home = fs.mkdtempSync(path.join(os.tmpdir(), "tb-security-unit-"));
 process.env.TERMBRIDGE_HOME = path.join(home, "state-root");
 after(() => fs.rmSync(home, { recursive: true, force: true }));
 
-const { uiAccess, uiCookieName } = await import("../../apps/cli/ui.js");
+const { createUiServer, uiAccess, UI_KEY_HEADER } = await import("../../apps/cli/ui.js");
 const { recordTaskTrust, readTaskTrust, environmentReferences, sha256Text, taskTrustPath } = await import("../../apps/cli/task-trust.js");
 const { confirmClaimCommand } = await import("../../apps/cli/claim-confirm.js");
 const { daemonEnvironment } = await import("../../packages/ipc-client/index.js");
 const { resolveCodexLaunch } = await import("../../packages/codex-app-server/resolve-bin.js");
 const { mcpConfigBlock } = await import("../../apps/cli/install.js");
 
-test("H2: the status page needs the printed key, then its cookie", () => {
+test("H2: the status page data needs the key header; cookies and the query never count", async () => {
   const key = "k".repeat(48), port = 17890;
-  assert.equal(uiAccess({ headers: {}, url: "/status.json" }, key, port), "deny");
-  assert.equal(uiAccess({ headers: {}, url: "/history-read.json?id=x&k=wrong" }, key, port), "deny");
-  assert.equal(uiAccess({ headers: {}, url: `/?k=${key}` }, key, port), "grant");
-  assert.equal(uiAccess({ headers: { cookie: `other=1; ${uiCookieName(port)}=${key}` }, url: "/status.json" }, key, port), "ok");
-  assert.equal(uiAccess({ headers: { cookie: `${uiCookieName(port + 1)}=${key}` }, url: "/status.json" }, key, port), "deny", "another port's cookie does not count");
+  assert.equal(uiAccess({ headers: {} }, key), "deny");
+  assert.equal(uiAccess({ headers: { [UI_KEY_HEADER]: key } }, key), "ok");
+  assert.equal(uiAccess({ headers: { [UI_KEY_HEADER]: key.slice(1) } }, key), "deny");
+  assert.equal(uiAccess({ headers: { [UI_KEY_HEADER]: "x".repeat(48) } }, key), "deny");
+  assert.equal(uiAccess({ headers: { cookie: `tb_ui_${port}=${key}` } }, key), "deny", "cookies are not port-isolated");
+
+  const calls: string[] = [];
+  const server = createUiServer({ request: async (method: string) => { calls.push(method); return { ok: true, method }; } } as never, port, "/p", key);
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", () => resolve()));
+  const actual = (server.address() as { port: number }).port;
+  // Host checks use the advertised port; send it so only the key decides.
+  const get = (url: string, headers: Record<string, string> = {}) => new Promise<{ status: number; headers: http.IncomingHttpHeaders; body: string }>((resolve, reject) => {
+    http.get({ host: "127.0.0.1", port: actual, path: url, headers: { host: `127.0.0.1:${port}`, ...headers } }, res => {
+      let body = ""; res.setEncoding("utf8"); res.on("data", chunk => body += chunk); res.on("end", () => resolve({ status: res.statusCode!, headers: res.headers, body }));
+    }).on("error", reject);
+  });
+  try {
+    const page = await get("/");
+    assert.equal(page.status, 200);
+    assert.equal(page.headers["set-cookie"], undefined, "the server never sets a cookie");
+    assert.match(page.body, /X-TermBridge-Key/);
+    assert.match(String(page.headers["content-security-policy"]), /connect-src 'self'/);
+    assert.equal((await get("/status.json")).status, 401);
+    assert.equal((await get(`/status.json?k=${key}`)).status, 401, "the old query grant is gone");
+    assert.equal((await get("/status.json", { cookie: `tb_ui_${port}=${key}` })).status, 401);
+    assert.deepEqual(calls, []);
+    const ok = await get("/status.json", { "x-termbridge-key": key });
+    assert.equal(ok.status, 200);
+    assert.equal(ok.headers["set-cookie"], undefined);
+    assert.deepEqual(calls, ["ui.status"]);
+    assert.equal((await get("/status.json", { "x-termbridge-key": key, host: "evil.test:80" })).status, 403, "Host is still checked");
+    assert.equal((await get("/status.json", { "x-termbridge-key": key, origin: "http://127.0.0.1:1" })).status, 403, "Origin is still checked");
+  } finally {
+    await new Promise(resolve => server.close(resolve));
+  }
 });
 
 test("H1: task trust is recorded per project and file digest, capped per project", () => {
@@ -41,7 +72,7 @@ test("H1: task trust is recorded per project and file digest, capped per project
 });
 
 test("H1: the installed Codex config always asks before terminal_tasks", () => {
-  assert.match(mcpConfigBlock("node", ""), /\[mcp_servers\.termbridge\.tools\.terminal_tasks\]\napproval_mode = "approve"/);
+  assert.match(mcpConfigBlock("node", ""), /\[mcp_servers\.termbridge\.tools\.terminal_tasks\]\napproval_mode = "prompt"/);
 });
 
 test("M2: a claim that starts a command is refused without a terminal and runs only on yes", async () => {

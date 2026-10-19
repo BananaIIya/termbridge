@@ -390,7 +390,7 @@ PTY 原始日志无法完整表达光标移动、覆盖行、备用屏幕和进�
 
 ### 14.3 批准
 
-Codex 配置使用 `default_tools_approval_mode = "writes"`。只读工具自动执行。create / send 提示批准。stop / delete 因 `destructiveHint` 始终要求批准，并可用 per-tool `approval_mode = "approve"` 再钉死。
+Codex 配置使用 `default_tools_approval_mode = "writes"`。只读工具自动执行。create / send 提示批准。stop / delete / tasks 用 per-tool `approval_mode = "prompt"` 钉死为每次都询问（在 Codex 里 `"approve"` 表示预先批准、不再询问，旧版安装写的 `"approve"` 会在重装时改成 `"prompt"`）。
 
 ## 15. 配置
 
@@ -422,14 +422,17 @@ Codex MCP 配置示例：
 command = "termbridge-mcp"
 enabled = true
 startup_timeout_sec = 10
-tool_timeout_sec = 45
+tool_timeout_sec = 130
 default_tools_approval_mode = "writes"
 
 [mcp_servers.termbridge.tools.terminal_stop]
-approval_mode = "approve"
+approval_mode = "prompt"
 
 [mcp_servers.termbridge.tools.terminal_delete]
-approval_mode = "approve"
+approval_mode = "prompt"
+
+[mcp_servers.termbridge.tools.terminal_tasks]
+approval_mode = "prompt"
 ```
 
 安装程序写入上述 MCP 配置和 Skill。`allowed_roots` 保持空数组，避免安装后还要先改配置才能用。

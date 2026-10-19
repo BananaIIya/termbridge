@@ -16,10 +16,12 @@ export function statusPage(): string {
 <section aria-labelledby="history-title"><h2 id="history-title">Generation history</h2><div class="controls"><label>Terminal<select id="terminal-choice" aria-label="History terminal"></select></label><label>Generation<select id="generation-choice" aria-label="History generation"></select></label><button type="button" id="read-history">Read history</button><button type="button" id="next-history" disabled>Next page</button><button type="button" id="save-history" disabled>Save displayed text</button></div><p class="history-meta meta" id="history-state">Choose a terminal and generation.</p><div class="controls"><input id="query" aria-label="History search" placeholder="Search this generation"><button type="button" id="search-history">Search</button></div><pre id="history-output" aria-live="polite">No history loaded.</pre></section>
 <footer>Read-only dashboard · Refreshes every 5 seconds · Diagnostic exports omit commands, terminal output, environment values and personal paths.</footer>
 <script>
-const el=id=>document.getElementById(id);let refreshing=false,eventCursor=null,eventKey=null,historyCursor=null,historyText='',historyLoading=false;
+const el=id=>document.getElementById(id);
+const pageKey=(()=>{const match=/(?:^#|&)key=([0-9a-f]+)/.exec(location.hash);if(match)history.replaceState(null,'',location.pathname+location.search);return match?match[1]:''})();
+let refreshing=false,eventCursor=null,eventKey=null,historyCursor=null,historyText='',historyLoading=false;
 const text=value=>value==null?'—':String(value);const time=value=>value?new Date(value).toLocaleString():'—';
 function error(e){el('error').hidden=false;el('error').textContent=e.message||String(e)}
-async function api(url){const response=await fetch(url);const data=await response.json();if(!response.ok||data.ok===false)throw new Error(data.message||'Request failed');return data}
+async function api(url){if(!pageKey)throw new Error('Open the link that termbridge ui printed; this page needs its key.');const response=await fetch(url,{headers:{'X-TermBridge-Key':pageKey},cache:'no-store',credentials:'omit'});const data=await response.json();if(!response.ok||data.ok===false)throw new Error(data.message||'Request failed');return data}
 function td(row,value,className){const cell=document.createElement('td');cell.textContent=text(value);if(className)cell.className=className;row.appendChild(cell)}
 function row(body){const element=document.createElement('tr');body.appendChild(element);return element}
 function empty(body,columns,message){const r=row(body),cell=document.createElement('td');cell.colSpan=columns;cell.className='meta';cell.textContent=message;r.appendChild(cell)}

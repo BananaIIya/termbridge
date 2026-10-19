@@ -27,14 +27,26 @@ export function resolveStableNodePath(): string {
   return exec;
 }
 
-export function unixNodeResolverPreamble(): string {
+/** Matches package.json `engines.node`; a unit test keeps the two equal. */
+export const MIN_NODE_VERSION = "22.13.0";
+
+/**
+ * The wrapper runs the node that ran install while that binary still exists,
+ * then the Homebrew / /usr/local links, then PATH. TERMBRIDGE_NODE, when set,
+ * is an explicit override and wins. Whatever it picks must meet engines.node,
+ * or the wrapper stops with a clear message rather than a syntax error deep in
+ * the bundle.
+ */
+export function unixNodeResolverPreamble(installNode: string = process.execPath): string {
+  const [major, minor] = MIN_NODE_VERSION.split(".");
+  const quote = (value: string) => `'${value.replace(/'/g, "'\\''")}'`;
   return `resolve_node() {
   if [ -n "$TERMBRIDGE_NODE" ] && [ -x "$TERMBRIDGE_NODE" ]; then
     printf %s "$TERMBRIDGE_NODE"
     return
   fi
-  for c in /opt/homebrew/opt/node/bin/node /usr/local/opt/node/bin/node /opt/homebrew/bin/node /usr/local/bin/node; do
-    if [ -x "$c" ]; then
+  for c in ${quote(installNode)} /opt/homebrew/opt/node/bin/node /usr/local/opt/node/bin/node /opt/homebrew/bin/node /usr/local/bin/node; do
+    if [ -f "$c" ] && [ -x "$c" ]; then
       printf %s "$c"
       return
     fi
@@ -42,6 +54,18 @@ export function unixNodeResolverPreamble(): string {
   command -v node
 }
 NODE=$(resolve_node) || { echo "termbridge: node not found" >&2; exit 127; }
+NODE_VERSION=$("$NODE" --version 2>/dev/null) || NODE_VERSION=
+NODE_MAJOR=\${NODE_VERSION#v}
+NODE_MINOR=\${NODE_MAJOR#*.}
+NODE_MAJOR=\${NODE_MAJOR%%.*}
+NODE_MINOR=\${NODE_MINOR%%.*}
+case "$NODE_MAJOR.$NODE_MINOR" in
+  *[!0-9.]*|.*|*.) NODE_MAJOR=0 NODE_MINOR=0 ;;
+esac
+if [ "$NODE_MAJOR" -lt ${major} ] || { [ "$NODE_MAJOR" -eq ${major} ] && [ "$NODE_MINOR" -lt ${minor} ]; }; then
+  echo "termbridge: Node.js \${NODE_VERSION:-(unknown version)} at $NODE is too old; TermBridge needs Node.js ${MIN_NODE_VERSION} or newer. Upgrade Node, or set TERMBRIDGE_NODE to a newer node." >&2
+  exit 1
+fi
 `;
 }
 

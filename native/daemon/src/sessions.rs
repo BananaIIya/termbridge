@@ -1233,6 +1233,9 @@ impl Daemon {
         if !name_pattern().is_match(name) {
             return fail(code::INVALID_NAME, "Terminal name must be alphanumeric with . _ -");
         }
+        if command.is_some_and(has_unsafe_display_char) {
+            return fail(code::INVALID_ARGUMENT, "claim command must not contain control characters or bidirectional formatting characters");
+        }
         let config = self.config();
         let project = normalize_path(project_root);
         if !is_path_allowed(&project.display, &config.security.allowed_roots) {
@@ -1607,6 +1610,14 @@ pub fn base64_decode(text: &str) -> Vec<u8> {
     base64::engine::general_purpose::STANDARD.decode(text.as_bytes()).unwrap_or_default()
 }
 
+/// The user confirms a claim command by reading it, so it may not contain what
+/// changes how a terminal shows it: C0 / C1 controls, DEL, bidi marks,
+/// embeddings, overrides and isolates, and line / paragraph separators.
+/// packages/protocol/display-safety.ts keeps the same set.
+fn has_unsafe_display_char(text: &str) -> bool {
+    text.chars().any(|c| matches!(c, '\u{0}'..='\u{1f}' | '\u{7f}'..='\u{9f}' | '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+}
+
 /// claimPasteCommand: the installed shim, or the CLI entry under Node, with the
 /// command the claimed shell will run spelled out for the person pasting it.
 pub fn claim_paste_command(token: &str, command: Option<&str>) -> String {
@@ -1664,6 +1675,16 @@ mod tests {
         let slots = Cell::new(0);
         assert!(!try_reserve_create_slot(&slots, 24, 24));
         assert_eq!(slots.get(), 0);
+    }
+
+    #[test]
+    fn claim_commands_with_controls_or_bidi_formatting_are_unsafe() {
+        for bad in ["echo ok\u{1b}[2K", "a\rb", "a\tb", "a\nb", "x\u{7f}", "x\u{9b}31m", "rm -rf ~ \u{202e}cod", "\u{2066}x\u{2069}", "\u{200e}", "\u{200f}", "\u{61c}", "a\u{2028}b"] {
+            assert!(has_unsafe_display_char(bad), "{bad:?}");
+        }
+        for good in ["npm run dev", "echo 'héllo 你好 🙂'", "printf '%s\\n' x"] {
+            assert!(!has_unsafe_display_char(good), "{good:?}");
+        }
     }
 
     #[test]

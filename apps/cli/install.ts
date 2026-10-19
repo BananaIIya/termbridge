@@ -138,7 +138,7 @@ export function removeGrokConfig(): string | null {
   const file = grokConfigPath();
   if (!fs.existsSync(file)) return null;
   const existing = fs.readFileSync(file, "utf8");
-  writeTomlAtomic(file, stripGrokOutputDefault(stripTomlPrefix(existing, "mcp_servers.termbridge")).trim() + "\n");
+  writeTomlAtomic(file, stripGrokOutputDefault(stripTomlPrefix(existing, "mcp_servers.termbridge")).trim() + "\n", { backup: false });
   return file;
 }
 
@@ -161,7 +161,7 @@ export function removeCodexConfig(): string | null {
   const file = path.join(os.homedir(), ".codex", "config.toml");
   if (!fs.existsSync(file)) return null;
   const existing = fs.readFileSync(file, "utf8");
-  writeTomlAtomic(file, stripTomlPrefix(existing, "mcp_servers.termbridge").trim() + "\n");
+  writeTomlAtomic(file, stripTomlPrefix(existing, "mcp_servers.termbridge").trim() + "\n", { backup: false });
   return file;
 }
 
@@ -171,6 +171,9 @@ export function removeCodexConfig(): string | null {
  *  other tool returns within about 35 s, so the cap only matters for that one. */
 export const MCP_TOOL_TIMEOUT_SEC = 130;
 
+/** In Codex, `approval_mode = "approve"` pre-approves a tool and `"prompt"`
+ *  always asks. stop / delete / tasks always ask. Older installs wrote
+ *  "approve"; a reinstall replaces the whole block, which migrates them. */
 export function mcpConfigBlock(node: string, args: string): string {
   return `
 [mcp_servers.termbridge]
@@ -182,13 +185,13 @@ tool_timeout_sec = ${MCP_TOOL_TIMEOUT_SEC}
 default_tools_approval_mode = "writes"
 
 [mcp_servers.termbridge.tools.terminal_stop]
-approval_mode = "approve"
+approval_mode = "prompt"
 
 [mcp_servers.termbridge.tools.terminal_delete]
-approval_mode = "approve"
+approval_mode = "prompt"
 
 [mcp_servers.termbridge.tools.terminal_tasks]
-approval_mode = "approve"
+approval_mode = "prompt"
 `.trim();
 }
 
@@ -208,12 +211,29 @@ export function upsertTomlBlock(source: string, prefix: string, block: string): 
   return `${stripped.trim()}\n\n${block}\n`;
 }
 
+/** Remove the `[prefix]` and `[prefix.*]` tables and inline `prefix = {...}`
+ *  keys. A table's trailing comment lines are kept: TermBridge writes no
+ *  comments, so they are the user's, usually describing the next table. */
 export function stripTomlPrefix(source: string, prefix: string): string {
   const escaped = prefix.replace(/\./g, "\\.");
-  const normalized = source.replace(/\r\n/g, "\n");
-  const table = new RegExp(`(?:^|\\n)\\[\\s*${escaped}(?:\\.[^\\]]+)?\\s*\\][\\s\\S]*?(?=\\n\\[|\\n*$)`, "g");
+  const lines = source.replace(/\r\n/g, "\n").split("\n");
+  // A whole-line table or array-of-tables header, not a line of a multi-line array.
+  const header = /^\s*\[\[?\s*[A-Za-z0-9_."' -]+\s*\]\]?\s*(?:#.*)?$/;
+  const ours = new RegExp(`^\\s*\\[\\s*${escaped}(?:\\.[^\\]]+)?\\s*\\]\\s*(?:#.*)?$`);
+  const commentOrBlank = /^\s*(?:#.*)?$/;
+  const kept: string[] = [];
+  for (let index = 0; index < lines.length;) {
+    if (!ours.test(lines[index]!)) { kept.push(lines[index]!); index += 1; continue; }
+    let end = index + 1;
+    while (end < lines.length && !header.test(lines[end]!)) end += 1;
+    let resume = end;
+    while (resume > index + 1 && commentOrBlank.test(lines[resume - 1]!)) resume -= 1;
+    // Do not stack the blank lines that surrounded the removed table.
+    while (resume < end && !lines[resume]!.trim() && (!kept.length || !kept[kept.length - 1]!.trim())) resume += 1;
+    index = resume;
+  }
   const inline = new RegExp(`(?:^|\\n)${escaped}(?:\\.[A-Za-z0-9_-]+)?\\s*=\\s*\\{[\\s\\S]*?\\}(?=\\n|$)`, "g");
-  return normalized.replace(table, "\n").replace(inline, "\n");
+  return kept.join("\n").replace(inline, "\n");
 }
 
 function tomlEscape(value: string): string {
@@ -224,7 +244,9 @@ function installedMcpWrapper(): string {
   return path.join(stateRoot(), "bin", "termbridge-mcp");
 }
 
-function writeTomlAtomic(file: string, next: string): void {
+/** Uninstall edits skip the .bak: it would outlive the uninstall, and the
+ *  check below already refuses to touch anything but TermBridge's tables. */
+function writeTomlAtomic(file: string, next: string, options: { backup?: boolean } = {}): void {
   const body = next.endsWith("\n") ? next : `${next}\n`;
   const parsedNext = parseToml(body);
   if (fs.existsSync(file)) {
@@ -248,9 +270,14 @@ function writeTomlAtomic(file: string, next: string): void {
       unrelated(parsedNext, grok && hasLimit(parsedNext) && !hasLimit(parsedBefore)))) {
       throw new Error("TOML update would change unrelated settings; original configuration was preserved");
     }
-    // A backup failure aborts before the original is modified.
-    fs.copyFileSync(file, `${file}.bak`);
-    fs.chmodSync(`${file}.bak`, 0o600);
+    // A backup failure aborts before the original is modified. The first
+    // backup is the one worth keeping: a reinstall must not replace the
+    // configuration from before TermBridge with one TermBridge already edited.
+    // (install-manifest.json also keeps that original for uninstall.)
+    if (options.backup !== false && !fs.existsSync(`${file}.bak`)) {
+      fs.copyFileSync(file, `${file}.bak`, fs.constants.COPYFILE_EXCL);
+      fs.chmodSync(`${file}.bak`, 0o600);
+    }
   }
   atomicWriteFileSync(file, body, { keepMode: true });
 }
@@ -497,7 +524,17 @@ export function validatePluginLayout(root = repoRoot()): string[] {
   return errors;
 }
 
-export function runInstall(): Record<string, string> {
+/** Grok is configured only when its CLI has a home here, or on request. */
+export function shouldConfigureGrok(options: { grok?: boolean } = {}, user = os.homedir()): boolean {
+  return Boolean(options.grok) || fs.existsSync(path.join(user, ".grok"));
+}
+
+/** The Codex (and, when configured, Grok) files an install owns. */
+export function clientIntegrationFiles(user: string, grok: boolean): string[] {
+  return [".codex", ...(grok ? [".grok"] : [])].flatMap(name => [path.join(user, name, "config.toml"), path.join(user, name, "config.toml.bak"), path.join(user, name, "skills", "termbridge", "SKILL.md")]);
+}
+
+export function runInstall(options: { grok?: boolean } = {}): Record<string, string> {
   if (process.platform === "win32") throw new Error(`Cannot install: ${WINDOWS_DAEMON_UNAVAILABLE}`);
   if (!fs.existsSync(path.join(repoRoot(), "dist", "apps", "cli", "main.js"))) {
     throw new Error("Run npm run build before installing TermBridge");
@@ -506,6 +543,7 @@ export function runInstall(): Record<string, string> {
   lockDownStateTree();
   const root = repoRoot(), state = stateRoot(), user = os.homedir();
   const userIntegrations = shouldInstallUserIntegrations();
+  const grok = userIntegrations && shouldConfigureGrok(options, user);
   const autostartRollback = captureAutostartRollback();
   let autostartAttempted = false;
   // The native binaries are build outputs: back them up as file copies for a
@@ -517,7 +555,7 @@ export function runInstall(): Record<string, string> {
     ...nativeBinaries,
     ...(userIntegrations
       ? [
-          ...[".codex", ".grok"].flatMap(name => [path.join(user, name, "config.toml"), path.join(user, name, "config.toml.bak"), path.join(user, name, "skills", "termbridge", "SKILL.md")]),
+          ...clientIntegrationFiles(user, grok),
           path.join(root, ".codex-plugin", "plugin.json"), path.join(root, ".mcp.json"), path.join(root, ".agents", "plugins", "marketplace.json")
         ]
       : []),
@@ -530,9 +568,10 @@ export function runInstall(): Record<string, string> {
   const { config: loaded, allowedShellsRepaired } = persistInstallConfig();
   const binDir = writeBinWrappers();
   const config = userIntegrations ? writeCodexConfig() : "";
-  const grokConfig = userIntegrations ? writeGrokConfig() : "";
+  const grokSkipped = userIntegrations ? "skipped (no ~/.grok; pass --grok to configure Grok's CLI)" : "";
+  const grokConfig = grok ? writeGrokConfig() : grokSkipped;
   const skill = userIntegrations ? writeUserSkill() : "";
-  const grokSkill = userIntegrations ? writeGrokSkill() : "";
+  const grokSkill = grok ? writeGrokSkill() : grokSkipped;
   const plugin = userIntegrations ? writePluginFiles() : { manifest: "", mcp: "" };
   const marketplace = userIntegrations ? writeRepoMarketplace() : "";
   // Register autostart only after all config, skill and wrapper writes succeed.
@@ -608,10 +647,7 @@ export function runUninstall(options: { purge?: boolean } = {}): Record<string, 
   else uninstallLogonTask();
   includeVolatileStateInBackups();
   const retained = uninstallFiles(stateRoot(), reconcileMcpConfig);
-  const userIntegrations = shouldInstallUserIntegrations();
-  const config = retained === null && userIntegrations ? removeCodexConfig() : null;
-  const grokConfig = retained === null && userIntegrations ? removeGrokConfig() : null;
-  if (retained === null && userIntegrations) { removeUserSkill(); removeGrokSkill(); }
+  const { config, grokConfig } = shouldInstallUserIntegrations() ? removeClientIntegrations(retained) : { config: null, grokConfig: null };
   if (options.purge) {
     if (retained?.some(file => path.basename(file) === "config.toml")) {
       throw new Error("Purge deferred: retained edited MCP configuration may still require the launchers. Reconcile the files listed in install-manifest.json before purging state.");
@@ -633,6 +669,38 @@ export function runUninstall(options: { purge?: boolean } = {}): Record<string, 
     retainedModifiedFiles: (retained ?? []).join(", "),
     purged: Boolean(options.purge)
   };
+}
+
+/**
+ * After the manifest restore, take out what is still TermBridge's own: the
+ * restored "before" of a reinstall can itself hold the block an earlier install
+ * wrote, because a config edited after that install is recorded as it stood.
+ * A file the manifest retained (its TermBridge block was edited) is left for
+ * the user. Without a manifest (an install that predates it) every TermBridge
+ * block and unchanged skill is removed, as before.
+ */
+export function removeClientIntegrations(retained: string[] | null): { config: string | null; grokConfig: string | null } {
+  const user = os.homedir();
+  const codexFile = path.join(user, ".codex", "config.toml");
+  const pending = (file: string) => retained === null || (!retained.includes(file) && registersInstalledWrapper(file));
+  const config = pending(codexFile) ? removeCodexConfig() : null;
+  const grokConfig = pending(grokConfigPath()) ? removeGrokConfig() : null;
+  if (retained === null) { removeUserSkill(); removeGrokSkill(); }
+  // Directories install created for the skills; only ever removed when empty.
+  for (const dir of [path.join(user, ".codex", "skills", "termbridge"), path.join(user, ".grok", "skills", "termbridge"), path.join(user, ".grok", "skills"), path.join(user, ".grok")]) {
+    try { if (fs.readdirSync(dir).length === 0) fs.rmdirSync(dir); } catch { /* missing or not empty */ }
+  }
+  return { config, grokConfig };
+}
+
+/** The file still registers `termbridge` with this install's MCP launcher. */
+function registersInstalledWrapper(file: string): boolean {
+  try {
+    const parsed = parseToml(fs.readFileSync(file, "utf8")) as Record<string, any>;
+    return parsed.mcp_servers?.termbridge?.command === installedMcpWrapper();
+  } catch {
+    return false;
+  }
 }
 
 /** Undo our unchanged subtree while keeping edits elsewhere in the TOML. */

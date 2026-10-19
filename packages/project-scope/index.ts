@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
 /** Project identity and scope: path normalization and allowed_roots. */
@@ -65,4 +66,16 @@ export function cwdInProject(cwd: string | null | undefined, projectRoot: string
   // Local process metadata uses the host filesystem's path syntax. Backslashes
   // on POSIX are filename characters and must not authorize sibling paths.
   return false;
+}
+
+/**
+ * A project_root that would scope nothing: a filesystem root, the home
+ * directory, or one of its ancestors. Every local Codex chat has a cwd under
+ * one of these, so a caller naming one would read all of them.
+ */
+export function isOverbroadProjectRoot(projectRoot: string, home = os.homedir()): boolean {
+  const target = normalizePath(projectRoot).key;
+  if (path.parse(target).root === target) return true;
+  const relative = path.relative(target, normalizePath(home).key);
+  return relative === "" || (!path.isAbsolute(relative) && relative !== ".." && !relative.startsWith(`..${path.sep}`));
 }

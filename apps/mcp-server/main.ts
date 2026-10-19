@@ -18,6 +18,7 @@ import {
   MCP_INSTRUCTIONS,
   PRODUCT_VERSION
 } from "../../packages/protocol/index.js";
+import { hasUnsafeDisplayChars, UNSAFE_DISPLAY_MESSAGE } from "../../packages/protocol/display-safety.js";
 import { encodeToolResult } from "./result.js";
 import { registerExtensionTools } from "./extensions.js";
 import { classifyError, recordCall } from "../../packages/diagnostics/index.js";
@@ -257,7 +258,8 @@ function createServer(): McpServer {
         name: z.string().describe("Name for the new managed terminal, e.g. simulation"),
         project_root: projectRoot,
         cwd: z.string().optional(),
-        command: z.string().optional().describe("Optional first command after the nested shell starts"),
+        // The user confirms this command by reading it; nothing may hide or reorder what they see.
+        command: z.string().refine((value) => !hasUnsafeDisplayChars(value), `command ${UNSAFE_DISPLAY_MESSAGE}`).optional().describe("Optional first command after the nested shell starts"),
         cols: z.number().int().optional(),
         rows: z.number().int().optional()
       }),

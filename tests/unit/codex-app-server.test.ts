@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
+import os from "node:os";
+import path from "node:path";
 import { PassThrough } from "node:stream";
 import { test } from "node:test";
 
@@ -218,7 +220,7 @@ function fakeThread(id: string, cwd: string | null, extra: Record<string, unknow
 }
 
 test("listCodexThreads filters to the current project and strips rollout paths", async () => {
-  const project = "D:\\codex_terminal_plugin";
+  const project = "/Users/test/project";
   const result = await listCodexThreads(
     { projectRoot: project, limit: 10 },
     {
@@ -227,11 +229,11 @@ test("listCodexThreads filters to the current project and strips rollout paths",
           async request(method: string, params?: unknown) {
             assert.equal(method, "thread/list");
             const cwd = (params as { cwd?: string[] }).cwd;
-            assert.ok(Array.isArray(cwd) && cwd.some((value) => /codex_terminal_plugin/i.test(value)));
+            assert.ok(Array.isArray(cwd) && cwd.some((value) => value === "/Users/test/project"));
             return {
               data: [
                 fakeThread("in", project, { preview: "in project" }),
-                fakeThread("out", "D:\\other-app", { preview: "other project secret" }),
+                fakeThread("out", "/Users/test/other-app", { preview: "other project secret" }),
                 fakeThread("nocwd", null, { preview: "no cwd" })
               ],
               nextCursor: null
@@ -253,13 +255,13 @@ test("listCodexThreads filters to the current project and strips rollout paths",
 
 test("readCodexThread refuses another project's thread", async () => {
   const result = await readCodexThread(
-    { projectRoot: "D:\\codex_terminal_plugin", threadId: "out" },
+    { projectRoot: "/Users/test/project", threadId: "out" },
     {
       connect: async () =>
         ({
           async request(method: string) {
             assert.equal(method, "thread/read");
-            return { thread: fakeThread("out", "D:\\other-app") };
+            return { thread: fakeThread("out", "/Users/test/other-app") };
           },
           async close() {
             return;
@@ -274,7 +276,7 @@ test("readCodexThread refuses another project's thread", async () => {
 
 test("readCodexThread fails closed without cwd even when the id is explicit", async () => {
   const latest = await readCodexThread(
-    { projectRoot: "D:\\codex_terminal_plugin", latest: true },
+    { projectRoot: "/Users/test/project", latest: true },
     {
       connect: async () =>
         ({
@@ -294,7 +296,7 @@ test("readCodexThread fails closed without cwd even when the id is explicit", as
   assert.equal(latest.code, ReasonCode.CODEX_THREAD_NOT_FOUND);
 
   const explicit = await readCodexThread(
-    { projectRoot: "D:\\codex_terminal_plugin", threadId: "nocwd" },
+    { projectRoot: "/Users/test/project", threadId: "nocwd" },
     {
       connect: async () =>
         ({
@@ -375,4 +377,65 @@ test("app-server preserves UTF-8 characters split across stream chunks", async (
   for (const byte of response) child.stdout.write(Buffer.from([byte]));
   assert.deepEqual(await request, { text: "你好🙂" });
   await client.close();
+});
+
+test("codex list/read refuse /, the home directory and its ancestors as project_root", async () => {
+  const home = os.homedir();
+  const ancestors: string[] = [];
+  for (let dir = path.dirname(home); dir !== path.dirname(dir); dir = path.dirname(dir)) ancestors.push(dir);
+  let connected = 0;
+  const deps = {
+    connect: async () => {
+      connected += 1;
+      return { async request() { return { data: [fakeThread("everything", path.join(home, "secret-project"))], nextCursor: null, thread: fakeThread("everything", path.join(home, "secret-project")) }; }, async close() { return; } } as never;
+    }
+  };
+  for (const projectRoot of ["/", home, `${home}/`, path.join(home, "."), ...ancestors]) {
+    for (const scanWithoutCwdFilter of [false, true]) {
+      const listed = await listCodexThreads({ projectRoot, scanWithoutCwdFilter }, deps);
+      assert.equal(listed.ok, false, projectRoot);
+      assert.equal(listed.code, ReasonCode.PATH_NOT_ALLOWED);
+      assert.deepEqual(listed.threads, []);
+    }
+    for (const input of [{ latest: true }, { threadId: "everything" }]) {
+      const read = await readCodexThread({ projectRoot, ...input }, deps);
+      assert.equal(read.ok, false, projectRoot);
+      assert.equal(read.code, ReasonCode.PATH_NOT_ALLOWED);
+      assert.deepEqual(read.messages, []);
+    }
+  }
+  assert.equal(connected, 0, "nothing reaches codex app-server");
+  const project = await listCodexThreads({ projectRoot: path.join(home, "secret-project") }, deps);
+  assert.equal(project.ok, true, "a project under home is still fine");
+  assert.deepEqual(project.threads.map(thread => thread.thread_id), ["everything"]);
+});
+
+test("an unfiltered Codex scan still returns only threads inside project_root", async () => {
+  const requests: unknown[] = [];
+  const result = await listCodexThreads(
+    { projectRoot: "/Users/test/project", scanWithoutCwdFilter: true, limit: 10 },
+    {
+      connect: async () => ({
+        async request(method: string, params?: unknown) {
+          requests.push(params);
+          assert.equal(method, "thread/list");
+          return {
+            data: [
+              fakeThread("in", "/Users/test/project/sub"),
+              fakeThread("sibling", "/Users/test/project-other"),
+              fakeThread("parent", "/Users/test"),
+              fakeThread("elsewhere", "/Users/someone/else"),
+              fakeThread("nocwd", null)
+            ],
+            nextCursor: null
+          };
+        },
+        async close() { return; }
+      }) as never
+    }
+  );
+  assert.equal(result.ok, true);
+  assert.equal(result.scanned_without_cwd_filter, true);
+  assert.equal((requests[0] as { cwd?: unknown }).cwd, undefined, "the scan really ran without the cwd filter");
+  assert.deepEqual(result.threads.map(thread => thread.thread_id), ["in"]);
 });

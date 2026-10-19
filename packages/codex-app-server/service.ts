@@ -1,6 +1,7 @@
 import { clampPositiveInt, failResult, okResult, ReasonCode, type Scope } from "../protocol/index.js";
 import { createHash } from "node:crypto";
 import { openCodexAppServer, type CodexAppServerClient } from "./client.js";
+import { isOverbroadProjectRoot } from "../project-scope/index.js";
 import {
   classifyThreadScope,
   cwdFilterVariants,
@@ -69,6 +70,16 @@ function scopeOf(projectRoot: string): Scope {
     project_root_key: project.key,
     source: "project_root"
   };
+}
+
+/** project_root is self-asserted by the caller, so it must at least name a project. */
+function assertScopedProjectRoot(projectRoot: string): void {
+  if (!isOverbroadProjectRoot(projectRoot)) return;
+  throw new CodexAppServerError(
+    ReasonCode.PATH_NOT_ALLOWED,
+    "project_root must be a project directory, not / or your home directory or a parent of it: that would include every local Codex chat.",
+    { recoveries: [{ action: "Pass the project's own directory as project_root", suggested_command: "termbridge codex list --project ." }] }
+  );
 }
 
 function recoveriesFor(error: unknown): CodexAppServerError {
@@ -202,6 +213,7 @@ export async function listCodexThreads(
   const limit = clampPositiveInt(input.limit, DEFAULT_CODEX_LIST_LIMIT, MAX_CODEX_LIST_LIMIT);
   const scope = scopeOf(projectRoot);
   try {
+    assertScopedProjectRoot(projectRoot);
     const { rows, scannedWithoutCwdFilter, nextCursor, partial, error } = await withClient(deps, (client) =>
       listRawThreads(client, projectRoot, limit, input)
     );
@@ -249,6 +261,7 @@ export async function readCodexThread(
     );
   }
   try {
+    assertScopedProjectRoot(projectRoot);
     return await withClient(deps, async (client) => {
       let threadId = input.threadId;
       if (input.latest || !threadId) {
