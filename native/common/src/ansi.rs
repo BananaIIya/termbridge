@@ -1,44 +1,84 @@
 //! Streaming removal of terminal control sequences. Only parser state travels
 //! in cursors; OSC/DCS payloads are discarded without buffering them.
 //!
+//! Sequence boundaries follow vte, the parser behind the screen model, so
+//! plain text shows what the screen shows: an ESC inside an OSC or DCS string
+//! ends that string and starts a new escape sequence, and CAN/SUB cancel. An
+//! OSC string has no length limit in vte either; it lasts until BEL, ST, ESC,
+//! CAN or SUB, and nothing here buffers it.
+//!
 //! The shell integration prints each tracked command as a dim `$ command` line
-//! for people watching the screen. That line sits between two OSC markers, and
-//! plain text leaves it out, so search, wait and log readiness only match
-//! what the command printed, not its own text.
+//! for people watching the screen. That line sits between two OSC markers that
+//! carry the terminal's nonce, and plain text leaves it out, so search, wait
+//! and log readiness only match what the command printed, not its own text.
+//! A marker without the right nonce is an ordinary OSC: program output that
+//! happens to contain one can neither hide later output nor start an echo.
 
 use unicode_width::UnicodeWidthChar;
 
 /// Parser state carried in a cursor. See the bit layout below.
 pub type ParserState = u16;
 
-/// OSC payload that starts the echoed command line.
-pub const ECHO_START: &str = "133;TermBridge;echo";
-/// OSC payload that ends it. ECHO_START is a prefix of this one.
-pub const ECHO_END: &str = "133;TermBridge;echo-end";
-/// Every TermBridge OSC starts with this. Any of them, other than
-/// ECHO_START, ends a suppressed echo, so a stray start marker in program
-/// output hides text only until the next command boundary.
-const FENCE_PREFIX_LEN: usize = "133;TermBridge;".len();
+/// Length of the per-terminal nonce (a UUID) the echo markers carry.
+pub const NONCE_LEN: usize = 36;
+/// Every TermBridge OSC payload starts with this.
+const TB_PREFIX: &str = "133;TermBridge;";
+/// After the nonce: `;echo` starts the echoed command line and `;echo-end`
+/// ends it. The start marker is a prefix of the end marker, so one count of
+/// matched characters follows both.
+const ECHO_TAIL: &str = ";echo-end";
+/// Characters of `TB_PREFIX + nonce + ";echo"`.
+const START_LEN: usize = TB_PREFIX.len() + NONCE_LEN + ";echo".len();
+/// Characters of `TB_PREFIX + nonce + ";echo-end"`.
+const END_LEN: usize = TB_PREFIX.len() + NONCE_LEN + ECHO_TAIL.len();
+/// Any OSC 133 payload other than a valid echo start ends a suppressed echo:
+/// the integration's prompt marker, its run fences, other shell integrations'
+/// prompt marks, and stray or forged TermBridge markers.
+const OSC_133_LEN: usize = "133;".len();
+
+/// The OSC payload that starts an echoed command line.
+pub fn echo_start_marker(nonce: &str) -> String {
+    format!("{TB_PREFIX}{nonce};echo")
+}
+
+/// The OSC payload that ends an echoed command line.
+pub fn echo_end_marker(nonce: &str) -> String {
+    format!("{TB_PREFIX}{nonce}{ECHO_TAIL}")
+}
 
 // Bits 0-2: control-sequence state. Bit 3: inside an echoed command line.
-// Bit 4: the current OSC payload started with FENCE_PREFIX. Bits 5-9: how many
-// payload characters matched ECHO_END, or NO_MATCH.
+// Bits 4-9, in an OSC only: how many payload characters matched the echo
+// markers (0..=END_LEN), OTHER_133 once a payload that started with "133;"
+// stopped matching, or NO_MATCH.
 const BASE_MASK: ParserState = 0x7;
 const SUPPRESS: ParserState = 0x8;
-const PREFIX: ParserState = 0x10;
-const MATCH_SHIFT: u32 = 5;
-const NO_MATCH: ParserState = 31;
-pub const MAX_STATE: ParserState = BASE_MASK | SUPPRESS | PREFIX | (NO_MATCH << MATCH_SHIFT);
+const MATCH_SHIFT: u32 = 4;
+const OTHER_133: u8 = 61;
+const NO_MATCH: u8 = 63;
+pub const MAX_STATE: ParserState = BASE_MASK | SUPPRESS | ((NO_MATCH as ParserState) << MATCH_SHIFT);
+
+const GROUND: u8 = 0;
+const ESCAPE: u8 = 1;
+const ESCAPE_INTERMEDIATE: u8 = 2;
+const CSI: u8 = 3;
+const OSC: u8 = 4;
+/// Cursors written before ESC ended an OSC carried 5 (ESC seen inside an OSC)
+/// and 7 (ESC seen inside a DCS). Under vte that ESC already ended the string.
+const LEGACY_OSC_ESCAPE: u8 = 5;
+const STRING: u8 = 6;
+const LEGACY_STRING_ESCAPE: u8 = 7;
 
 #[derive(Clone, Copy, Default)]
 pub struct AnsiStripper {
     state: u8,
     suppress: bool,
-    prefix: bool,
     matched: u8,
     /// Keep backspace so plain folding can overwrite the previous cell.
     /// Cursor state does not include this flag.
     keep_backspace: bool,
+    /// The terminal's nonce. Without it no echo marker is honoured: echoed
+    /// command lines show up in plain text, and nothing is ever hidden.
+    nonce: Option<[u8; NONCE_LEN]>,
 }
 
 impl AnsiStripper {
@@ -47,16 +87,32 @@ impl AnsiStripper {
             return None;
         }
         let matched = (state >> MATCH_SHIFT) as u8;
-        if matched as usize > ECHO_END.len() && matched as ParserState != NO_MATCH {
+        if matched as usize > END_LEN && matched != OTHER_133 && matched != NO_MATCH {
             return None;
         }
+        let base = match (state & BASE_MASK) as u8 {
+            LEGACY_OSC_ESCAPE | LEGACY_STRING_ESCAPE => ESCAPE,
+            base => base,
+        };
         Some(Self {
-            state: (state & BASE_MASK) as u8,
+            state: base,
             suppress: state & SUPPRESS != 0,
-            prefix: state & PREFIX != 0,
-            matched,
+            matched: if base == OSC { matched } else { 0 },
             keep_backspace: false,
+            nonce: None,
         })
+    }
+
+    /// Honour echo markers that carry `nonce` (the terminal's integration
+    /// nonce, see `store::read_echo_nonce`). Anything but a 36-character
+    /// printable ASCII nonce is ignored, which leaves no marker honoured.
+    pub fn with_echo_nonce(mut self, nonce: Option<&str>) -> Self {
+        self.nonce = nonce.filter(|n| n.len() == NONCE_LEN && n.bytes().all(|b| b.is_ascii_graphic())).map(|n| {
+            let mut bytes = [0u8; NONCE_LEN];
+            bytes.copy_from_slice(n.as_bytes());
+            bytes
+        });
+        self
     }
 
     pub fn keep_backspace(&mut self) {
@@ -68,110 +124,127 @@ impl AnsiStripper {
         if self.suppress {
             state |= SUPPRESS;
         }
-        if matches!(self.state, 4 | 5) {
-            if self.prefix {
-                state |= PREFIX;
-            }
+        if self.state == OSC {
             state |= (self.matched as ParserState) << MATCH_SHIFT;
         }
         state
     }
 
     fn begin_osc(&mut self) {
-        self.state = 4;
-        self.prefix = false;
+        self.state = OSC;
         self.matched = 0;
+    }
+
+    /// The payload character an echo marker has at `at`, if any.
+    fn expected(&self, at: usize) -> Option<u8> {
+        let prefix = TB_PREFIX.as_bytes();
+        if at < prefix.len() {
+            return Some(prefix[at]);
+        }
+        let nonce = self.nonce.as_ref()?;
+        let at = at - prefix.len();
+        if at < NONCE_LEN {
+            return Some(nonce[at]);
+        }
+        ECHO_TAIL.as_bytes().get(at - NONCE_LEN).copied()
     }
 
     fn osc_char(&mut self, ch: char) {
+        if self.matched >= OTHER_133 {
+            return;
+        }
         let at = self.matched as usize;
-        if self.matched as ParserState != NO_MATCH && at < ECHO_END.len() && ECHO_END.as_bytes()[at] as char == ch {
+        if self.expected(at).is_some_and(|byte| byte as char == ch) {
             self.matched += 1;
-            if self.matched as usize == FENCE_PREFIX_LEN {
-                self.prefix = true;
-            }
         } else {
-            self.matched = NO_MATCH as u8;
+            self.matched = if at >= OSC_133_LEN { OTHER_133 } else { NO_MATCH };
         }
     }
 
+    /// The OSC is complete (vte dispatches it here).
     fn end_osc(&mut self) {
-        if self.matched as usize == ECHO_START.len() {
+        if self.matched as usize == START_LEN {
             self.suppress = true;
-        } else if self.prefix {
+        } else if self.matched != NO_MATCH && self.matched as usize >= OSC_133_LEN {
             self.suppress = false;
         }
-        self.state = 0;
-        self.prefix = false;
+        self.state = GROUND;
         self.matched = 0;
+    }
+
+    /// A C0 control that vte executes in the middle of an escape or control
+    /// sequence: the screen acts on it, so plain text keeps it.
+    fn executed(&self, ch: char, plain: &mut String) {
+        if self.suppress {
+            return;
+        }
+        match ch {
+            '\n' | '\r' | '\t' => plain.push(ch),
+            '\u{8}' if self.keep_backspace => plain.push(ch),
+            _ => {}
+        }
     }
 
     pub fn push(&mut self, text: &str) -> String {
         let mut plain = String::with_capacity(text.len());
         for ch in text.chars() {
             if matches!(ch, '\u{18}' | '\u{1a}') {
-                // CAN/SUB cancel any active control sequence.
-                self.state = 0;
-                self.prefix = false;
+                // CAN/SUB cancel any active control sequence. vte still
+                // dispatches an OSC they cut short.
+                if self.state == OSC {
+                    self.end_osc();
+                }
+                self.state = GROUND;
                 self.matched = 0;
                 continue;
             }
             match self.state {
-                0 => match ch {
-                    '\x1b' => self.state = 1,
-                    '\u{9b}' => self.state = 3,
+                GROUND => match ch {
+                    '\x1b' => self.state = ESCAPE,
+                    '\u{9b}' => self.state = CSI,
                     '\u{9d}' => self.begin_osc(),
-                    '\u{90}' | '\u{98}' | '\u{9e}' | '\u{9f}' => self.state = 6,
+                    '\u{90}' | '\u{98}' | '\u{9e}' | '\u{9f}' => self.state = STRING,
                     _ if self.suppress => {}
                     '\n' | '\r' | '\t' => plain.push(ch),
                     '\u{8}' if self.keep_backspace => plain.push(ch),
                     ch if !ch.is_control() => plain.push(ch),
                     _ => {}
                 },
-                1 => match ch {
-                    '[' => self.state = 3,
+                ESCAPE => match ch {
+                    '[' => self.state = CSI,
                     ']' => self.begin_osc(),
-                    'P' | 'X' | '^' | '_' => self.state = 6,
-                    '\x1b' => self.state = 1,
-                    ' '..='/' => self.state = 2,
-                    _ => self.state = 0,
+                    'P' | 'X' | '^' | '_' => self.state = STRING,
+                    '\x1b' => {}
+                    ' '..='/' => self.state = ESCAPE_INTERMEDIATE,
+                    '\0'..='\x1f' => self.executed(ch, &mut plain),
+                    _ => self.state = GROUND,
                 },
-                2 | 3 => {
+                ESCAPE_INTERMEDIATE | CSI => {
                     if ch == '\x1b' {
-                        self.state = 1;
-                    } else if ('@'..='~').contains(&ch) || (self.state == 2 && ('0'..='?').contains(&ch)) {
-                        self.state = 0;
+                        self.state = ESCAPE;
+                    } else if ('@'..='~').contains(&ch) || (self.state == ESCAPE_INTERMEDIATE && ('0'..='?').contains(&ch)) {
+                        self.state = GROUND;
+                    } else if ch < ' ' {
+                        self.executed(ch, &mut plain);
                     }
                 }
-                4 => {
-                    if ch == '\u{9c}' || ch == '\x07' {
+                OSC => match ch {
+                    '\u{9c}' | '\x07' => self.end_osc(),
+                    '\x1b' => {
+                        // vte ends the OSC here; the ESC starts the next
+                        // sequence (`ESC \` is then just the string terminator).
                         self.end_osc();
-                    } else if ch == '\x1b' {
-                        self.state = 5;
-                    } else {
-                        self.osc_char(ch);
+                        self.state = ESCAPE;
                     }
-                }
-                5 => {
-                    if ch == '\\' || ch == '\u{9c}' || ch == '\x07' {
-                        self.end_osc();
-                    } else if ch != '\x1b' {
-                        self.state = 4;
-                        self.matched = NO_MATCH as u8;
-                    }
-                }
-                6 => {
+                    // vte leaves other C0 controls out of the payload.
+                    '\0'..='\x1f' => {}
+                    ch => self.osc_char(ch),
+                },
+                STRING => {
                     if ch == '\u{9c}' {
-                        self.state = 0;
+                        self.state = GROUND;
                     } else if ch == '\x1b' {
-                        self.state = 7;
-                    }
-                }
-                7 => {
-                    if ch == '\\' || ch == '\u{9c}' {
-                        self.state = 0;
-                    } else if ch != '\x1b' {
-                        self.state = 6;
+                        self.state = ESCAPE;
                     }
                 }
                 _ => unreachable!(),
@@ -185,8 +258,9 @@ impl AnsiStripper {
 /// the current row the way the screen did. `cols` is the terminal width, so a
 /// carriage return after an automatic wrap returns to the start of the
 /// wrapped row, not of the whole line. Without it no wrap is modelled.
-pub fn to_plain(input: &str, cols: Option<usize>) -> String {
-    let mut parser = AnsiStripper::default();
+/// `echo_nonce` is the terminal's integration nonce (see `AnsiStripper::with_echo_nonce`).
+pub fn to_plain(input: &str, cols: Option<usize>, echo_nonce: Option<&str>) -> String {
+    let mut parser = AnsiStripper::default().with_echo_nonce(echo_nonce);
     parser.keep_backspace();
     fold_editing(&parser.push(input), cols)
 }
@@ -228,8 +302,8 @@ pub fn fold_editing_after(prefix: &str, input: &str, cols: Option<usize>) -> Str
 /// The plain text of the line `raw` ends in: everything after its last
 /// newline, with control sequences removed. `raw` is the output just before
 /// a page; a page that starts at a line boundary gets "".
-pub fn line_prefix(raw: &str) -> String {
-    let mut parser = AnsiStripper::default();
+pub fn line_prefix(raw: &str, echo_nonce: Option<&str>) -> String {
+    let mut parser = AnsiStripper::default().with_echo_nonce(echo_nonce);
     parser.keep_backspace();
     let plain = parser.push(raw);
     match plain.rfind('\n') {
@@ -376,38 +450,107 @@ mod tests {
         assert_eq!(AnsiStripper::default().push("你好\x07\n\u{9d}hidden\u{9c}世界"), "你好\n世界");
     }
 
-    #[test]
-    fn echoed_command_lines_are_left_out_at_every_split_boundary() {
-        let raw = "out1\n\x1b]133;TermBridge;echo\x07\x1b[2m$ echo SECRET\x1b[0m\n\x1b]133;TermBridge;echo-end\x07out2\n";
-        for split in 0..=raw.len() {
-            let mut parser = AnsiStripper::default();
-            let first = parser.push(&raw[..split]);
-            assert!(parser.state() <= MAX_STATE);
-            let mut resumed = AnsiStripper::from_state(parser.state()).unwrap();
-            assert_eq!(first + &resumed.push(&raw[split..]), "out1\nout2\n", "split {split}");
-        }
+    const NONCE: &str = "5f0c6c1e-9d7a-4b8e-8f55-2c1d0e9b7a31";
+
+    fn echo(nonce: &str, command: &str) -> String {
+        format!("\x1b]{}\x07\x1b[2m$ {command}\x1b[0m\n\x1b]{}\x07", echo_start_marker(nonce), echo_end_marker(nonce))
+    }
+
+    fn strip(nonce: Option<&str>, raw: &str) -> String {
+        AnsiStripper::default().with_echo_nonce(nonce).push(raw)
     }
 
     #[test]
-    fn any_other_termbridge_fence_ends_a_stray_echo_marker() {
-        let mut parser = AnsiStripper::default();
-        assert_eq!(parser.push("a\x1b]133;TermBridge;echo\x07hidden\x1b]133;TermBridge;nonce;run\x07b"), "ab");
-        let mut parser = AnsiStripper::default();
-        assert_eq!(parser.push("a\x1b]133;TermBridge;echo\x07hidden\x1b]0;title\x07still"), "a", "an unrelated OSC does not end it");
-        let mut parser = AnsiStripper::default();
-        assert_eq!(parser.push("a\x1b]133;TermBridge;echoes\x07b\x1b]133;TermBridge;ech\x07c"), "abc", "only the exact payload starts it");
+    fn echoed_command_lines_are_left_out_at_every_split_boundary() {
+        let raw = format!("out1\n{}out2\n", echo(NONCE, "echo SECRET"));
+        for split in 0..=raw.len() {
+            let mut parser = AnsiStripper::default().with_echo_nonce(Some(NONCE));
+            let first = parser.push(&raw[..split]);
+            assert!(parser.state() <= MAX_STATE);
+            let mut resumed = AnsiStripper::from_state(parser.state()).unwrap().with_echo_nonce(Some(NONCE));
+            assert_eq!(first + &resumed.push(&raw[split..]), "out1\nout2\n", "split {split}");
+        }
+        assert_eq!(strip(None, &raw), "out1\n$ echo SECRET\nout2\n", "without the nonce nothing is hidden");
+    }
+
+    /// Program output can contain an echo marker: an old un-nonced one, one
+    /// from another terminal, or a forged one. None of them hides anything.
+    #[test]
+    fn markers_without_this_terminals_nonce_hide_nothing() {
+        let other = "0123abcd-9d7a-4b8e-8f55-2c1d0e9b7a31";
+        for marker in ["133;TermBridge;echo".to_string(), echo_start_marker(other), format!("133;TermBridge;{};echo", &NONCE[..35]), format!("{};", echo_start_marker(NONCE))] {
+            let raw = format!("a\x1b]{marker}\x07later output\nmore");
+            assert_eq!(strip(Some(NONCE), &raw), "alater output\nmore", "{marker}");
+            assert_eq!(strip(None, &raw), "alater output\nmore", "{marker}");
+        }
+        assert_eq!(strip(Some(NONCE), &echo(other, "x")), "$ x\n", "another terminal's echo line is ordinary text");
+    }
+
+    #[test]
+    fn any_other_osc_133_ends_an_echo() {
+        let start = format!("\x1b]{}\x07", echo_start_marker(NONCE));
+        for end in ["\x1b]133;TermBridge;prompt\x07", "\x1b]133;A\x07", "\x1b]133;TermBridge;echo-end\x07", "\x1b]133;TermBridge;5f0c6c1e-9d7a-4b8e-8f55-2c1d0e9b7a31;run-1\x07"] {
+            assert_eq!(strip(Some(NONCE), &format!("a{start}hidden{end}b")), "ab", "{end:?}");
+        }
+        assert_eq!(strip(Some(NONCE), &format!("a{start}hidden\x1b]0;title\x07still")), "a", "an unrelated OSC does not end it");
+        assert_eq!(strip(Some(NONCE), &format!("a\x1b]{}es\x07b\x1b]133;TermBridge;ech\x07c", echo_start_marker(NONCE))), "abc", "only the exact payload starts it");
         assert!(AnsiStripper::from_state(MAX_STATE + 1).is_none());
-        assert!(AnsiStripper::from_state(4 | (24 << MATCH_SHIFT)).is_none());
+        assert!(AnsiStripper::from_state(4 | (62 << MATCH_SHIFT)).is_none());
+        assert_eq!(MAX_STATE, 1023, "packages/protocol MAX_PARSER_STATE");
+    }
+
+    /// vte ends an OSC at ESC and parses what follows as a new sequence; the
+    /// screen shows "hello", so plain text must too.
+    #[test]
+    fn an_unterminated_osc_ends_at_the_next_escape_like_the_screen() {
+        let raw = "\x1b]0;title\x1b[31mhello\x1b[0m\nworld";
+        assert_eq!(strip(None, raw), "hello\nworld");
+        for split in 0..=raw.len() {
+            let mut parser = AnsiStripper::default();
+            let first = parser.push(&raw[..split]);
+            let mut resumed = AnsiStripper::from_state(parser.state()).unwrap();
+            assert_eq!(first + &resumed.push(&raw[split..]), "hello\nworld", "split {split}");
+        }
+        assert_eq!(strip(None, "\x1bPq#0\x1b[1mbold"), "bold", "DCS too");
+        assert_eq!(strip(None, "\x1b_apc\x1bXsos\x1b\\shown"), "shown", "APC and SOS too");
+        assert_eq!(strip(None, "\x1b]2;t\x18shown"), "shown", "CAN ends it");
+        // An echo start marker cut short by ESC is still dispatched, as vte does.
+        let cut = format!("\x1b]{}\x1b\\hidden\x1b]133;TermBridge;prompt\x07shown", echo_start_marker(NONCE));
+        assert_eq!(strip(Some(NONCE), &cut), "shown");
+        // Cursors from before this change could stop on the old "ESC inside
+        // OSC" (5) or "ESC inside DCS" (7) states: both resume as an escape.
+        assert_eq!(AnsiStripper::from_state(5).unwrap().push("\\after"), "after");
+        assert_eq!(AnsiStripper::from_state(7).unwrap().push("[1mafter"), "after");
+    }
+
+    /// vte executes C0 controls in the middle of a control sequence.
+    #[test]
+    fn controls_inside_a_sequence_still_reach_plain_text() {
+        assert_eq!(strip(None, "a\x1b[3\n1mb"), "a\nb");
+        assert_eq!(strip(None, "a\x1b\rb"), "a\r", "ESC \\r: the CR acts, b ends the escape");
+        assert_eq!(strip(None, "\x1b]0;a\nb\x07c"), "c", "inside an OSC the control is dropped");
+    }
+
+    #[test]
+    fn a_huge_unterminated_osc_needs_no_memory() {
+        let mut parser = AnsiStripper::default();
+        let chunk = "x".repeat(1 << 20);
+        assert_eq!(parser.push("\x1b]0;"), "");
+        for _ in 0..8 {
+            assert_eq!(parser.push(&chunk), "");
+        }
+        assert_eq!(parser.state(), 4 | ((NO_MATCH as ParserState) << MATCH_SHIFT), "only the state survives");
+        assert_eq!(parser.push("\x07visible"), "visible");
     }
 
     #[test]
     fn carriage_return_redraws_collapse_and_crlf_does_not() {
-        assert_eq!(to_plain("hello\r\nworld\n", None), "hello\nworld\n");
-        assert_eq!(to_plain("hello\rhi\n", None), "hi\n");
-        assert_eq!(to_plain(&format!("%{}\rprompt$ ", " ".repeat(20)), None), "prompt$ ");
-        assert_eq!(to_plain(" \u{8}. '/tmp/run.sh'\r\n", None), ". '/tmp/run.sh'\n");
-        assert_eq!(to_plain("a\x1b[31mb\x1b[0m\rc\n", None), "c\n");
-        assert_eq!(to_plain("done   \nprompt % ", None), "done\nprompt % ", "finished lines lose trailing spaces, the prompt keeps them");
+        assert_eq!(to_plain("hello\r\nworld\n", None, None), "hello\nworld\n");
+        assert_eq!(to_plain("hello\rhi\n", None, None), "hi\n");
+        assert_eq!(to_plain(&format!("%{}\rprompt$ ", " ".repeat(20)), None, None), "prompt$ ");
+        assert_eq!(to_plain(" \u{8}. '/tmp/run.sh'\r\n", None, None), ". '/tmp/run.sh'\n");
+        assert_eq!(to_plain("a\x1b[31mb\x1b[0m\rc\n", None, None), "c\n");
+        assert_eq!(to_plain("done   \nprompt % ", None, None), "done\nprompt % ", "finished lines lose trailing spaces, the prompt keeps them");
     }
 
     #[test]
@@ -416,19 +559,19 @@ mod tests {
         // line. At the margin zsh writes " \r" to force the wrap, then redraws
         // the second row from its start.
         let raw = format!("%{}\r \r\r% echo abc \rd\rdef\r\ndef\n% ", " ".repeat(9));
-        assert_eq!(to_plain(&raw, Some(10)), "% echo abcdef\ndef\n% ");
-        assert_eq!(to_plain(&raw, None), "defcho abc\ndef\n% ", "without the width the second row overwrites the first");
+        assert_eq!(to_plain(&raw, Some(10), None), "% echo abcdef\ndef\n% ");
+        assert_eq!(to_plain(&raw, None, None), "defcho abc\ndef\n% ", "without the width the second row overwrites the first");
         let long = format!("% echo START-{}-END", "a".repeat(150));
-        assert_eq!(to_plain(&format!("{long}\r\n"), Some(120)), format!("{long}\n"));
+        assert_eq!(to_plain(&format!("{long}\r\n"), Some(120), None), format!("{long}\n"));
         // A progress bar that fills the row and redraws from its start.
-        assert_eq!(to_plain(&format!("{}\r{}\n", "#".repeat(10), "done"), Some(10)), "done\n");
+        assert_eq!(to_plain(&format!("{}\r{}\n", "#".repeat(10), "done"), Some(10), None), "done\n");
     }
 
     #[test]
     fn a_page_that_starts_mid_line_keeps_the_column_of_the_text_before_it() {
         // The prompt went out on an earlier page; this one holds the typed
         // command, which wraps at column 10 and is redrawn with " \r".
-        let prefix = line_prefix("old\r\n\x1b[1mp% \x1b[0m");
+        let prefix = line_prefix("old\r\n\x1b[1mp% \x1b[0m", None);
         assert_eq!(prefix, "p% ");
         let page = "echo ab \rc\rcd\r\ncd\n";
         assert_eq!(fold_editing_after(&prefix, page, Some(10)), "echo abcd\ncd\n");
@@ -440,10 +583,10 @@ mod tests {
 
     #[test]
     fn wide_characters_take_two_columns_and_never_split() {
-        assert_eq!(to_plain("你好ab\rX\n", None), "X\n");
-        assert_eq!(to_plain("你好\r世\n", Some(80)), "世\n");
+        assert_eq!(to_plain("你好ab\rX\n", None, None), "X\n");
+        assert_eq!(to_plain("你好\r世\n", Some(80), None), "世\n");
         // Five columns: "abcd" leaves one column, so 你 wraps first.
-        assert_eq!(to_plain("abcd你\rZ\n", Some(5)), "abcd Z\n");
-        assert_eq!(to_plain("e\u{301}x\n", None), "e\u{301}x\n", "combining marks stay on their base");
+        assert_eq!(to_plain("abcd你\rZ\n", Some(5), None), "abcd Z\n");
+        assert_eq!(to_plain("e\u{301}x\n", None, None), "e\u{301}x\n", "combining marks stay on their base");
     }
 }

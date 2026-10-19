@@ -13,10 +13,20 @@ export function integrationScript(directory: string, nonce: string, shell: Shell
   if (shell === "bash" || shell === "zsh") {
     const prompt = shell === "zsh"
       ? `typeset -ga precmd_functions\nprecmd_functions=(__tb_prompt "\${precmd_functions[@]}")`
-      : `if [[ "$(declare -p PROMPT_COMMAND 2>/dev/null)" == 'declare -a '* ]]; then
-  PROMPT_COMMAND=(__tb_prompt "\${PROMPT_COMMAND[@]}")
+      : `if (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1) )); then
+  if [[ \${PROMPT_COMMAND[0]-} != __tb_prompt ]]; then
+    if [[ "$(declare -p PROMPT_COMMAND 2>/dev/null)" == 'declare -a '* ]]; then
+      PROMPT_COMMAND=(__tb_prompt "\${PROMPT_COMMAND[@]}")
+    else
+      PROMPT_COMMAND=(__tb_prompt "\${PROMPT_COMMAND-}")
+    fi
+  fi
 else
-  PROMPT_COMMAND=(__tb_prompt "\${PROMPT_COMMAND-}")
+  case \${PROMPT_COMMAND-} in
+    __tb_prompt|'__tb_prompt;'*) ;;
+    '') PROMPT_COMMAND=__tb_prompt ;;
+    *) PROMPT_COMMAND="__tb_prompt;$PROMPT_COMMAND" ;;
+  esac
 fi`;
     return `__tb_root=${quotePosixArg(directory)}
 __tb_nonce=${quotePosixArg(nonce)}
@@ -38,7 +48,7 @@ __tb_lock_history() {
 }
 __tb_show() {
   [[ -n $1 ]] || return 0
-  builtin printf '\\033]133;TermBridge;echo\\007\\033[2m$ %s\\033[0m\\n\\033]133;TermBridge;echo-end\\007' "$1"
+  builtin printf '\\033]133;TermBridge;%s;echo\\007\\033[2m$ %s\\033[0m\\n\\033]133;TermBridge;%s;echo-end\\007' "$__tb_nonce" "$1" "$__tb_nonce"
 }
 __tb_emit() {
   builtin printf '%s\\n%s\\n%s\\n' "$2" "$PWD" "$__tb_nonce" > "$__tb_root/$1"
@@ -54,6 +64,7 @@ __tb_prompt() {
   local __tb_prompt_code=$?
   __tb_lock_history
   __tb_finish "$__tb_prompt_code"
+  builtin printf '\\033]133;TermBridge;prompt\\007' > /dev/tty
   __tb_prompt_seq=$((__tb_prompt_seq + 1))
   __tb_emit ready "$__tb_prompt_seq"
   return ${shell === "zsh" ? "0" : '"$__tb_prompt_code"'}

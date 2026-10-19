@@ -504,7 +504,7 @@ impl Daemon {
         let reachable = used_worker && self.has_live(&row.id);
         let screen = screen.map(|s| cap_screen(s, INSPECT_SCROLLBACK_LINES));
         let screen_version = screen.as_ref().and_then(|s| s["version"].as_i64()).unwrap_or(0);
-        let recent_plain = recent_plain.unwrap_or_else(|| termbridge_common::ansi::to_plain(recent_tail(&recent), screen.as_ref().and_then(|s| s["cols"].as_u64()).map(|cols| cols as usize)));
+        let recent_plain = recent_plain.unwrap_or_else(|| termbridge_common::ansi::to_plain(recent_tail(&recent), screen.as_ref().and_then(|s| s["cols"].as_u64()).map(|cols| cols as usize), termbridge_common::store::read_echo_nonce(&crate::layout::log_dir_for(&row.id, generation)).as_deref()));
         let mut payload = obj! {
             "terminal" => self.to_summary(&fresh, reachable),
             "screen" => screen.clone().unwrap_or(Value::Null),
@@ -572,8 +572,9 @@ impl Daemon {
         let max_bytes = clamp_read_bytes(max_bytes.or(Some(DEFAULT_READ_BYTES as f64)));
         let max_lines = clamp_read_lines(max_lines.or(Some(DEFAULT_READ_LINES as f64)));
         let cols = disk::read_screen_checkpoint(&row.id, row.generation).and_then(|snap| snap["cols"].as_u64()).map(|cols| cols as usize);
-        let prefix = if format == "plain" { self.line_prefix(&row, parsed.next_seq, parsed.byte_offset).await } else { String::new() };
-        let limits = Limits { max_bytes, max_lines, from_seq: parsed.next_seq, from_offset: parsed.byte_offset, ansi_state: parsed.ansi_state, cols, prefix };
+        let echo_nonce = termbridge_common::store::read_echo_nonce(&crate::layout::log_dir_for(&row.id, row.generation));
+        let prefix = if format == "plain" { self.line_prefix(&row, parsed.next_seq, parsed.byte_offset, echo_nonce.as_deref()).await } else { String::new() };
+        let limits = Limits { max_bytes, max_lines, from_seq: parsed.next_seq, from_offset: parsed.byte_offset, ansi_state: parsed.ansi_state, cols, prefix, echo_nonce };
         let checkpoint = || disk::read_screen_checkpoint(&row.id, row.generation);
         let slice = match self.raw_slice(&row, row.generation, parsed.next_seq, parsed.byte_offset, max_bytes, max_lines, timeout_ms).await {
             Ok(slice) => slice,
@@ -585,7 +586,7 @@ impl Daemon {
     /// Plain text of the line that the output at (`next_seq`, `byte_offset`)
     /// continues, read from up to 16 KiB just before it. A plain page folds
     /// from that column. Empty when the lookback is not contiguous.
-    async fn line_prefix(&self, row: &TerminalRow, next_seq: u64, byte_offset: u64) -> String {
+    async fn line_prefix(&self, row: &TerminalRow, next_seq: u64, byte_offset: u64, echo_nonce: Option<&str>) -> String {
         if next_seq <= 1 && byte_offset == 0 {
             return String::new();
         }
@@ -608,7 +609,7 @@ impl Daemon {
         if !reached {
             return String::new();
         }
-        termbridge_common::ansi::line_prefix(&String::from_utf8_lossy(&bytes))
+        termbridge_common::ansi::line_prefix(&String::from_utf8_lossy(&bytes), echo_nonce)
     }
 
     /// One page of journal events for `generation`: from the live worker when

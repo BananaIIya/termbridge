@@ -185,7 +185,9 @@ fn handle_message_inner(shared: &Shared, client: u64, message: Value) {
     let method = incoming.method.unwrap_or_default();
     if let Some(c) = w.clients.get_mut(client) {
         c.authed = true;
-        if method == "subscribe" {
+        // Only a subscribe request subscribes; notifications are send and
+        // unsubscribe alone (docs/WORKER_PROTOCOL.md).
+        if method == "subscribe" && incoming.id.is_some() {
             c.body = true;
         }
         if method == "unsubscribe" {
@@ -302,7 +304,7 @@ fn dispatch(shared: &Shared, client: u64, id: &Value, method: &str, raw: Option<
                 dropped_bytes: 0,
                 screen_stale: screen_seq < durable,
                 // A full 8 KiB tail was cut mid-line, at an unknown column.
-                recent_output_plain: termbridge_common::ansi::to_plain(if recent.len() + 4 >= 8 * 1024 { termbridge_common::ansi::from_first_full_line(&recent) } else { &recent }, Some(cols)),
+                recent_output_plain: termbridge_common::ansi::to_plain(if recent.len() + 4 >= 8 * 1024 { termbridge_common::ansi::from_first_full_line(&recent) } else { &recent }, Some(cols), w.store.echo_nonce()),
                 recent_output: (params.include_recent_ansi != Some(false)).then_some(recent),
                 command_integration,
                 last_output_at: w.store.last_event_ts(),
@@ -314,7 +316,9 @@ fn dispatch(shared: &Shared, client: u64, id: &Value, method: &str, raw: Option<
             let RunParams { run } = wire::params(method, raw)?;
             let valid = {
                 let w = shared.borrow();
-                runs::valid_run_id(&run.run_id) && run.terminal_id == w.id && run.generation.get() == w.generation && run.command.len() <= 65536
+                // A run's end fence is `<nonce>;<run_id>`: these two ids would
+                // read as the echo markers (termbridge_common::ansi).
+                runs::valid_run_id(&run.run_id) && !matches!(run.run_id.as_str(), "echo" | "echo-end") && run.terminal_id == w.id && run.generation.get() == w.generation && run.command.len() <= 65536
             };
             if !valid {
                 return now(id, RunResult::refused("INVALID_ARGUMENT", "Invalid command run"));
@@ -451,7 +455,10 @@ fn dispatch(shared: &Shared, client: u64, id: &Value, method: &str, raw: Option<
                 if w.spawned() && !w.shell.reaped {
                     let before = w.begin_soft_stop();
                     let signalled = Rc::new(Cell::new(false));
-                    let deferred = w.send_ctrl_c(&signalled);
+                    let deferred = match w.send_ctrl_c(&signalled) {
+                        Ok(deferred) => deferred,
+                        Err(error) => return Err(RpcError::failed(format!("Stop was not delivered: {}", error.message), error.code)),
+                    };
                     if let Some(before) = before {
                         schedule_soft_stop_record(w.weak.clone(), before, deferred, signalled);
                     }

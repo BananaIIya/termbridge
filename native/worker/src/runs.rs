@@ -26,11 +26,36 @@ pub fn run_line(run_id: &str) -> String {
     format!(" . \"$__tb_root\"/{}", quote_posix(&format!("{run_id}.run.sh")))
 }
 
+/// Bash runs every element of a PROMPT_COMMAND array only from 5.1 on; older
+/// bash (macOS ships 3.2) runs element 0 alone, which would drop the user's own
+/// prompt command. There it stays a string, with `__tb_prompt;` in front.
+/// Sourcing the integration again never adds the hook twice.
+const BASH_PROMPT: &str = "\
+if (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1) )); then
+  if [[ ${PROMPT_COMMAND[0]-} != __tb_prompt ]]; then
+    if [[ \"$(declare -p PROMPT_COMMAND 2>/dev/null)\" == 'declare -a '* ]]; then
+      PROMPT_COMMAND=(__tb_prompt \"${PROMPT_COMMAND[@]}\")
+    else
+      PROMPT_COMMAND=(__tb_prompt \"${PROMPT_COMMAND-}\")
+    fi
+  fi
+else
+  case ${PROMPT_COMMAND-} in
+    __tb_prompt|'__tb_prompt;'*) ;;
+    '') PROMPT_COMMAND=__tb_prompt ;;
+    *) PROMPT_COMMAND=\"__tb_prompt;$PROMPT_COMMAND\" ;;
+  esac
+fi";
+
+/// The echoed command line sits between two OSC markers carrying the nonce
+/// (termbridge_common::ansi), so program output cannot fake them. Every
+/// prompt also prints a TermBridge prompt marker: plain text never keeps an
+/// echo suppressed past it, whatever happened to the end marker.
 fn integration_script(directory: &Path, nonce: &str, shell: &str) -> String {
     let prompt = if shell == "zsh" {
         "typeset -ga precmd_functions\nprecmd_functions=(__tb_prompt \"${precmd_functions[@]}\")"
     } else {
-        "if [[ \"$(declare -p PROMPT_COMMAND 2>/dev/null)\" == 'declare -a '* ]]; then\n  PROMPT_COMMAND=(__tb_prompt \"${PROMPT_COMMAND[@]}\")\nelse\n  PROMPT_COMMAND=(__tb_prompt \"${PROMPT_COMMAND-}\")\nfi"
+        BASH_PROMPT
     };
     let ret = if shell == "zsh" { "0" } else { "\"$__tb_prompt_code\"" };
     format!(
@@ -55,7 +80,7 @@ __tb_lock_history() {{
 }}
 __tb_show() {{
   [[ -n $1 ]] || return 0
-  builtin printf '\\033]133;TermBridge;echo\\007\\033[2m$ %s\\033[0m\\n\\033]133;TermBridge;echo-end\\007' \"$1\"
+  builtin printf '\\033]133;TermBridge;%s;echo\\007\\033[2m$ %s\\033[0m\\n\\033]133;TermBridge;%s;echo-end\\007' \"$__tb_nonce\" \"$1\" \"$__tb_nonce\"
 }}
 __tb_emit() {{
   builtin printf '%s\\n%s\\n%s\\n' \"$2\" \"$PWD\" \"$__tb_nonce\" > \"$__tb_root/$1\"
@@ -71,6 +96,7 @@ __tb_prompt() {{
   local __tb_prompt_code=$?
   __tb_lock_history
   __tb_finish \"$__tb_prompt_code\"
+  builtin printf '\\033]133;TermBridge;prompt\\007' > /dev/tty
   __tb_prompt_seq=$((__tb_prompt_seq + 1))
   __tb_emit ready \"$__tb_prompt_seq\"
   return {ret}
@@ -170,6 +196,11 @@ impl Runner {
             active_run_id: self.active_run_id(),
             last_error: self.last_error.clone(),
         }
+    }
+
+    /// The integration nonce: in completion fences, marker files and echo markers.
+    pub fn nonce(&self) -> &str {
+        &self.nonce
     }
 
     pub fn active_run_id(&self) -> Option<String> {
@@ -515,6 +546,50 @@ mod tests {
         assert_eq!(integration_script(dir, FIXTURE_NONCE, "zsh"), include_str!("../../../tests/fixtures/shell-integration/zsh-integration.sh"));
         assert_eq!(integration_script(dir, FIXTURE_NONCE, "bash"), include_str!("../../../tests/fixtures/shell-integration/bash-integration.sh"));
         assert_eq!(execution_script(dir, "run-1"), include_str!("../../../tests/fixtures/shell-integration/posix-execution.sh"));
+    }
+
+    /// macOS ships bash 3.2, which runs only element 0 of a PROMPT_COMMAND
+    /// array: the user's own prompt command must survive the integration
+    /// there, and loading it twice must not hook the prompt twice.
+    #[test]
+    fn bash_keeps_the_users_prompt_command_and_hooks_the_prompt_once() {
+        let mut tried = 0;
+        for bash in ["/bin/bash", "/opt/homebrew/bin/bash", "/usr/local/bin/bash"] {
+            if !Path::new(bash).exists() {
+                continue;
+            }
+            tried += 1;
+            let dir = std::env::temp_dir().join(format!("tb-rust-bash-prompt-{}", crate::paths::random_hex(6)));
+            fs::create_dir_all(&dir).unwrap();
+            let script = dir.join("integration.sh");
+            fs::write(&script, integration_script(&dir, FIXTURE_NONCE, "bash")).unwrap();
+            let mark = dir.join("user-prompt-ran");
+            let input = "PROMPT_COMMAND='touch \"$MARK\"'\n. \"$SCRIPT\"\n. \"$SCRIPT\"\nrm -f \"$MARK\" \"$__tb_root/ready\"\n:\nprintf '%s\\n' \"${PROMPT_COMMAND[@]}\" > \"$__tb_root/hooks\"\nexit\n";
+            let mut child = std::process::Command::new(bash)
+                .args(["--norc", "--noprofile", "-i"])
+                .env("MARK", &mark)
+                .env("SCRIPT", &script)
+                // An interactive bash writes history on exit: never to the user's.
+                .env("HOME", &dir)
+                .env("HISTFILE", "/dev/null")
+                .env_remove("PROMPT_COMMAND")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            std::io::Write::write_all(child.stdin.as_mut().unwrap(), input.as_bytes()).unwrap();
+            drop(child.stdin.take());
+            assert!(child.wait().unwrap().success());
+            assert!(mark.exists(), "{bash}: the user's PROMPT_COMMAND no longer runs");
+            let ready = fs::read_to_string(dir.join("ready")).unwrap_or_default();
+            assert!(ready.ends_with(&format!("{FIXTURE_NONCE}\n")), "{bash}: __tb_prompt did not run: {ready:?}");
+            let hooks = fs::read_to_string(dir.join("hooks")).unwrap();
+            assert_eq!(hooks.matches("__tb_prompt").count(), 1, "{bash}: {hooks:?}");
+            assert!(hooks.contains("touch \"$MARK\""), "{bash}: {hooks:?}");
+            fs::remove_dir_all(&dir).unwrap();
+        }
+        assert!(tried > 0, "no bash to test with");
     }
 
     #[test]

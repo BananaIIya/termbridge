@@ -5,13 +5,15 @@
 //! durable batch, so the snapshot version always equals the durable seq and no
 //! bytes are ever dropped.
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::time::Duration;
 
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::term::{Config, Term, TermMode};
-use alacritty_terminal::event::VoidListener;
+use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::vte::ansi::{Color, NamedColor, Processor, Timeout};
 
 use crate::protocol::SNAPSHOT_SCROLLBACK_LINES;
@@ -27,6 +29,27 @@ impl Timeout for NoSync {
     fn clear_timeout(&mut self) {}
     fn pending_timeout(&self) -> bool {
         false
+    }
+}
+
+/// Most reply bytes one write may produce. A reply is a few bytes; output
+/// that is nothing but queries cannot make the terminal type without bound.
+const MAX_REPLY_BYTES: usize = 64 * 1024;
+
+/// Collects what the terminal says back to the program: answers to device
+/// status, device attributes, mode and keyboard-mode queries (Event::PtyWrite).
+/// Clipboard reads, colour and pixel-size queries are not answered.
+#[derive(Clone, Default)]
+struct Replies(Rc<RefCell<Vec<u8>>>);
+
+impl EventListener for Replies {
+    fn send_event(&self, event: Event) {
+        if let Event::PtyWrite(text) = event {
+            let mut buffer = self.0.borrow_mut();
+            if buffer.len() + text.len() <= MAX_REPLY_BYTES {
+                buffer.extend_from_slice(text.as_bytes());
+            }
+        }
     }
 }
 
@@ -48,7 +71,8 @@ impl Dimensions for Size {
 }
 
 pub struct Screen {
-    term: Term<VoidListener>,
+    term: Term<Replies>,
+    replies: Replies,
     parser: Processor<NoSync>,
     pub cols: usize,
     pub rows: usize,
@@ -65,17 +89,34 @@ pub struct Screen {
 /// get terminal.scrollback_lines capped to it (resolveWorkerConfig).
 const MAX_HISTORY_ROWS: usize = crate::contract::MAX_SCREEN_HISTORY_LINES;
 
+/// Combining characters a snapshot keeps per cell. The model stores every one
+/// it is sent, so a flood of them on one cell (9M marks made an 18.9 MB
+/// snapshot) would otherwise exceed the frame limit on every inspect.
+const MAX_COMBINING_PER_CELL: usize = 8;
+
+/// Most bytes a snapshot's JSON may take. An inspect reply and a checkpoint
+/// carry one, and the daemon forwards it inside its own replies, all bounded
+/// by MAX_FRAME_BYTES; a quarter leaves room for everything around it.
+pub const MAX_SNAPSHOT_BYTES: usize = crate::protocol::MAX_FRAME_BYTES / 4;
+
 impl Screen {
     pub fn new(cols: usize, rows: usize, scrollback_lines: usize) -> Self {
         let config = Config { scrolling_history: scrollback_lines.clamp(SNAPSHOT_SCROLLBACK_LINES, MAX_HISTORY_ROWS), ..Config::default() };
-        let term = Term::new(config, &Size { cols, rows }, VoidListener);
-        Self { term, parser: Processor::new(), cols, rows, version: 0, cached: None }
+        let replies = Replies::default();
+        let term = Term::new(config, &Size { cols, rows }, replies.clone());
+        Self { term, replies, parser: Processor::new(), cols, rows, version: 0, cached: None }
     }
 
     pub fn write(&mut self, bytes: &[u8], version: u64) {
         self.parser.advance(&mut self.term, bytes);
         self.version = version;
         self.cached = None;
+    }
+
+    /// What the terminal answered to queries in the output written so far;
+    /// it belongs on the PTY's input, as a terminal would type it.
+    pub fn take_replies(&mut self) -> Vec<u8> {
+        std::mem::take(&mut *self.replies.0.borrow_mut())
     }
 
     pub fn resize(&mut self, cols: usize, rows: usize) {
@@ -106,7 +147,7 @@ impl Screen {
         for i in (1..=history).rev() {
             scrollback.push(row_text(&grid[Line(-(i as i32))], columns, 0));
         }
-        let value = Snapshot {
+        let mut value = Snapshot {
             cols: self.cols,
             rows: self.rows,
             cursor: Cursor { x: cursor.column.0, y: cursor.line.0.max(0) as usize },
@@ -116,8 +157,61 @@ impl Screen {
             version: self.version,
             dropped_bytes: 0,
         };
+        fit_snapshot(&mut value, MAX_SNAPSHOT_BYTES);
         self.cached = Some((self.version, self.cols, self.rows, value.clone()));
         value
+    }
+}
+
+/// Bytes `ch` takes inside a JSON string (serde_json's escaping).
+fn char_json_len(ch: char) -> usize {
+    match ch {
+        '"' | '\\' | '\u{8}' | '\u{c}' | '\n' | '\r' | '\t' => 2,
+        ch if (ch as u32) < 0x20 => 6,
+        ch => ch.len_utf8(),
+    }
+}
+
+/// Bytes `text` takes as a JSON array element: escaped, quoted, comma.
+fn json_len(text: &str) -> usize {
+    3 + text.chars().map(char_json_len).sum::<usize>()
+}
+
+/// Cut `text` to the longest prefix whose `json_len` is at most `budget`.
+fn truncate_json(text: &mut String, budget: usize) {
+    let mut used = 3;
+    for (at, ch) in text.char_indices() {
+        used += char_json_len(ch);
+        if used > budget {
+            text.truncate(at);
+            return;
+        }
+    }
+}
+
+/// Keep a snapshot's JSON within `budget` bytes. The oldest scrollback goes
+/// first; if the visible rows alone are still too big, each is cut to an
+/// equal share. Rows are never removed from the visible screen, so the cursor
+/// row stays addressable.
+fn fit_snapshot(snapshot: &mut Snapshot, budget: usize) {
+    // Everything but the rows (cursor, sizes, field names) is well under this.
+    const FIXED: usize = 512;
+    let rows = |rows: &[String]| rows.iter().map(|row| json_len(row)).sum::<usize>();
+    let mut total = FIXED + rows(&snapshot.visible) + rows(&snapshot.scrollback);
+    if total <= budget {
+        return;
+    }
+    let mut dropped = 0;
+    while total > budget && dropped < snapshot.scrollback.len() {
+        total -= json_len(&snapshot.scrollback[dropped]);
+        dropped += 1;
+    }
+    snapshot.scrollback.drain(..dropped);
+    if total > budget {
+        let share = budget.saturating_sub(FIXED) / snapshot.visible.len().max(1);
+        for row in &mut snapshot.visible {
+            truncate_json(row, share);
+        }
     }
 }
 
@@ -159,7 +253,7 @@ fn row_text(row: &alacritty_terminal::grid::Row<Cell>, columns: usize, keep_to: 
         }
         text.push(cell.c);
         if let Some(extra) = cell.zerowidth() {
-            text.extend(extra.iter());
+            text.extend(extra.iter().take(MAX_COMBINING_PER_CELL));
         }
     }
     text
@@ -214,6 +308,82 @@ mod tests {
         let snap = screen.snapshot();
         assert_eq!(snap.scrollback.len(), SNAPSHOT_SCROLLBACK_LINES);
         assert!(snap.scrollback[0].starts_with('L'), "top line is a fragment: {:?}", snap.scrollback[0]);
+    }
+
+    #[test]
+    fn a_cell_keeps_a_bounded_number_of_combining_marks() {
+        let mut screen = Screen::new(20, 2, 100);
+        let mut text = String::from("e");
+        text.push_str(&"\u{301}".repeat(100_000));
+        text.push_str("x\r\n");
+        screen.write(text.as_bytes(), 1);
+        let row = &screen.snapshot().visible[0];
+        assert_eq!(row.chars().count(), 2 + MAX_COMBINING_PER_CELL, "{}", row.len());
+        assert!(row.ends_with('x'));
+    }
+
+    fn json_size(snapshot: &Snapshot) -> usize {
+        serde_json::to_vec(snapshot).unwrap().len()
+    }
+
+    #[test]
+    fn json_lengths_match_serde() {
+        let text = "a\"b\\c\n\u{1}\u{1f}é中\u{7f}\u{2028}";
+        assert_eq!(json_len(text), serde_json::to_string(text).unwrap().len() + 1);
+        let mut cut = text.to_string();
+        truncate_json(&mut cut, 8);
+        assert_eq!(cut, "a\"b", "a cut never splits an escape or a character");
+    }
+
+    /// A snapshot never exceeds its budget: scrollback goes first, oldest
+    /// first, then the visible rows are shortened; none is removed.
+    #[test]
+    fn a_snapshot_is_cut_to_its_byte_budget() {
+        let row = |fill: &str, n: usize| fill.repeat(n);
+        let base = Snapshot {
+            cols: 4000,
+            rows: 50,
+            cursor: Cursor { x: 0, y: 49 },
+            alt_screen: false,
+            visible: (0..50).map(|_| row("\"", 4000)).collect(),
+            scrollback: (0..500).map(|i| format!("{i:04}{}", row("é", 3996))).collect(),
+            version: 1,
+            dropped_bytes: 0,
+        };
+        let full = json_size(&base);
+        let budget = full / 2;
+        let mut fitted = base.clone();
+        fit_snapshot(&mut fitted, budget);
+        assert!(json_size(&fitted) <= budget, "{} > {budget}", json_size(&fitted));
+        assert_eq!(fitted.visible, base.visible, "only scrollback had to go");
+        assert!(!fitted.scrollback.is_empty() && fitted.scrollback.len() < 500);
+        assert_eq!(fitted.scrollback.last(), base.scrollback.last(), "the newest scrollback stays");
+
+        let mut tiny = base.clone();
+        fit_snapshot(&mut tiny, 20_000);
+        assert!(json_size(&tiny) <= 20_000, "{}", json_size(&tiny));
+        assert!(tiny.scrollback.is_empty());
+        assert_eq!(tiny.visible.len(), 50, "the cursor row stays addressable");
+        assert!(tiny.visible.iter().all(|r| !r.is_empty() && r.chars().all(|c| c == '"')));
+
+        let mut fits = base.clone();
+        fit_snapshot(&mut fits, full + 1024);
+        assert_eq!(fits.scrollback.len(), 500, "a snapshot within budget is untouched");
+    }
+
+    #[test]
+    fn queries_in_the_output_are_answered() {
+        let mut screen = Screen::new(20, 5, 100);
+        screen.write(b"ab\r\ncd\x1b[6n", 1);
+        assert_eq!(screen.take_replies(), b"\x1b[2;3R", "cursor position, 1-based");
+        assert!(screen.take_replies().is_empty(), "each reply is taken once");
+        screen.write(b"\x1b[c\x1b[5n", 2);
+        let replies = String::from_utf8(screen.take_replies()).unwrap();
+        assert!(replies.starts_with("\x1b[?") && replies.ends_with("\x1b[0n"), "{replies:?}");
+        screen.write(b"\x1b]52;c;?\x07", 3);
+        assert!(screen.take_replies().is_empty(), "the clipboard is never read back");
+        screen.write("\x1b[6n".repeat(100_000).as_bytes(), 4);
+        assert!(screen.take_replies().len() <= MAX_REPLY_BYTES);
     }
 
     #[test]

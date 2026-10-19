@@ -144,6 +144,13 @@ impl Lifecycle {
         true
     }
 
+    /// The code of an exit being finalized, once it is known better.
+    pub fn update_code(&mut self, code: Option<i64>) {
+        if let Phase::Finalizing { .. } = self.phase {
+            self.phase = Phase::Finalizing { code };
+        }
+    }
+
     /// Finalizing → Finalized, waking whoever waits for the exit to be written.
     pub fn finish(&mut self) {
         if let Phase::Finalizing { code } = self.phase {
@@ -162,6 +169,8 @@ pub struct Shell {
     pub pid: i32,
     /// Reaped by waitpid: from here on the pid may belong to another process.
     pub reaped: bool,
+    /// What waitpid reported, once reaped.
+    pub exit_status: Option<pty::Reaped>,
     /// Processes still in the shell's session when it exited.
     pub session_leftovers: Vec<procs::Identity>,
 }
@@ -490,7 +499,7 @@ impl Worker {
                 pump: Pump::new(),
                 screen: parts.screen,
                 runs: parts.runs,
-                shell: Shell { launch: parts.launch, master: None, pid: 0, reaped: false, session_leftovers: Vec::new() },
+                shell: Shell { launch: parts.launch, master: None, pid: 0, reaped: false, exit_status: None, session_leftovers: Vec::new() },
                 io: PtyIo::new(),
                 clients: Clients::new(),
                 lifecycle: Lifecycle::new(),
@@ -604,6 +613,10 @@ impl Worker {
         self.runs.observe_durable(&event.bytes, seq, &mut changed);
         self.broadcast_runs(changed);
         self.screen.write(&event.bytes, seq);
+        let replies = self.screen.take_replies();
+        if !replies.is_empty() {
+            self.answer_queries(&replies);
+        }
         self.schedule_checkpoint();
         if self.clients.any_body() {
             let data = String::from_utf8_lossy(&event.bytes);
@@ -704,6 +717,26 @@ impl Worker {
             self.io.last_input_bytes = bytes.len();
         }
         self.io.write_input(bytes, |rest| pty::write_nonblocking(master.get_ref().as_raw_fd(), rest))
+    }
+
+    /// Type the terminal's answers to queries in the output (cursor position,
+    /// device attributes, ...). TUIs wait for these: crossterm stalls for about
+    /// two seconds on an unanswered cursor-position query. They go through the
+    /// same queue and bounds as other input, behind anything already queued,
+    /// and do not count as typed input for the Ctrl+C settle window.
+    fn answer_queries(&mut self, replies: &[u8]) {
+        if !self.lifecycle.is_live() || self.shell.reaped {
+            return;
+        }
+        let Some(master) = self.shell.master.clone() else { return };
+        if let Err(error) = self.io.write_input(replies, |rest| pty::write_nonblocking(master.get_ref().as_raw_fd(), rest)) {
+            diag::record_throttled(
+                &format!("query_reply_dropped:{}:{}", self.id, self.generation),
+                60_000,
+                "query_reply_dropped",
+                json!({ "id": self.id, "generation": self.generation, "bytes": replies.len(), "code": error.code, "error": error.message }),
+            );
+        }
     }
 
     pub fn send_submit(&mut self, text: &str) -> Result<(), InputError> {
@@ -873,15 +906,16 @@ impl Worker {
     /// Ctrl+C the way a real terminal delivers it. A job already holding the
     /// terminal is signalled directly; otherwise the byte is written and a short
     /// watch catches a job that takes the foreground just after. Returns whether
-    /// a deferred watch is pending.
-    pub fn send_ctrl_c(&mut self, signalled: &Rc<Cell<bool>>) -> bool {
+    /// a deferred watch is pending, or why the byte cannot be delivered (input
+    /// queue full, PTY write failed): a stop that did nothing must say so.
+    pub fn send_ctrl_c(&mut self, signalled: &Rc<Cell<bool>>) -> Result<bool, InputError> {
         let shell = self.shell.pid;
         if !self.shell.reaped {
             if let Some(groups) = procs::terminal_groups(shell) {
                 if groups.foreground != groups.own && groups.foreground != NO_FOREGROUND_PGID && procs::signal(-groups.foreground, libc::SIGINT) {
                     signalled.set(true);
                     self.echo_interrupt();
-                    return false;
+                    return Ok(false);
                 }
             }
         }
@@ -889,6 +923,8 @@ impl Worker {
         if settle == 0 {
             return self.write_ctrl_c(signalled);
         }
+        // The byte is written after the reply; refuse now what would fail then.
+        self.io.check_input_capacity(1)?;
         // The shell may still be reading what we just typed: let it finish
         // first, unless other input arrives meanwhile and makes this stale.
         self.interrupt_epoch += 1;
@@ -900,24 +936,28 @@ impl Worker {
             let Some(shared) = weak.upgrade() else { return };
             let mut w = shared.borrow_mut();
             if w.interrupt_epoch == epoch && !w.shell.reaped {
-                w.write_ctrl_c(&signalled);
+                if let Err(error) = w.write_ctrl_c(&signalled) {
+                    let mut row = json!({ "outcome": "write_failed", "code": error.code, "error": error.message });
+                    merge(&mut row, w.interrupt_context());
+                    diag::record("soft_stop", row);
+                }
             }
         });
-        true
+        Ok(true)
     }
 
-    fn write_ctrl_c(&mut self, signalled: &Rc<Cell<bool>>) -> bool {
+    fn write_ctrl_c(&mut self, signalled: &Rc<Cell<bool>>) -> Result<bool, InputError> {
         let shell = self.shell.pid;
-        let _ = self.pty_write(b"\x03");
+        self.pty_write(b"\x03")?;
         if self.shell.reaped {
-            return false;
+            return Ok(false);
         }
         let started = mono_ms();
         let initial = procs::terminal_groups(shell);
         if let Some(groups) = initial {
             if groups.foreground != groups.own && groups.foreground != NO_FOREGROUND_PGID {
                 self.fire_interrupt(initial, groups, "already_foreground", started, signalled);
-                return false;
+                return Ok(false);
             }
         }
         self.interrupt_epoch += 1;
@@ -961,10 +1001,15 @@ impl Worker {
                 }
             }
         });
-        true
+        Ok(true)
     }
 
     // ---- reaping -------------------------------------------------------
+
+    /// The shell's reaped status, reaping it now if it has exited.
+    pub fn shell_status(&mut self) -> Option<pty::Reaped> {
+        self.shell.exit_status.or_else(|| self.try_reap_shell())
+    }
 
     pub fn try_reap_shell(&mut self) -> Option<pty::Reaped> {
         if self.shell.reaped || self.shell.pid <= 0 {
@@ -977,6 +1022,7 @@ impl Worker {
         }
         let status = pty::try_reap(self.shell.pid)?;
         self.shell.reaped = true;
+        self.shell.exit_status = Some(status);
         SHELL_PID.store(0, Ordering::SeqCst);
         Some(status)
     }
@@ -1100,6 +1146,105 @@ mod tests {
         assert_eq!(io.ctrl_c_settle_ms(10_000), 200, "a clock oddity never waits longer than the cap");
     }
 
+    /// A worker with its state under a fresh temporary directory and no shell.
+    fn test_worker() -> (Shared, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("tb-rust-worker-{}", paths::random_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let at = |name: &str| dir.join(name);
+        let paths: Paths = serde_json::from_value(json!({
+            "state_root": dir, "watch_state_root": false, "socket": at("w.sock"), "token_file": at("token"),
+            "diagnostics_file": at("diagnostics.jsonl"), "workers_dir": at("workers"), "meta_file": at("meta.json"),
+            "log_dir": at("log"), "exit_file": at("log/exit.json"), "checkpoint_file": at("checkpoint.json"), "run_dir": at("run")
+        })).unwrap();
+        let config: WorkerConfig = serde_json::from_value(json!({
+            "max_memory_bytes": 1 << 20, "max_segment_bytes": 1 << 20, "retention_max_disk_bytes": 1 << 24,
+            "retention_max_age_ms": 1 << 30, "scrollback_lines": 1000, "checkpoint_interval_ms": 1000, "allowed_shells": ["zsh"]
+        })).unwrap();
+        let worker = Worker::new(WorkerParts {
+            id: "t".into(),
+            generation: 1,
+            worker_started_at: None,
+            daemon_build_id: String::new(),
+            store: Store::open(&paths.log_dir, 1 << 20, 1 << 20).unwrap(),
+            screen: Screen::new(80, 24, 1000),
+            runs: Runner::new("t", 1, "zsh", &paths.run_dir).unwrap(),
+            launch: ShellLaunch { executable: "/bin/zsh".into(), args: Vec::new(), kind: "zsh".into() },
+            paths,
+            config,
+        });
+        (worker, dir)
+    }
+
+    /// A PTY master whose writes fail: the write end of a pipe nobody reads.
+    fn broken_master() -> Rc<AsyncFd<OwnedFd>> {
+        use std::os::fd::FromRawFd;
+        let mut fds = [0; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        unsafe { libc::close(fds[0]) };
+        unsafe { libc::fcntl(fds[1], libc::F_SETFL, libc::O_NONBLOCK) };
+        Rc::new(AsyncFd::with_interest(unsafe { OwnedFd::from_raw_fd(fds[1]) }, tokio::io::Interest::WRITABLE).unwrap())
+    }
+
+    /// A soft stop whose Ctrl+C cannot be delivered reports why, instead of
+    /// claiming the stop was requested.
+    #[test]
+    fn an_undeliverable_ctrl_c_is_an_error() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        tokio::task::LocalSet::new().block_on(&runtime, async {
+            let signalled = Rc::new(Cell::new(false));
+            // The shell is marked reaped so no process group is looked up or signalled.
+            let (worker, dir) = test_worker();
+            {
+                let mut w = worker.borrow_mut();
+                w.shell.master = Some(broken_master());
+                w.shell.reaped = true;
+                let error = w.send_ctrl_c(&signalled).unwrap_err();
+                assert_eq!(error.code, "WORKER_UNREACHABLE", "{}", error.message);
+            }
+            let (worker, dir2) = test_worker();
+            {
+                let mut w = worker.borrow_mut();
+                w.shell.master = Some(broken_master());
+                w.shell.reaped = true;
+                w.io.queued_send_bytes = MAX_PENDING_INPUT_BYTES;
+                assert_eq!(w.send_ctrl_c(&signalled).unwrap_err().code, "RESOURCE_EXHAUSTED", "a full input queue");
+                w.io.queued_send_bytes = 0;
+                // Input was just typed: the byte would be written after the
+                // reply, so a PTY already known to fail is refused up front.
+                w.io.last_input_at = mono_ms();
+                w.io.last_input_bytes = 100;
+                w.io.input_error = Some("EIO".into());
+                assert_eq!(w.send_ctrl_c(&signalled).unwrap_err().code, "WORKER_UNREACHABLE", "a deferred write");
+            }
+            assert!(!signalled.get());
+            let _ = std::fs::remove_dir_all(dir);
+            let _ = std::fs::remove_dir_all(dir2);
+        });
+    }
+
+    /// A shutdown finalizes with no status of its own. Whether stop_pty
+    /// already reaped the shell (and on_shell_exit is still waiting for the
+    /// PTY to drain) or the shell is a zombie waiting to be reaped, the exit
+    /// it reports is the shell's.
+    #[test]
+    fn a_shutdown_exit_reports_the_shells_own_status() {
+        let (worker, dir) = test_worker();
+        let mut w = worker.borrow_mut();
+        // Reaped below through waitpid, as the worker reaps its shell.
+        #[allow(clippy::zombie_processes)]
+        let child = std::process::Command::new("/bin/sh").args(["-c", "exit 7"]).spawn().unwrap();
+        w.shell.pid = child.id() as i32;
+        while !pty::has_exited(w.shell.pid) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let status = w.shell_status();
+        assert!(matches!(status, Some(pty::Reaped::Exited(7))), "{status:?}");
+        assert!(w.shell.reaped);
+        assert_eq!(crate::lifecycle::known_exit_status(None, 0, w.shell_status()), (Some(7), 0), "reaped earlier, still known");
+        drop(w);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn a_shutdown_request_never_overrides_a_teardown_under_way() {
         let mut lifecycle = Lifecycle::new();
@@ -1110,6 +1255,19 @@ mod tests {
         assert_eq!(lifecycle.teardown(), Some(Teardown::ForceStop));
         lifecycle.request(Teardown::Sigterm);
         assert_eq!(lifecycle.teardown().map(Teardown::reason), Some("shutdown"));
+    }
+
+    #[test]
+    fn a_finalizing_exit_can_learn_its_code() {
+        let mut lifecycle = Lifecycle::new();
+        lifecycle.update_code(Some(5));
+        assert_eq!(lifecycle.exited(), None, "nothing to update before finalizing");
+        assert!(lifecycle.begin_finalize(None));
+        lifecycle.update_code(Some(7));
+        assert_eq!(lifecycle.exited(), Some(Some(7)));
+        lifecycle.finish();
+        lifecycle.update_code(None);
+        assert_eq!(lifecycle.phase(), Phase::Finalized { code: Some(7) }, "a written exit is final");
     }
 
     #[test]

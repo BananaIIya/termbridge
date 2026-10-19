@@ -302,7 +302,8 @@ impl Daemon {
             text.truncate(end);
         }
         let cols = crate::disk::read_screen_checkpoint(id, generation).and_then(|snap| snap["cols"].as_u64()).map(|cols| cols as usize);
-        let plain = termbridge_common::ansi::to_plain(&text, cols);
+        // The run's output starts after its start fence, past its echo line.
+        let plain = termbridge_common::ansi::to_plain(&text, cols, None);
         let plain = plain.trim_start_matches('\n');
         if plain.len() > TAIL {
             return (tail_str(plain, TAIL), true, origin);
@@ -480,7 +481,8 @@ impl Daemon {
         let raw_bytes: Vec<u8> = slice.events.iter().flat_map(|e| e.bytes.iter().copied()).collect();
         let raw = String::from_utf8_lossy(&raw_bytes).into_owned();
         let format = params.get("format").and_then(Value::as_str);
-        let mut parser = termbridge_common::ansi::AnsiStripper::from_state(if slice.gap { 0 } else { ansi_state }).unwrap_or_default();
+        let echo_nonce = termbridge_common::store::read_echo_nonce(&crate::layout::log_dir_for(&id, generation));
+        let mut parser = termbridge_common::ansi::AnsiStripper::from_state(if slice.gap { 0 } else { ansi_state }).unwrap_or_default().with_echo_nonce(echo_nonce.as_deref());
         let plain = parser.push(&raw);
         let mut result = obj! { "id" => id, "generation" => generation, "content" => if format == Some("ansi") { raw.clone() } else { plain } };
         if format == Some("events") {

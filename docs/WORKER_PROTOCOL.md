@@ -53,16 +53,16 @@ See [CONFIGURATION.md](CONFIGURATION.md) for the variables the daemon and CLI re
 
 - A Unix socket at `paths.socket`: the socket file is 0600, its directory 0700 and owned by the current user. Frames are a 4-byte big-endian length followed by UTF-8 JSON, at most 16 MiB per frame (`MAX_FRAME_BYTES`); an oversized frame closes the connection.
 - Messages are JSON-RPC 2.0 (`jsonrpc: "2.0"` is required), and every message carries `auth`: the contents of `auth.token`, compared in constant time. The worker re-reads the token file when it changes, so replacing the file rotates the key.
-- A message without `id` is a notification and gets no reply. The worker acts on `send`, `subscribe` and `unsubscribe` notifications; a notification that fails auth, a malformed `send`, and any other notification are dropped. The daemon sends `send` and `unsubscribe` as notifications.
+- A message without `id` is a notification and gets no reply. The worker acts on `send` and `unsubscribe` notifications; a notification that fails auth, a malformed `send`, and any other notification are dropped. `subscribe` must be a request: sent as a notification it is dropped and does not start `terminal.output`. The daemon sends `send` and `unsubscribe` as notifications.
 
 | Error code | Meaning |
 |---|---|
 | `-32601` | Unknown method. Message `unknown method <name>`, `data.code` `INVALID_ARGUMENT` |
 | `-32602` | Invalid params, `data.code` `INVALID_ARGUMENT`. **No coercion**: a string where a number belongs, 0 where a positive integer belongs, or params that are not an object all return this error. Absent or null params count as `{}`; unknown fields are ignored |
-| `-32603` | Handler failure. `data.code` is `RESOURCE_EXHAUSTED` (EMFILE, ENFILE, ENOSPC, ENOMEM) or `INVALID_ARGUMENT` |
+| `-32603` | Handler failure. `data.code` is `RESOURCE_EXHAUSTED` (EMFILE, ENFILE, ENOSPC, ENOMEM) or `INVALID_ARGUMENT`. When a soft stop cannot deliver its Ctrl+C, it is the input error instead: `RESOURCE_EXHAUSTED` for a full input queue, `WORKER_UNREACHABLE` for a failed PTY write |
 | `-32001` | Authentication failed (wrong or missing token, or no `jsonrpc: "2.0"`). Message `worker auth failed`, no `data` |
 
-The `code` in `send`, `run` and `search` results, and an error's `data.code`, come from `WORKER_RESULT_CODES` (`OK`, `INVALID_ARGUMENT`, `TERMINAL_EXITED`, `RUN_BUSY`, `RUN_NOT_READY`, `INPUT_UNCONFIRMED`, `RESOURCE_EXHAUSTED`, `SEARCH_FAILED`). The strict schema holds the worker to this set. The daemon accepts any string and maps a value it does not recognize to a default code chosen by the caller (`code::or` in `native/daemon/src/results.rs`, the counterpart of `reasonCodeOr` in `packages/protocol`).
+The `code` in `send`, `run` and `search` results, and an error's `data.code`, come from `WORKER_RESULT_CODES` (`OK`, `INVALID_ARGUMENT`, `TERMINAL_EXITED`, `RUN_BUSY`, `RUN_NOT_READY`, `INPUT_UNCONFIRMED`, `RESOURCE_EXHAUSTED`, `SEARCH_FAILED`, `WORKER_UNREACHABLE`). `WORKER_UNREACHABLE` means PTY input is unavailable: a write failed before any byte was written, or an earlier write already failed; a partial write is `INPUT_UNCONFIRMED`. The strict schema holds the worker to this set. The daemon accepts any string and maps a value it does not recognize to a default code chosen by the caller (`code::or` in `native/daemon/src/results.rs`, the counterpart of `reasonCodeOr` in `packages/protocol`).
 
 ## 3. Versions, capabilities and builds
 
@@ -87,7 +87,7 @@ The schemas hold the complete definition of params and results. This table cover
 | `search` | `query`, `regex?`, `max_hits?` (default 20, capped at 100), `from_seq?` | Result is `{ok:true,hits}` or `{ok:false,code:"SEARCH_FAILED",message}` (bad or unsafe regex, too many queued searches, or the 5 s budget ran out) |
 | `send` | `text`, `submit?` | Result is `{ok,code,message,next_seq}`. Content problems (NUL, more than 64 KiB, empty text without `submit`) return `ok:false` with `INVALID_ARGUMENT`, not an RPC error |
 | `resize` | `cols`, `rows` (positive integers; the worker clamps them to 20–400 and 5–120) | Returns the size actually applied |
-| `stop` | `force?` | A soft stop sends Ctrl+C. A forced stop replies first, then hangs up the shell, signals its descendants and session, and sends SIGKILL to whatever is left after 1.5 s |
+| `stop` | `force?` | A soft stop sends Ctrl+C, and returns a `-32603` error instead of success when the Ctrl+C cannot be delivered. A forced stop replies first, then hangs up the shell, signals its descendants and session, and sends SIGKILL to whatever is left after 1.5 s |
 | `shutdown` | — | Replies first, then stops the shell, flushes the journal, writes the exit file, broadcasts the exit and ends the process |
 | `subscribe` / `unsubscribe` | — | Turns `terminal.output` notifications on or off for this connection |
 | `run` | `run` (CommandRun) | Submits a tracked command. A malformed params structure returns -32602. Invalid content (bad `run_id`, `terminal_id` or `generation` that do not match this worker, command over 64 KiB) returns `ok:false, INVALID_ARGUMENT`. Other refusals: `RUN_BUSY`, `RUN_NOT_READY` (no idle prompt confirmed within 4 s), `INPUT_UNCONFIRMED` |
@@ -111,7 +111,6 @@ While the exit drains, the PTY reader and the journal writer keep working until 
 
 A failed input write never reports success. A partial write returns `INPUT_UNCONFIRMED`; once a write has failed, later `send` calls are refused. Accepted input that has not reached the PTY yet is reported as queued in the message (`Input queued until the shell is ready`, or `Input queued for PTY; execution is not confirmed`). The optional `pending_input_bytes` and `input_error` fields in `diagnostics` show bytes still waiting to be written and an asynchronous write failure.
 
-Note: when a PTY write fails before any byte is written, or after an earlier write failure, `send` returns the code `WORKER_UNREACHABLE`, which is not in `WORKER_RESULT_CODES`.
 
 ## 6. Configuration
 

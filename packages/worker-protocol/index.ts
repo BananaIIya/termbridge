@@ -48,7 +48,9 @@ export const WORKER_RESULT_CODES = [
   "RUN_NOT_READY",
   "INPUT_UNCONFIRMED",
   "RESOURCE_EXHAUSTED",
-  "SEARCH_FAILED"
+  "SEARCH_FAILED",
+  /** PTY input is unavailable: a write failed before any byte was written, or an earlier one failed. */
+  "WORKER_UNREACHABLE"
 ] as const;
 export type WorkerResultCode = (typeof WORKER_RESULT_CODES)[number];
 

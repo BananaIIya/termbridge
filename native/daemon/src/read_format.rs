@@ -34,6 +34,8 @@ pub struct Limits {
     pub cols: Option<usize>,
     /// Plain text of the line this page starts in, from before the page.
     pub prefix: String,
+    /// The journal's echo nonce (termbridge_common::store::read_echo_nonce).
+    pub echo_nonce: Option<String>,
 }
 
 pub struct Cursor {
@@ -112,7 +114,7 @@ pub fn format_read(id: &str, generation: u64, format: &str, mut slice: Slice, li
     let raw_bytes: Vec<u8> = slice.events.iter().flat_map(|e| e.bytes.iter().copied()).collect();
     let raw = String::from_utf8_lossy(&raw_bytes).into_owned();
     let mut content = raw.clone();
-    let mut parser = AnsiStripper::from_state(limits.ansi_state).unwrap_or_default();
+    let mut parser = AnsiStripper::from_state(limits.ansi_state).unwrap_or_default().with_echo_nonce(limits.echo_nonce.as_deref());
     if format == "plain" {
         parser.keep_backspace();
     }
@@ -166,7 +168,7 @@ pub fn format_read(id: &str, generation: u64, format: &str, mut slice: Slice, li
             slice.truncated = true;
             slice.next_seq = seq;
             slice.next_offset = Some(offset);
-            parser = AnsiStripper::from_state(limits.ansi_state).unwrap_or_default();
+            parser = AnsiStripper::from_state(limits.ansi_state).unwrap_or_default().with_echo_nonce(limits.echo_nonce.as_deref());
             for event in &slice.events {
                 if event.seq > seq { break; }
                 let base = if event.seq == limits.from_seq { limits.from_offset } else { 0 };
@@ -211,13 +213,33 @@ mod tests {
         let raw = "A\x1b]0;hidden\x07B\x1b]8;;https://example.test\x1b\\link\x1b]8;;\x1b\\\x1b[31mC\x1b[0m";
         for split in 1..raw.len() {
             let first = Slice { events: vec![SliceEvent { seq: 1, ts: 1, bytes: raw.as_bytes()[..split].to_vec() }], next_seq: 1, next_offset: Some(split as u64), truncated: true, ..empty_slice() };
-            let limits = Limits { max_bytes: 1024, max_lines: 200, from_seq: 1, from_offset: 0, ansi_state: 0, cols: None, prefix: String::new() };
+            let limits = Limits { max_bytes: 1024, max_lines: 200, from_seq: 1, from_offset: 0, ansi_state: 0, cols: None, prefix: String::new(), echo_nonce: None };
             let a = format_read("t", 1, "plain", first, &limits, || None);
             let next = decode_cursor(a["next_cursor"].as_str().unwrap()).unwrap();
             let second = Slice { events: vec![SliceEvent { seq: 1, ts: 1, bytes: raw.as_bytes()[split..].to_vec() }], ..empty_slice() };
             let limits = Limits { from_offset: next.byte_offset, ansi_state: next.ansi_state, ..limits };
             let b = format_read("t", 1, "plain", second, &limits, || None);
             assert_eq!(format!("{}{}", a["content"].as_str().unwrap(), b["content"].as_str().unwrap()), "ABlinkC", "split {split}");
+        }
+    }
+
+    /// The echo nonce reaches the parser on every page, and a marker without
+    /// it hides nothing.
+    #[test]
+    fn plain_pages_hide_only_echoes_with_the_journal_nonce() {
+        let nonce = "5f0c6c1e-9d7a-4b8e-8f55-2c1d0e9b7a31";
+        let start = termbridge_common::ansi::echo_start_marker(nonce);
+        let end = termbridge_common::ansi::echo_end_marker(nonce);
+        let raw = format!("A\x1b]{start}\x07$ cmd\n\x1b]{end}\x07B\x1b]133;TermBridge;echo\x07C");
+        for split in 1..raw.len() {
+            let first = Slice { events: vec![SliceEvent { seq: 1, ts: 1, bytes: raw.as_bytes()[..split].to_vec() }], next_seq: 1, next_offset: Some(split as u64), truncated: true, ..empty_slice() };
+            let limits = Limits { max_bytes: 1024, max_lines: 200, from_seq: 1, from_offset: 0, ansi_state: 0, cols: None, prefix: String::new(), echo_nonce: Some(nonce.into()) };
+            let a = format_read("t", 1, "plain", first, &limits, || None);
+            let next = decode_cursor(a["next_cursor"].as_str().unwrap()).unwrap();
+            let second = Slice { events: vec![SliceEvent { seq: 1, ts: 1, bytes: raw.as_bytes()[split..].to_vec() }], ..empty_slice() };
+            let limits = Limits { from_offset: next.byte_offset, ansi_state: next.ansi_state, ..limits };
+            let b = format_read("t", 1, "plain", second, &limits, || None);
+            assert_eq!(format!("{}{}", a["content"].as_str().unwrap(), b["content"].as_str().unwrap()), "ABC", "split {split}");
         }
     }
 
@@ -247,7 +269,7 @@ mod tests {
         slice.gap = true;
         slice.oldest_seq = 12;
         slice.latest_seq = 40;
-        let result = format_read("t", 1, "plain", slice, &Limits { max_bytes: 1024, max_lines: 200, from_seq: 1, from_offset: 0, ansi_state: 0, cols: None, prefix: String::new() }, || None);
+        let result = format_read("t", 1, "plain", slice, &Limits { max_bytes: 1024, max_lines: 200, from_seq: 1, from_offset: 0, ansi_state: 0, cols: None, prefix: String::new(), echo_nonce: None }, || None);
         assert_eq!(result["ok"], false);
         assert_eq!(result["code"], "OUTPUT_GAP");
         assert_eq!(result["oldest_available_cursor"], "tb1:t:1:12");
@@ -265,7 +287,7 @@ mod tests {
             oldest_seq: 1,
             latest_seq: 1,
         };
-        let result = format_read("t", 1, "plain", slice, &Limits { max_bytes: 1024, max_lines: 200, from_seq: 1, from_offset: 0, ansi_state: 0, cols: None, prefix: String::new() }, || None);
+        let result = format_read("t", 1, "plain", slice, &Limits { max_bytes: 1024, max_lines: 200, from_seq: 1, from_offset: 0, ansi_state: 0, cols: None, prefix: String::new(), echo_nonce: None }, || None);
         assert_eq!(result["ok"], true);
         assert_eq!(result["content"], "hi\n");
         assert_eq!(result["next_cursor"], "tb1:t:1:2");

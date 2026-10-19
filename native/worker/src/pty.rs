@@ -234,6 +234,32 @@ pub struct Spawned {
     pub pid: i32,
 }
 
+/// Signals on macOS are 1..NSIG (<sys/signal.h>: NSIG is 32).
+const NSIG: libc::c_int = 32;
+
+/// Give the shell default signal dispositions and an empty signal mask.
+///
+/// The helper is this Rust binary, and Rust's runtime starts every program
+/// with SIGPIPE ignored. An ignored disposition (unlike a handler) survives
+/// exec, so without this the shell and every job it starts would ignore
+/// SIGPIPE: `yes | head -1` in bash prints "Broken pipe" and exits 1 instead
+/// of dying of SIGPIPE, and a writer whose reader is gone can spin forever.
+/// zsh happens to reset SIGPIPE itself; bash does not. posix_spawn already
+/// reset everything for the helper (POSIX_SPAWN_SETSIGDEF/SETSIGMASK), so
+/// this only undoes what the runtime did since, whatever that is.
+fn reset_signals_for_exec() {
+    unsafe {
+        for sig in 1..NSIG {
+            if sig != libc::SIGKILL && sig != libc::SIGSTOP {
+                libc::signal(sig, libc::SIG_DFL);
+            }
+        }
+        let mut none: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut none);
+        libc::pthread_sigmask(libc::SIG_SETMASK, &none, std::ptr::null_mut());
+    }
+}
+
 /// argv[1] marker that turns this binary into node-pty's spawn-helper.
 pub const HELPER_MARKER: &str = "__termbridge_pty_helper";
 
@@ -271,6 +297,7 @@ pub fn run_helper(args: &[OsString]) -> ! {
     let mut argv: Vec<*const libc::c_char> = argv_store.iter().map(|c| c.as_ptr()).collect();
     argv.push(std::ptr::null());
     let c_file = cstring(file.clone().into_vec());
+    reset_signals_for_exec();
     unsafe {
         libc::execvp(c_file.as_ptr(), argv.as_ptr());
     }

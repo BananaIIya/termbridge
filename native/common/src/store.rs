@@ -131,6 +131,19 @@ pub struct Store {
     write_degraded: bool,
     index_degraded: bool,
     index_dirty_at: Option<u64>,
+    echo_nonce: Option<String>,
+}
+
+/// The file in a log directory that names the nonce its shell integration
+/// puts in echo markers. Plain text built from this journal honours only
+/// markers carrying it (`AnsiStripper::with_echo_nonce`).
+pub const ECHO_NONCE_FILE: &str = "echo-nonce";
+
+/// The echo nonce of the journal in `log_dir`, if its worker recorded one.
+pub fn read_echo_nonce(log_dir: &Path) -> Option<String> {
+    let text = fs::read_to_string(log_dir.join(ECHO_NONCE_FILE)).ok()?;
+    let nonce = text.trim();
+    (nonce.len() == crate::ansi::NONCE_LEN).then(|| nonce.to_string())
 }
 
 impl Store {
@@ -158,7 +171,9 @@ impl Store {
             write_degraded: false,
             index_degraded: false,
             index_dirty_at: None,
+            echo_nonce: None,
         };
+        store.echo_nonce = read_echo_nonce(&store.log_dir);
         store.hydrate_memory();
         // A new writer always starts a fresh segment. The previous writer may
         // have left a torn tail; appending behind it would hide later records.
@@ -193,7 +208,21 @@ impl Store {
             write_degraded: false,
             index_degraded: false,
             index_dirty_at: None,
+            echo_nonce: read_echo_nonce(log_dir),
         })
+    }
+
+    /// Record the nonce this journal's echo markers carry, for every reader of
+    /// the directory. The worker sets it once, before its shell starts.
+    pub fn set_echo_nonce(&mut self, nonce: &str) -> io::Result<()> {
+        self.echo_nonce = Some(nonce.to_string());
+        // Only read back to build plain text: losing it to a crash shows
+        // echoed command lines, it never hides output. No fsync.
+        atomic_write(&self.log_dir.join(ECHO_NONCE_FILE), format!("{nonce}\n").as_bytes(), false)
+    }
+
+    pub fn echo_nonce(&self) -> Option<&str> {
+        self.echo_nonce.as_deref()
     }
 
     pub fn index(&self) -> &StoreIndex {
@@ -593,6 +622,7 @@ impl Store {
             log_dir: self.log_dir.clone(),
             latest_seq: self.latest_seq,
             oldest_seq: self.oldest_seq,
+            echo_nonce: self.echo_nonce.clone(),
         }
     }
 
@@ -610,6 +640,7 @@ pub struct StoreView {
     log_dir: PathBuf,
     latest_seq: u64,
     pub oldest_seq: u64,
+    echo_nonce: Option<String>,
 }
 
 fn visit_events<'a>(
@@ -985,7 +1016,7 @@ impl StoreView {
                 *stopped = true;
             }
         };
-        let mut parser = crate::ansi::AnsiStripper::default();
+        let mut parser = crate::ansi::AnsiStripper::default().with_echo_nonce(self.echo_nonce.as_deref());
         visit_events(self.events.iter(), &self.segments, &self.log_dir, self.latest_seq, start, &mut |event| {
             // ANSI control strings can consume many records without emitting
             // any lines. Budget raw traversal, not just batches of plain text.
@@ -1182,6 +1213,30 @@ mod tests {
             let deadline = Instant::now() + std::time::Duration::from_secs(1);
             assert!(view.search("FAKE_READY", None, None, 10, deadline).unwrap().is_empty());
             assert_eq!(view.search("real READY", None, None, 10, deadline).unwrap().len(), 1);
+        });
+    }
+
+    /// Search honours only echo markers with the journal's own nonce, which
+    /// every reader of the directory picks up, read-only ones included.
+    #[test]
+    fn search_hides_only_echoes_carrying_the_journal_nonce() {
+        with_home(|dir| {
+            let nonce = "5f0c6c1e-9d7a-4b8e-8f55-2c1d0e9b7a31";
+            let mut store = Store::open(dir, 1024, 1024 * 1024).unwrap();
+            store.set_echo_nonce(nonce).unwrap();
+            let start = crate::ansi::echo_start_marker(nonce);
+            let end = crate::ansi::echo_end_marker(nonce);
+            store.append(format!("\x1b]{start}\x07\x1b[2m$ echo ECHOED\x1b[0m\n\x1b]{end}\x07ECHOED\n").as_bytes(), None).unwrap();
+            // An old un-nonced marker in program output, then later output.
+            store.append(b"\x1b]133;TermBridge;echo\x07AFTER_SPOOF\n", None).unwrap();
+            let deadline = Instant::now() + std::time::Duration::from_secs(5);
+            for view in [store.view(), Store::open_read_only(dir).unwrap().view()] {
+                let hits = view.search("ECHOED", None, None, 10, deadline).unwrap();
+                assert_eq!(hits.iter().map(|h| h.text.as_str()).collect::<Vec<_>>(), ["ECHOED"], "the echo line is left out, the output is not");
+                assert_eq!(view.search("AFTER_SPOOF", None, None, 10, deadline).unwrap().len(), 1, "a spoofed marker hides nothing");
+            }
+            assert_eq!(read_echo_nonce(dir).as_deref(), Some(nonce));
+            assert_eq!(Store::open(dir, 1024, 1024 * 1024).unwrap().echo_nonce(), Some(nonce));
         });
     }
 

@@ -15,6 +15,7 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use serde_json::{json, Value};
+use termbridge_common::log_line;
 use tokio::io::unix::AsyncFd;
 use tokio::signal::unix::{signal, SignalKind};
 
@@ -109,7 +110,7 @@ where
             if error.is_panic() {
                 crate::worker::DEGRADED.store(true, Ordering::Relaxed);
                 diag::record("worker_error", json!({ "phase": "task_panic", "task": name, "worker_impl": "rust" }));
-                eprintln!("worker task {name} panicked; exiting");
+                log_line!("worker task {name} panicked; exiting");
                 let shell = SHELL_PID.load(Ordering::SeqCst);
                 if shell > 0 {
                     unsafe {
@@ -168,7 +169,7 @@ pub async fn pty_reader(shared: Shared, fd: Rc<AsyncFd<std::os::fd::OwnedFd>>) {
         None
     };
     let Some(thread) = thread else {
-        eprintln!("worker could not start the pty reader thread");
+        log_line!("worker could not start the pty reader thread");
         reader.queue.lock().map(|mut q| q.eof = true).ok();
         shared.borrow_mut().io.reader_failed = true;
         return finish_reader(&shared, Utf8Stream::default());
@@ -370,7 +371,7 @@ fn read_master(fd: i32, reader: Arc<ReaderShared>) {
     let watch = match ReadWatch::new(fd) {
         Ok(watch) => watch,
         Err(error) => {
-            eprintln!("worker pty reader cannot watch the terminal: {error}");
+            log_line!("worker pty reader cannot watch the terminal: {error}");
             reader.queue.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).failed = true;
             mark_eof(&reader);
             unsafe { libc::close(fd) };
@@ -550,11 +551,7 @@ async fn on_shell_exit(shared: Shared, status: pty::Reaped) {
     // node-pty reports exit only after the pty stream closes, or 200 ms later,
     // so trailing output is not lost.
     wait_for_eof(&shared, 200).await;
-    let (code, sig) = match status {
-        pty::Reaped::Exited(code) => (Some(code as i64), 0),
-        pty::Reaped::Signaled(sig) => (None, sig),
-        pty::Reaped::Unknown => (None, 0),
-    };
+    let (code, sig) = reaped_status(status);
     let leftovers = {
         // Nobody asked for this exit: hang up the session's leftovers. An
         // explicit stop, shutdown or orphan exit is already killing them in
@@ -798,11 +795,37 @@ fn terminal_exit_status(teardown: Option<Teardown>, code: Option<i64>, sig: i32)
     }
 }
 
+/// `(exit_code, exit_signal)` for what waitpid reported.
+fn reaped_status(status: pty::Reaped) -> (Option<i64>, i32) {
+    match status {
+        pty::Reaped::Exited(code) => (Some(code as i64), 0),
+        pty::Reaped::Signaled(sig) => (None, sig),
+        pty::Reaped::Unknown => (None, 0),
+    }
+}
+
+/// The raw status an exit reports. A shutdown path (shutdown RPC, SIGTERM,
+/// orphan exit) finalizes with nothing known, but stop_pty may have reaped the
+/// shell while on_shell_exit was still waiting for the PTY to drain; that
+/// reaped status is the real one and wins.
+pub fn known_exit_status(raw_code: Option<i64>, raw_sig: i32, reaped: Option<pty::Reaped>) -> (Option<i64>, i32) {
+    match reaped {
+        Some(status) if raw_code.is_none() && raw_sig == 0 => reaped_status(status),
+        _ => (raw_code, raw_sig),
+    }
+}
+
 /// Flush, checkpoint and close the journal, then announce the exit. Every
 /// orderly exit announces; the daemon records LOST only when a worker dies
 /// without getting here (SIGKILL, or a critical task panicking in `supervise`).
 pub async fn finalize_exit(shared: Shared, raw_code: Option<i64>, raw_sig: i32) {
-    let (code, sig) = terminal_exit_status(shared.borrow().lifecycle.teardown(), raw_code, raw_sig);
+    let unknown = raw_code.is_none() && raw_sig == 0;
+    let (mut raw_code, mut raw_sig) = {
+        let mut w = shared.borrow_mut();
+        let reaped = if unknown { w.shell_status() } else { None };
+        known_exit_status(raw_code, raw_sig, reaped)
+    };
+    let (mut code, mut sig) = terminal_exit_status(shared.borrow().lifecycle.teardown(), raw_code, raw_sig);
     {
         let mut w = shared.borrow_mut();
         if !w.lifecycle.begin_finalize(code) {
@@ -821,6 +844,14 @@ pub async fn finalize_exit(shared: Shared, raw_code: Option<i64>, raw_sig: i32) 
     shared.borrow_mut().io.reader_hold = true;
     {
         let mut w = shared.borrow_mut();
+        // A shell killed at the end of a stop is usually reaped by now.
+        if raw_code.is_none() && raw_sig == 0 {
+            if let Some(status) = w.shell_status() {
+                (raw_code, raw_sig) = reaped_status(status);
+                (code, sig) = terminal_exit_status(w.lifecycle.teardown(), raw_code, raw_sig);
+                w.lifecycle.update_code(code);
+            }
+        }
         w.flush_seq_note();
         w.write_checkpoint();
         w.pump.closed = true;
@@ -829,7 +860,7 @@ pub async fn finalize_exit(shared: Shared, raw_code: Option<i64>, raw_sig: i32) 
         let output_complete = w.io.output_complete(pending, dropped);
         let output_unread = !w.io.eof || w.io.reader_failed;
         if pending > 0 {
-            eprintln!("worker exited with {pending} unpersisted output bytes ({})", w.pump.last_error().unwrap_or("flush budget exhausted"));
+            log_line!("worker exited with {pending} unpersisted output bytes ({})", w.pump.last_error().unwrap_or("flush budget exhausted"));
         }
         w.store.close();
         let teardown = w.lifecycle.teardown();
@@ -1043,7 +1074,7 @@ async fn abandon_orphan(shared: Shared, reason: &'static str) {
             json!({ "outcome": reason, "idle_ms": mono_ms().saturating_sub(w.clients.last_daemon_seen), "clients": w.clients.authed_count(), "worker_id": w.id, "generation": w.generation }),
         );
     }
-    eprintln!("worker {reason}; stopping PTY and exiting");
+    log_line!("worker {reason}; stopping PTY and exiting");
     arm_watchdog(8_000, reason);
     if reason == "home_gone" {
         // Nothing left to flush into: kill without the grace period and go.
@@ -1182,6 +1213,22 @@ mod tests {
             assert_eq!(terminal_exit_status(teardown, Some(1), 0), (Some(1), 0));
             assert_eq!(terminal_exit_status(teardown, None, libc::SIGHUP), (None, libc::SIGHUP));
         }
+    }
+
+    /// A shutdown finalizes with nothing known; a status the shell was
+    /// reaped with meanwhile is the real one.
+    #[test]
+    fn a_reaped_status_wins_over_an_unknown_one() {
+        assert_eq!(known_exit_status(None, 0, Some(pty::Reaped::Exited(7))), (Some(7), 0));
+        assert_eq!(known_exit_status(None, 0, Some(pty::Reaped::Signaled(libc::SIGKILL))), (None, libc::SIGKILL));
+        assert_eq!(known_exit_status(None, 0, Some(pty::Reaped::Unknown)), (None, 0));
+        assert_eq!(known_exit_status(None, 0, None), (None, 0));
+        assert_eq!(known_exit_status(Some(3), 0, Some(pty::Reaped::Exited(7))), (Some(3), 0), "a known status is kept");
+        // Orderly-shutdown normalization still applies to the reaped status.
+        let (code, sig) = known_exit_status(None, 0, Some(pty::Reaped::Signaled(libc::SIGHUP)));
+        assert_eq!(terminal_exit_status(Some(Teardown::Shutdown), code, sig), (Some(0), 0));
+        let (code, sig) = known_exit_status(None, 0, Some(pty::Reaped::Exited(7)));
+        assert_eq!(terminal_exit_status(Some(Teardown::Shutdown), code, sig), (Some(7), 0));
     }
 
     #[test]

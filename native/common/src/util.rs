@@ -2,6 +2,18 @@
 //! helpers that keep text offsets identical to the TypeScript side.
 
 use std::sync::OnceLock;
+
+/// `eprintln!` that never panics. A worker's stderr is a log file on the state
+/// volume; with the disk full (ENOSPC) or the file gone (EPIPE) `eprintln!`
+/// panics, which on an exit path turns an orderly exit into a crash. A line
+/// that cannot be written is dropped.
+#[macro_export]
+macro_rules! log_line {
+    ($($arg:tt)*) => {{
+        use ::std::io::Write as _;
+        let _ = ::std::writeln!(::std::io::stderr().lock(), $($arg)*);
+    }};
+}
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 /// Wall-clock epoch milliseconds. Only for timestamps that are stored or

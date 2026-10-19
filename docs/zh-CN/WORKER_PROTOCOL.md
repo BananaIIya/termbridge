@@ -39,16 +39,16 @@ worker 读取的环境变量：`TERMBRIDGE_WORKER_BOOT`、`TERMBRIDGE_WORKER_ID`
 
 - 使用 Unix socket `paths.socket`，socket 文件 0600，目录 0700。帧格式为 4 字节大端长度加 UTF-8 JSON，单帧上限 16 MiB。
 - 消息是 JSON-RPC 2.0，每条都带 `auth`（`auth.token` 的内容，常量时间比较）。替换 token 文件即可轮换密钥。
-- 没有 `id` 的消息是通知。worker 只处理 `send`、`subscribe`、`unsubscribe` 三种通知，不合规的通知直接丢弃。
+- 没有 `id` 的消息是通知。worker 只处理 `send` 和 `unsubscribe` 两种通知，不合规的通知直接丢弃。`subscribe` 必须是请求：作为通知发来时同样丢弃，不会开始推送 `terminal.output`。
 
 | 错误码 | 含义 |
 |---|---|
 | `-32601` | 未知方法，消息为 `unknown method <name>`，`data.code` 为 `INVALID_ARGUMENT` |
 | `-32602` | 参数不合规，`data.code` 为 `INVALID_ARGUMENT`。**不做类型转换**：数字字段传字符串、正整数字段传 0、params 不是对象，都会返回这个错误 |
-| `-32603` | 处理失败。`data.code` 为 `RESOURCE_EXHAUSTED`（EMFILE/ENFILE/ENOSPC/ENOMEM）或 `INVALID_ARGUMENT` |
+| `-32603` | 处理失败。`data.code` 为 `RESOURCE_EXHAUSTED`（EMFILE/ENFILE/ENOSPC/ENOMEM）或 `INVALID_ARGUMENT`；软停止的 Ctrl+C 送不出去时为对应的输入错误码（输入队列满为 `RESOURCE_EXHAUSTED`，PTY 写入失败为 `WORKER_UNREACHABLE`） |
 | `-32001` | 认证失败，没有 `data` |
 
-`send`、`run`、`search` 结果里的 `code` 以及错误的 `data.code` 取自 `WORKER_RESULT_CODES`（`OK`、`INVALID_ARGUMENT`、`TERMINAL_EXITED`、`RUN_BUSY`、`RUN_NOT_READY`、`INPUT_UNCONFIRMED`、`RESOURCE_EXHAUSTED`、`SEARCH_FAILED`）。strict schema 把 worker 限制在这个集合里；daemon 的 loose schema 接受任意字符串，并用 `reasonCodeOr`（Rust 里是 `native/daemon/src/results.rs` 的 `code::or`）把不认识的值归为调用方给定的默认码。
+`send`、`run`、`search` 结果里的 `code` 以及错误的 `data.code` 取自 `WORKER_RESULT_CODES`（`OK`、`INVALID_ARGUMENT`、`TERMINAL_EXITED`、`RUN_BUSY`、`RUN_NOT_READY`、`INPUT_UNCONFIRMED`、`RESOURCE_EXHAUSTED`、`SEARCH_FAILED`、`WORKER_UNREACHABLE`）。`WORKER_UNREACHABLE` 表示 PTY 输入不可用：写入失败且一个字节都没写进去，或之前的写入已经失败；部分写入是 `INPUT_UNCONFIRMED`。strict schema 把 worker 限制在这个集合里；daemon 的 loose schema 接受任意字符串，并用 `reasonCodeOr`（Rust 里是 `native/daemon/src/results.rs` 的 `code::or`）把不认识的值归为调用方给定的默认码。
 
 ## 3. 版本、能力与构建
 
@@ -73,7 +73,7 @@ worker 读取的环境变量：`TERMBRIDGE_WORKER_BOOT`、`TERMBRIDGE_WORKER_ID`
 | `search` | `query`、`regex?`、`max_hits?`、`from_seq?` | 结果为 `{ok:true,hits}` 或 `{ok:false,code:"SEARCH_FAILED",message}` |
 | `send` | `text`、`submit?` | 结果为 `{ok,code,message,next_seq}`。NUL、超长、空文本（未带 `submit`）等内容问题返回 `ok:false`，不是 RPC 错误 |
 | `resize` | `cols`、`rows`（正整数，worker 会钳到 20–400 和 5–120） | 返回实际生效的尺寸 |
-| `stop` | `force?` | 软停止发 Ctrl+C；强制停止先挂断 shell，再结束整个会话，先回复后执行 |
+| `stop` | `force?` | 软停止发 Ctrl+C，Ctrl+C 送不出去时返回 `-32603` 错误而不是成功；强制停止先挂断 shell，再结束整个会话，先回复后执行 |
 | `shutdown` | — | 先回复，再停止、落盘、广播退出后结束进程 |
 | `subscribe` / `unsubscribe` | — | 是否接收 `terminal.output` |
 | `run` | `run`（CommandRun） | 提交跟踪命令。参数结构不合规返回 -32602；内容不合规（id 或 generation 对不上）返回 `ok:false, INVALID_ARGUMENT` |

@@ -60,6 +60,11 @@ impl RpcError {
         Self { code: RPC_INVALID_PARAMS, message: format!("invalid params for {method}: {detail}"), reason: Some("INVALID_ARGUMENT") }
     }
 
+    /// A handler failure with a known reason code (WORKER_RESULT_CODES).
+    pub fn failed(message: impl Into<String>, reason: &'static str) -> Self {
+        Self { code: RPC_INTERNAL, message: message.into(), reason: Some(reason) }
+    }
+
     /// A handler failure. Resource exhaustion is its own reason so the daemon
     /// can report RESOURCE_EXHAUSTED rather than a bad argument.
     pub fn internal(message: impl Into<String>) -> Self {

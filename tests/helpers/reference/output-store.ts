@@ -86,6 +86,8 @@ export class OutputStore {
   durableSeq = 0;
   oldestSeq = 1;
   readonly logDir: string;
+  /** The nonce the journal's echo markers carry (native/common/src/store.rs ECHO_NONCE_FILE). */
+  readonly echoNonce: string | null;
   private index: StoreIndex;
   private closed = false;
 
@@ -94,6 +96,9 @@ export class OutputStore {
     // A read-only store looks at a directory some worker owns (or owned): it
     // neither creates, re-permissions nor rewrites anything.
     this.index = loadOrRebuildIndex(this.logDir);
+    let nonce: string | null = null;
+    try { nonce = fs.readFileSync(path.join(this.logDir, "echo-nonce"), "utf8").trim(); } catch { /* none recorded */ }
+    this.echoNonce = nonce;
     this.oldestSeq = this.index.oldestSeq || 1;
     this.latestSeq = this.index.latestSeq || 0;
     this.durableSeq = this.latestSeq;
@@ -217,7 +222,7 @@ export class OutputStore {
     const window = Math.max(64 * 1024, queryLength * 2);
     const overlap = Math.max(4096, queryLength);
     const seen = new Set<string>();
-    const parser = new AnsiStripper();
+    const parser = new AnsiStripper(this.echoNonce);
     const emit = (nextSeq: number, nextTs: number, text: string, at: number): { seq: number; ts: number; text: string } | null => {
       const key = `${nextSeq}:${at}`;
       if (seen.has(key)) return null;

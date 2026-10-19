@@ -22,6 +22,7 @@ use std::rc::Rc;
 use std::sync::atomic::Ordering;
 
 use serde_json::json;
+use termbridge_common::log_line;
 use tokio::io::unix::AsyncFd;
 
 use crate::worker::{Worker, WorkerParts, DEGRADED, SHELL_PID};
@@ -33,7 +34,8 @@ fn main() {
     }
     // The daemon compares this with a running worker's worker_build_id.
     if args.get(1).is_some_and(|arg| arg == "--build-id") {
-        println!("{}", wire::WORKER_BUILD_ID);
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stdout().lock(), "{}", wire::WORKER_BUILD_ID);
         return;
     }
     unsafe {
@@ -53,7 +55,7 @@ fn main() {
     let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().max_blocking_threads(2).build() {
         Ok(runtime) => runtime,
         Err(error) => {
-            eprintln!("worker runtime failed: {error}");
+            log_line!("worker runtime failed: {error}");
             std::process::exit(1);
         }
     };
@@ -66,7 +68,7 @@ async fn run() -> i32 {
     let boot = match boot::load() {
         Ok(boot) => boot,
         Err(error) => {
-            eprintln!("{error}");
+            log_line!("{error}");
             return 2;
         }
     };
@@ -79,7 +81,7 @@ async fn run() -> i32 {
     let config = boot.config.clone();
 
     if let Err(error) = paths::read_or_create_token(&boot.paths.token_file) {
-        eprintln!("worker could not prepare the state tree: {error}");
+        log_line!("worker could not prepare the state tree: {error}");
         return 1;
     }
     let worker_started_at = procs::start_time_ms(std::process::id() as i32);
@@ -95,15 +97,15 @@ async fn run() -> i32 {
     let launch = match pty::resolve_shell(&base_env) {
         Ok(launch) => launch,
         Err(error) => {
-            eprintln!("worker pty spawn failed: {error}");
+            log_line!("worker pty spawn failed: {error}");
             return 2;
         }
     };
 
-    let store = match store::Store::open(&boot.paths.log_dir, config.max_memory_bytes.get() as usize, config.max_segment_bytes.get()) {
+    let mut store = match store::Store::open(&boot.paths.log_dir, config.max_memory_bytes.get() as usize, config.max_segment_bytes.get()) {
         Ok(store) => store,
         Err(error) => {
-            eprintln!("worker could not open its journal: {error}");
+            log_line!("worker could not open its journal: {error}");
             return 1;
         }
     };
@@ -111,10 +113,15 @@ async fn run() -> i32 {
     let runner = match runs::Runner::new(&id, generation, &launch.kind, &boot.paths.run_dir) {
         Ok(runner) => runner,
         Err(error) => {
-            eprintln!("worker could not install shell integration: {error}");
+            log_line!("worker could not install shell integration: {error}");
             return 1;
         }
     };
+    // Readers of this journal (search, plain reads, the daemon) hide an echoed
+    // command line only between markers carrying this nonce.
+    if let Err(error) = store.set_echo_nonce(runner.nonce()) {
+        log_line!("worker could not record its echo nonce: {error}");
+    }
     let pipe = boot.paths.socket.clone();
     let shared = Worker::new(WorkerParts {
         id: id.clone(),
@@ -134,14 +141,14 @@ async fn run() -> i32 {
 
     // Listen before the PTY exists, but accept only after it does.
     if let Err(error) = paths::prepare_socket_directory(&pipe) {
-        eprintln!("worker listen failed: {error}");
+        log_line!("worker listen failed: {error}");
         return 1;
     }
     lifecycle::unlink_dead_socket(&pipe).await;
     let listener = match tokio::net::UnixListener::bind(&pipe) {
         Ok(listener) => listener,
         Err(error) => {
-            eprintln!("worker listen failed: {error}");
+            log_line!("worker listen failed: {error}");
             return 1;
         }
     };
@@ -151,7 +158,7 @@ async fn run() -> i32 {
     }
 
     if !config.allowed_shells.iter().any(|shell| shell == &launch.kind) {
-        eprintln!("worker pty spawn failed: Shell {} is not in security.allowed_shells", launch.kind);
+        log_line!("worker pty spawn failed: Shell {} is not in security.allowed_shells", launch.kind);
         return 2;
     }
     let hist_file = boot.paths.run_dir.join("shell_history");
@@ -159,7 +166,7 @@ async fn run() -> i32 {
     if launch.kind == "zsh" {
         let shim = boot.paths.run_dir.join("zdot");
         if let Err(error) = pty::install_zsh_startup(&shim, user_zdot.as_deref(), &hist_file) {
-            eprintln!("worker could not isolate shell history: {error}");
+            log_line!("worker could not isolate shell history: {error}");
             return 1;
         }
         base_env.insert("TERMBRIDGE_ZSH_SHIM".into(), shim.into());
@@ -170,7 +177,7 @@ async fn run() -> i32 {
     let spawned = match pty::spawn(&launch, &boot.cwd, cols, rows, &env) {
         Ok(spawned) => spawned,
         Err(error) => {
-            eprintln!("worker pty spawn failed: {error}");
+            log_line!("worker pty spawn failed: {error}");
             return 2;
         }
     };
@@ -181,7 +188,7 @@ async fn run() -> i32 {
     let master = match AsyncFd::with_interest(spawned.master, tokio::io::Interest::WRITABLE) {
         Ok(fd) => Rc::new(fd),
         Err(error) => {
-            eprintln!("worker pty spawn failed: {error}");
+            log_line!("worker pty spawn failed: {error}");
             unsafe {
                 libc::kill(pty_pid, libc::SIGKILL);
             }
@@ -217,7 +224,7 @@ async fn run() -> i32 {
         paths::atomic_write(&boot.paths.meta_file, &bytes, false)
     });
     if let Err(error) = meta_written {
-        eprintln!("worker could not write its meta file: {error}");
+        log_line!("worker could not write its meta file: {error}");
     }
     // Startup created everything this worker needs; never recreate the root after this.
     paths::lock_state_root();
@@ -231,7 +238,7 @@ async fn run() -> i32 {
             Ok((stream, _)) => rpc::register_client(&shared, stream),
             Err(error) => {
                 // EMFILE and friends: back off instead of spinning.
-                eprintln!("worker accept failed: {error}");
+                log_line!("worker accept failed: {error}");
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             }
         }
