@@ -216,7 +216,7 @@ async function scenario(): Promise<Step[]> {
  * (wait_run) let an agent read what its input or command produced without a
  * second inspect.
  */
-const ALLOWED_EXTRA = new Set(["daemon_impl", "worker_impl", "config_updates", "retention", "attach_clients", "pending_input_bytes", "input_error", "cursor", "output_cursor", "output", "output_truncated", "reconnect_failures", "reconnect_refusal"]);
+const ALLOWED_EXTRA = new Set(["daemon_impl", "worker_impl", "config_updates", "retention", "attach_clients", "pending_input_bytes", "input_error", "cursor", "output_cursor", "output", "output_truncated", "reconnect_failures", "reconnect_refusal", "history_cursor", "match_line", "truncated", "earlier_cursor"]);
 
 /**
  * Known value-type drift: a still-starting zsh killed by `terminal.delete`

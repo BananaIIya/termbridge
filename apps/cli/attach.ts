@@ -24,6 +24,8 @@ export type AttachOptions = {
   name?: string;
   create: boolean;
   readOnly: boolean;
+  /** Hold a write lease for the whole attach, so other clients (agents) cannot type. */
+  exclusive?: boolean;
   banner?: string;
 };
 
@@ -76,15 +78,17 @@ export async function runAttach(options: AttachOptions): Promise<number> {
 
   const cols = process.stdout.columns || 120;
   const rows = process.stdout.rows || 40;
-  if (!options.readOnly) {
+  // An ordinary attach shares the terminal: an agent can still answer the
+  // program you are watching, and your keystrokes are never refused by an
+  // agent's lease. --exclusive locks other clients out while you are attached.
+  const exclusive = Boolean(options.exclusive) && !options.readOnly;
+  if (exclusive) {
     const leased = await session.request("terminal.lease", { id, generation, ttl_ms: 15000, project_root: options.project });
     if (!leased.ok) {
       process.stderr.write(`${leased.message}${leased.until ? `; expires ${new Date(Number(leased.until)).toISOString()}` : ""}. Use --read-only to observe.\n`);
       session.close();
       return 1;
     }
-    const resized = await session.request("terminal.resize", { id, generation, cols, rows, project_root: options.project });
-    if (!resized.ok) { process.stderr.write(`${resized.message}\n`); session.close(); return 1; }
   }
   const buffered: JsonRpcNotification[] = [];
   session.onNotification = (note) => buffered.push(note);
@@ -98,6 +102,12 @@ export async function runAttach(options: AttachOptions): Promise<number> {
     session.close();
     return 1;
   }
+  if (!options.readOnly) {
+    // After attaching: the daemon lets the attached person resize even while
+    // another client holds the write lease.
+    const resized = await session.request("terminal.resize", { id, generation, cols, rows, project_root: options.project });
+    if (!resized.ok) { process.stderr.write(`${resized.message}\n`); session.close(); return 1; }
+  }
 
   const colsNow = process.stdout.columns || cols;
   const defaultBanner = options.readOnly
@@ -106,7 +116,7 @@ export async function runAttach(options: AttachOptions): Promise<number> {
       : `Attached to ${id} (read-only). Ctrl+] or Ctrl+C detaches.\n`)
     : (colsNow < 48
       ? `${id.slice(0, 8)}  ^] detaches  ^C to shell\n`
-      : `Attached to ${id}. Ctrl+] detaches. Ctrl+C goes to the shell.\n`);
+      : `Attached to ${id}${exclusive ? " (exclusive: other clients cannot type)" : ""}. Ctrl+] detaches. Ctrl+C goes to the shell.\n`);
   process.stderr.write(options.banner || defaultBanner);
   if (attached.screen?.visible) {
     process.stdout.write(attached.screen.visible.join("\r\n") + "\r\n");
@@ -224,7 +234,7 @@ export async function runAttach(options: AttachOptions): Promise<number> {
     process.stderr.write(`\n[control lost: ${message}]\n`);
     cleanup(1);
   };
-  if (!options.readOnly) {
+  if (exclusive) {
     let renewing = false;
     leaseTimer = setInterval(() => {
       if (renewing || closed) return;

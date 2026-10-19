@@ -384,7 +384,8 @@ async function runClientCommand(client: DaemonClient, cmd: string, sub?: string)
       id: arg("--id"),
       name: arg("--name") || (sub && !sub.startsWith("--") ? sub : undefined),
       create: cmd === "attach-or-create" || has("--create"),
-      readOnly: has("--read-only")
+      readOnly: has("--read-only"),
+      exclusive: has("--exclusive")
     });
     process.exitCode = code;
     return;
@@ -451,8 +452,8 @@ Usage:
   termbridge send (--id ID|--name NAME) [--generation N] --text TEXT
   termbridge stop (--id ID|--name NAME) [--generation N] [--force]
   termbridge delete (--id ID|--name NAME) [--generation N] [--keep-logs]
-  termbridge attach [--name NAME|--id ID] [--project PATH] [--create] [--read-only]
-  termbridge attach-or-create [--name NAME] [--project PATH]
+  termbridge attach [--name NAME|--id ID] [--project PATH] [--create] [--read-only|--exclusive]
+  termbridge attach-or-create [--name NAME] [--project PATH] [--exclusive]
   termbridge claim-prepare --name NAME [--project PATH] [--command CMD]
   termbridge claim --token TOKEN [--no-attach]
   termbridge wait [--id ID|--name NAME] [--cursor CURSOR] [--pattern TEXT] [--regex] [--timeout MS] [--exit]
@@ -465,6 +466,7 @@ Usage:
   termbridge codex read --latest [--project PATH] [--limit N]
 
 Notes:
+  attach     Shares the terminal: an agent can still type, and your keys are never blocked. --exclusive locks other clients out.
   stop       Default sends Ctrl+C; the shell stays up. --force kills the worker and PTY.
   delete     Stops a running terminal, then removes its registry row. --name resolves the current generation. --keep-logs retains output logs.
   prune      Deletes LOST records and their logs. --keep-logs keeps the logs. --all is every project, not just --project.

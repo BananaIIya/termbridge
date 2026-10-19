@@ -616,7 +616,10 @@ impl Daemon {
                 if !is_notification {
                     self.send(&id, generation(), &body, submit, client, Some(project)).await
                 } else {
-                    let sent = self.send_quiet(&id, generation(), &body, submit, client, Some(project));
+                    // Keystrokes from a person attached to this terminal are never
+                    // refused by another client's write lease.
+                    let attached_here = conn.attached.borrow().as_ref().is_some_and(|(attached, _)| *attached == id);
+                    let sent = self.send_quiet(&id, generation(), &body, submit, client, Some(project), attached_here);
                     if !is_ok(&sent) {
                         let mut note = obj! { "id" => id, "code" => sent["code"].clone(), "message" => sent["message"].clone() };
                         for key in ["holder", "until"] {
@@ -633,7 +636,9 @@ impl Daemon {
             "terminal.delete" => self.delete(&text(p.get("id")), Some(generation()), flag(p.get("keep_logs")), client, Some(project)).await?,
             "terminal.resize" => {
                 let number = |key: &str| p.get(key).map(params::js_number_of).unwrap_or(f64::NAN);
-                self.resize(&text(p.get("id")), generation(), number("cols"), number("rows"), client, Some(project)).await
+                let id = text(p.get("id"));
+                let attached_here = conn.attached.borrow().as_ref().is_some_and(|(attached, _)| *attached == id);
+                self.resize(&id, generation(), number("cols"), number("rows"), client, Some(project), attached_here).await
             }
             "terminal.detach" => {
                 let attached = conn.attached.borrow_mut().take();

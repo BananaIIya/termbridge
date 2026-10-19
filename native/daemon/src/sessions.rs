@@ -125,6 +125,21 @@ pub struct CreateInput {
     pub env: Option<BTreeMap<String, String>>,
 }
 
+/// One terminal.send, kept so a wait whose pattern matches it can be refused:
+/// the terminal's echo of that text would satisfy the wait before anything ran.
+#[derive(Clone)]
+pub struct SentText {
+    pub generation: u64,
+    /// The output sequence the send's cursor points at; its echo comes at or after it.
+    pub seq: u64,
+    pub text: String,
+}
+
+const RECENT_SENDS_KEPT: usize = 16;
+/// terminal.wait reads output in windows of this size and returns the matching one whole.
+const WAIT_WINDOW_BYTES: usize = 16 * 1024;
+const WAIT_WINDOW_LINES: usize = 400;
+
 pub struct WaitInput {
     pub id: Option<String>,
     pub name: Option<String>,
@@ -505,7 +520,10 @@ impl Daemon {
             "exit_signal" => fresh.exit_signal,
             "termination_reason" => fresh.termination_reason,
             "oldest_seq" => oldest_seq,
+            // next_cursor continues after this snapshot; history_cursor starts at
+            // the oldest retained output, for reading back what came before.
             "next_cursor" => cursor,
+            "history_cursor" => encode_cursor(&row.id, generation, oldest_seq.max(1) as u64, 0),
             "encoding" => encoding,
             "shell" => shell,
             "keep_awake" => keep_awake,
@@ -656,7 +674,30 @@ impl Daemon {
         if skip_lease {
             return ok(Obj::new());
         }
-        self.leases.borrow_mut().claim_for_write(id, client_id)
+        self.leases.borrow().check_write(id, client_id)
+    }
+
+    /// The terminal's newest output sequence, including output not yet flushed
+    /// to the registry, so "the current end" really is the current end.
+    fn current_latest_seq(&self, row: &TerminalRow) -> i64 {
+        let pending = self.pending_seq.borrow().get(&row.id).copied().unwrap_or(0);
+        row.latest_seq.max(pending)
+    }
+
+    fn remember_send(&self, id: &str, generation: u64, seq: u64, text: &str) {
+        let mut all = self.recent_sends.borrow_mut();
+        let sends = all.entry(id.to_string()).or_default();
+        sends.retain(|sent| sent.generation == generation);
+        if sends.len() >= RECENT_SENDS_KEPT {
+            sends.pop_front();
+        }
+        sends.push_back(SentText { generation, seq, text: text.to_string() });
+    }
+
+    /// The text of a terminal.send whose echo lies at or after `from_seq` and that
+    /// `matches` accepts, if any.
+    fn send_matching_after(&self, id: &str, generation: u64, from_seq: u64, matches: &dyn Fn(&str) -> bool) -> Option<String> {
+        self.recent_sends.borrow().get(id)?.iter().rev().find(|sent| sent.generation == generation && sent.seq >= from_seq && matches(&sent.text)).map(|sent| sent.text.clone())
     }
 
     pub async fn send(self: &Rc<Self>, id: &str, generation: u64, text: &str, submit: bool, client_id: Option<&str>, project_root: Option<&str>) -> Value {
@@ -684,6 +725,9 @@ impl Daemon {
             Ok(reply) => reply,
         };
         self.audit(client_id, Some(id), "send", Some(digest(text)), Some(code::OK));
+        if message.next_seq >= 1 {
+            self.remember_send(id, generation, message.next_seq, text);
+        }
         let mut extra = Obj::new();
         if message.next_seq >= 1 {
             extra.insert("cursor".into(), Value::from(encode_cursor(id, generation, message.next_seq, 0)));
@@ -691,11 +735,11 @@ impl Daemon {
         ok_with(extra, message.message.as_deref().filter(|text| !text.is_empty()).unwrap_or("Input accepted"))
     }
 
-    pub fn send_quiet(self: &Rc<Self>, id: &str, generation: u64, text: &str, submit: bool, client_id: Option<&str>, project_root: Option<&str>) -> Value {
+    pub fn send_quiet(self: &Rc<Self>, id: &str, generation: u64, text: &str, submit: bool, client_id: Option<&str>, project_root: Option<&str>, attached_here: bool) -> Value {
         if let Some(denied) = self.deny_if_known_id_out_of_scope(id, project_root) {
             return denied;
         }
-        let gate = self.assert_write(id, generation, client_id, false);
+        let gate = self.assert_write(id, generation, client_id, attached_here);
         if !is_ok(&gate) {
             return gate;
         }
@@ -709,11 +753,11 @@ impl Daemon {
         ok_with(Obj::new(), "Input forwarded")
     }
 
-    pub async fn resize(self: &Rc<Self>, id: &str, generation: u64, cols: f64, rows: f64, client_id: Option<&str>, project_root: Option<&str>) -> Value {
+    pub async fn resize(self: &Rc<Self>, id: &str, generation: u64, cols: f64, rows: f64, client_id: Option<&str>, project_root: Option<&str>, attached_here: bool) -> Value {
         if let Some(denied) = self.reject_if_out_of_scope(id, project_root) {
             return denied;
         }
-        let gate = self.assert_write(id, generation, client_id, false);
+        let gate = self.assert_write(id, generation, client_id, attached_here);
         if !is_ok(&gate) {
             return gate;
         }
@@ -926,6 +970,7 @@ impl Daemon {
 
     fn forget_terminal_state(&self, id: &str) {
         self.reconnect_stats.borrow_mut().remove(id);
+        self.recent_sends.borrow_mut().remove(id);
         self.event_output_at.borrow_mut().remove(id);
         self.wake_output_waiters(id);
         self.leases.borrow_mut().delete(id);
@@ -989,7 +1034,7 @@ impl Daemon {
                 Some(crate::read_format::Cursor {
                     terminal_id: id.clone(),
                     generation: row.as_ref().map(|r| r.generation).unwrap_or(1),
-                    next_seq: row.as_ref().map(|r| r.latest_seq + 1).unwrap_or(1).max(1) as u64,
+                    next_seq: row.as_ref().map(|r| self.current_latest_seq(r) + 1).unwrap_or(1).max(1) as u64,
                     byte_offset: 0,
                     ansi_state: 0,
                 })
@@ -1016,7 +1061,7 @@ impl Daemon {
                 }
                 let Some(row) = self.registry.get(&found) else { return fail(code::NOT_FOUND, "Unknown terminal") };
                 input.id = Some(row.id.clone());
-                input.cursor = Some(encode_cursor(&row.id, row.generation, (row.latest_seq + 1).max(1) as u64, 0));
+                input.cursor = Some(encode_cursor(&row.id, row.generation, (self.current_latest_seq(&row) + 1).max(1) as u64, 0));
                 return Box::pin(self.wait(input)).await;
             }
         };
@@ -1028,18 +1073,34 @@ impl Daemon {
             return fail_with(code::GENERATION_MISMATCH, "Cursor belongs to an older process generation", obj! { "generation" => row.generation, "next_cursor" => encode_cursor(&row.id, row.generation, (row.latest_seq + 1).max(1) as u64, 0) });
         }
         let timeout = input.timeout_ms.filter(|t| !t.is_nan()).unwrap_or(5000.0).min(MAX_WAIT_MS as f64).max(200.0) as u64;
-        let matcher: Option<Box<dyn Fn(&str) -> bool>> = match input.pattern.clone() {
+        // Byte range of the first match, so the reply can name the matching line.
+        type Finder = Box<dyn Fn(&str) -> Option<(usize, usize)>>;
+        let finder: Option<Finder> = match input.pattern.clone() {
             Some(pattern) if input.regex => match compile_user_regex(&pattern) {
-                Ok(re) => Some(Box::new(move |text: &str| re.is_match(text))),
-                Err(error) => return fail(code::INVALID_NAME, &error),
+                Ok(re) => Some(Box::new(move |text: &str| re.find(text).map(|m| (m.start(), m.end())))),
+                Err(error) => return fail(code::INVALID_ARGUMENT, &error),
             },
-            Some(pattern) => Some(Box::new(move |text: &str| text.contains(pattern.as_str()))),
+            Some(pattern) => Some(Box::new(move |text: &str| text.find(pattern.as_str()).map(|start| (start, start + pattern.len())))),
             None => None,
         };
+        if let Some(find) = &finder {
+            // The terminal echoes what terminal.send typed, so a pattern that the
+            // sent text itself contains matches that echo before anything runs.
+            if let Some(sent) = self.send_matching_after(&row.id, row.generation, resolved.next_seq, &|text: &str| find(text).is_some()) {
+                return fail_with(
+                    code::INVALID_ARGUMENT,
+                    "The pattern also matches text sent to this terminal after the cursor, so the terminal's echo of that input would satisfy the wait before anything ran. Wait for text only the program prints: for a shell command use terminal_run; for an agent CLI ask it to reply with a marker that is not in your message (for example, ask for the word DONE followed by the number 42, and wait for DONE42).",
+                    obj! { "sent_text" => utf16_prefix(&sent, 200), "pattern" => input.pattern.clone() },
+                );
+            }
+        }
         let overlap = match &input.pattern {
             Some(pattern) => (utf16_len(pattern) * 4).clamp(256, 4096),
             None => 256,
         };
+        let start_cursor = crate::read_format::encode_cursor_with_state(&row.id, row.generation, resolved.next_seq, resolved.byte_offset, resolved.ansi_state);
+        // Output read and passed over before the window that is returned.
+        let mut skipped = false;
         let mut tail = String::new();
         let mut from_seq = resolved.next_seq;
         let mut from_offset = resolved.byte_offset;
@@ -1048,7 +1109,9 @@ impl Daemon {
         while Instant::now() < deadline {
             let cursor = crate::read_format::encode_cursor_with_state(&row.id, row.generation, from_seq, from_offset, ansi_state);
             let remaining = deadline.saturating_duration_since(Instant::now()).as_millis().max(1) as u64;
-            let read = Box::pin(self.read(&cursor, Some(&input.project_root), Some(64.0 * 1024.0), Some(2000.0), Some(remaining), "plain")).await;
+            // A window small enough to return whole, so the text around a match
+            // is never cut off.
+            let read = Box::pin(self.read(&cursor, Some(&input.project_root), Some(WAIT_WINDOW_BYTES as f64), Some(WAIT_WINDOW_LINES as f64), Some(remaining), "plain")).await;
             let next = read["next_cursor"].as_str().and_then(decode_cursor);
             let advanced = next.as_ref().is_some_and(|n| n.next_seq > from_seq || (n.next_seq == from_seq && n.byte_offset > from_offset));
             if let Some(next) = &next {
@@ -1063,11 +1126,36 @@ impl Daemon {
             if read_ok {
                 if let Some(content) = read["content"].as_str().filter(|c| !c.is_empty()) {
                     let combined = format!("{tail}{content}");
-                    let matched = matcher.as_ref().is_none_or(|m| m(&combined));
-                    if matched {
-                        let plain = strip_ansi(content);
-                        return ok(obj! { "matched" => true, "reason" => if matcher.is_some() { "pattern" } else { "output" }, "content" => utf16_prefix(&plain, 4000), "next_cursor" => read["next_cursor"].clone() });
+                    let found = match &finder {
+                        None => Some(None),
+                        Some(find) => find(&combined).map(Some),
+                    };
+                    if let Some(range) = found {
+                        // A match that started in the carried-over tail keeps it.
+                        let straddles = range.is_some_and(|(start, _)| start < tail.len());
+                        let window = if straddles { combined.as_str() } else { content };
+                        let shift = if straddles { 0 } else { tail.len() };
+                        let mut result = obj! {
+                            "matched" => true,
+                            "reason" => if finder.is_some() { "pattern" } else { "output" },
+                            "content" => strip_ansi(window),
+                            "next_cursor" => read["next_cursor"].clone(),
+                            "truncated" => skipped
+                        };
+                        if let Some((start, end)) = range {
+                            let (start, end) = (start - shift, end - shift);
+                            let line_start = window[..start].rfind('\n').map(|i| i + 1).unwrap_or(0);
+                            let line_end = window[end..].find('\n').map(|i| end + i).unwrap_or(window.len());
+                            result.insert("match_line".into(), Value::from(strip_ansi(&window[line_start..line_end])));
+                        }
+                        if skipped {
+                            // Output between the wait's cursor and this window was
+                            // passed over; terminal_read from here returns it.
+                            result.insert("earlier_cursor".into(), Value::from(start_cursor));
+                        }
+                        return ok(result);
                     }
+                    skipped = true;
                     tail = crate::util::utf16_suffix(&combined, overlap).to_string();
                 }
             }
@@ -1076,10 +1164,13 @@ impl Daemon {
             }
             let latest = self.registry.get(&row.id);
             if input.exit {
-                if let Some(latest) = latest.filter(|l| l.status == EXITED) {
+                // LOST ends the process as surely as EXITED; waiting on it would
+                // only time out, on every call.
+                if let Some(latest) = latest.filter(|l| l.status == EXITED || l.status == LOST) {
                     return ok(obj! {
                         "matched" => true,
-                        "reason" => "exit",
+                        "reason" => if latest.status == LOST { "lost" } else { "exit" },
+                        "status" => latest.status,
                         "exit_code" => latest.exit_code,
                         "exit_signal" => latest.exit_signal,
                         "termination_reason" => latest.termination_reason,

@@ -187,6 +187,9 @@ pub struct Daemon {
     pub output_waiters: RefCell<HashMap<String, Rc<Notify>>>,
     pub run_waiters: RefCell<HashMap<String, Rc<Notify>>>,
     pub leases: RefCell<LeaseTable>,
+    /// The last few terminal.send texts per terminal, so a wait can tell when its
+    /// pattern would only match the echo of what was typed.
+    pub recent_sends: RefCell<HashMap<String, std::collections::VecDeque<crate::sessions::SentText>>>,
     pub claims: RefCell<ClaimStore>,
     pub creates: RefCell<HashMap<String, Rc<Flight<Value>>>>,
     pub pending_seq: RefCell<HashMap<String, i64>>,
@@ -229,6 +232,7 @@ impl Daemon {
             output_waiters: RefCell::new(HashMap::new()),
             run_waiters: RefCell::new(HashMap::new()),
             leases: RefCell::new(LeaseTable::default()),
+            recent_sends: RefCell::new(HashMap::new()),
             claims: RefCell::new(ClaimStore::default()),
             creates: RefCell::new(HashMap::new()),
             pending_seq: RefCell::new(HashMap::new()),

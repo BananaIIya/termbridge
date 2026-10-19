@@ -59,12 +59,18 @@ impl LeaseTable {
         }
     }
 
-    pub fn claim_for_write(&mut self, id: &str, client_id: Option<&str>) -> Value {
+    /// A write needs no lease of its own: it is refused only while another
+    /// client holds an explicit one (terminal.lease). Writing never takes or
+    /// renews a lease, so one client's input cannot lock the others out.
+    pub fn check_write(&self, id: &str, client_id: Option<&str>) -> Value {
         let client = client_id.filter(|c| !c.is_empty()).unwrap_or("anon");
         if let Some(current) = self.leases.get(id).filter(|lease| lease.until > now() && lease.client_id != client) {
-            return fail_with(code::CONTROL_CONFLICT, &format!("Write lease held by {} until {}", current.client_id, iso(current.until)), obj! { "holder" => current.client_id.clone(), "until" => current.until });
+            return fail_with(
+                code::CONTROL_CONFLICT,
+                &format!("Another client ({}) holds the write lease until {}; retry after it, or ask the user. A person attached to the terminal can still type.", current.client_id, iso(current.until)),
+                obj! { "holder" => current.client_id.clone(), "until" => current.until },
+            );
         }
-        self.leases.insert(id.to_string(), Lease { client_id: client.to_string(), until: now() + DEFAULT_LEASE_MS });
         ok(obj! {})
     }
 
@@ -157,5 +163,26 @@ mod tests {
     fn iso_matches_javascript() {
         assert_eq!(super::iso(0), "1970-01-01T00:00:00.000Z");
         assert_eq!(super::iso(1_789_367_005_361), "2026-09-14T06:23:25.361Z");
+    }
+}
+
+#[cfg(test)]
+mod write_lease_tests {
+    use super::*;
+
+    #[test]
+    fn writing_never_takes_a_lease_and_only_an_explicit_one_refuses_others() {
+        let mut table = LeaseTable::default();
+        assert_eq!(table.check_write("t", Some("a"))["ok"], true);
+        assert_eq!(table.check_write("t", Some("b"))["ok"], true, "a's write must not lock b out");
+        assert_eq!(table.info("t"), Value::Null, "a write leaves no lease behind");
+
+        assert_eq!(table.acquire("t", "a", None)["ok"], true);
+        assert_eq!(table.check_write("t", Some("a"))["ok"], true, "the holder keeps writing");
+        let refused = table.check_write("t", Some("b"));
+        assert_eq!(refused["code"], code::CONTROL_CONFLICT);
+        assert_eq!(refused["holder"], "a");
+        table.release_client("a");
+        assert_eq!(table.check_write("t", Some("b"))["ok"], true);
     }
 }

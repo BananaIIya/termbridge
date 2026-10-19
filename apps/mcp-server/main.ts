@@ -73,7 +73,7 @@ function createServer(): McpServer {
     {
       title: "Inspect TermBridge terminal",
       description:
-        "First tool for a managed zsh or bash session in this project. Returns status, the visible screen, a short scrollback tail, and recent plain output. Use terminal_read with next_cursor for older output. For an agent CLI (Claude Code, Grok, Kimi) running there, read screen; its plain output holds TUI redraws. macOS has no native tab capture; if nothing is managed, use the built-in shell or terminal_create.",
+        "First tool for a managed zsh or bash session in this project. Returns status, the visible screen, a short scrollback tail, and recent plain output. next_cursor points just after this snapshot: pass it to terminal_wait or terminal_read for output that arrives later. For older output, page forward from history_cursor with terminal_read (or use terminal_history_read). For an agent CLI (Claude Code, Grok, Kimi) running there, read screen; its plain output holds TUI redraws. macOS has no native tab capture; if nothing is managed, use the built-in shell or terminal_create.",
       inputSchema: z.object({
         id: optionalId,
         name: z.string().optional().describe("Terminal name in the current project"),
@@ -123,7 +123,7 @@ function createServer(): McpServer {
     "terminal_read",
     {
       title: "Read TermBridge output",
-      description: "Read incremental output using a cursor returned by terminal_inspect or a previous terminal_read.",
+      description: "Read output forward from a cursor: next_cursor or history_cursor from terminal_inspect, the cursor from terminal_send, or next_cursor from a previous read or wait. history_cursor starts at the oldest retained output.",
       inputSchema: z.object({
         cursor: z.string().describe("Cursor from inspect/read, tb1:<id>:<generation>:<seq>"),
         project_root: projectRoot,
@@ -140,7 +140,7 @@ function createServer(): McpServer {
     "terminal_send",
     {
       title: "Write to TermBridge terminal",
-      description: "Write raw input to a managed session. Returns cursor, the read position from before the write; pass it to terminal_wait so output that arrives before wait is not missed. Use terminal_run when you need a tracked exit code (not for agent TUIs). To answer an agent CLI, send one prompt per call. Pass the current generation from inspect.",
+      description: "Write raw input to a managed session. Returns cursor, the read position from before the write; pass it to terminal_wait so output that arrives before wait is not missed. The terminal echoes what you send, so wait for text only the program prints; a wait whose pattern also matches your sent text is refused. Use terminal_run when you need a tracked exit code (not for agent TUIs). To answer an agent CLI, send one prompt per call. Pass the current generation from inspect.",
       inputSchema: z.object({
         id: z.string(),
         generation: z.number().int(),
@@ -210,7 +210,7 @@ function createServer(): McpServer {
     {
       title: "Wait for TermBridge output",
       description:
-        "Block until new output after the current end (or after cursor), a pattern in that new output, or process exit. Already-visible text is not rematched unless you pass a cursor from before it. terminal_send returns that cursor. Max 30s.",
+        "Block until new output after the current end (or after cursor), a pattern in that new output, or process exit (exit=true also returns when the terminal is LOST). Already-visible text is not rematched unless you pass a cursor from before it; terminal_send returns that cursor. A pattern that also matches text you sent after the cursor is refused, since the echo would match first. On a match, content is the whole output window containing it and match_line the matching line; truncated=true means earlier output was passed over, readable with terminal_read from earlier_cursor. Max 30s.",
       inputSchema: z.object({
         id: optionalId,
         name: z.string().optional(),
@@ -330,7 +330,7 @@ function createServer(): McpServer {
     "terminal_lease",
     {
       title: "Claim or release write lease",
-      description: "Acquire a short write lease so another client cannot send at the same time. TTL defaults to 15s.",
+      description: "Reserve the terminal for your writes: other clients (other agents, the CLI) get CONTROL_CONFLICT until the lease expires or is released. Writing does not need a lease. A person attached to the terminal can always type, and an attach started with --exclusive holds the lease itself. TTL defaults to 15s, max 60s.",
       inputSchema: z.object({
         id: z.string(),
         generation: z.number().int(),

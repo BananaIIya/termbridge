@@ -367,33 +367,55 @@ async function controlHarness() {
   return { a, b, id, common: { id, generation: 1, project_root: home } };
 }
 
-test("rejected notification input reports the lease conflict and never reaches the PTY", async () => {
+test("a lease refuses other clients' input but never a person attached to the terminal", async () => {
   const { a, b, common, id } = await controlHarness();
+  const c = session();
+  // Notifications are only read on an authenticated connection; a request opens it.
+  assert.equal((await c.request("terminal.list", { project_root: home })).ok, true);
   const leased = await a.request("terminal.lease", common);
   assert.equal(leased.ok, true, leased.message);
   assert.equal((await b.request("terminal.resize", { ...common, cols: 80, rows: 24 })).code, ReasonCode.CONTROL_CONFLICT);
-  const attached = await b.request("terminal.attach", common);
-  assert.equal(attached.ok, true, attached.message);
+  assert.equal((await b.request("terminal.send", { ...common, text: "echo must-not-run-b", submit: true })).code, ReasonCode.CONTROL_CONFLICT);
+
+  // Notification input from a client that is not attached is refused and reported.
   let rejected: Record<string, unknown> | undefined;
-  b.onNotification = (note) => { if (note.method === "terminal.input_rejected") rejected = note.params as Record<string, unknown>; };
-  b.notify("terminal.send", { ...common, text: "must-not-run\r" });
+  c.onNotification = (note) => { if (note.method === "terminal.input_rejected") rejected = note.params as Record<string, unknown>; };
+  c.notify("terminal.send", { ...common, text: "must-not-run-c\r" });
   await poll(() => rejected, (value) => Boolean(value), "input rejection must be visible", 5000, 25);
   assert.equal(rejected!.code, ReasonCode.CONTROL_CONFLICT);
-  await sleep(500);
-  assert.doesNotMatch(await plainOutput(id), /must-not-run/, "rejected input must never reach the PTY");
+
+  // The person at the keyboard always gets through, lease or not.
+  const attached = await b.request("terminal.attach", common);
+  assert.equal(attached.ok, true, attached.message);
+  b.notify("terminal.send", { ...common, text: "printf 'HUMAN_%s\\n' TYPED\r" });
+  await poll(() => plainOutput(id), (text) => text.includes("HUMAN_TYPED"), "attached input must reach the PTY despite the lease", 8000);
+  assert.equal((await b.request("terminal.resize", { ...common, cols: 90, rows: 30 })).ok, true, "an attached person can resize");
+  assert.doesNotMatch(await plainOutput(id), /must-not-run/, "refused input must never reach the PTY");
+  await b.request("terminal.detach", { id, project_root: home });
   const released = await a.request("terminal.lease", { ...common, release: true });
   assert.equal(released.ok, true, released.message);
   assert.equal((await b.request("terminal.lease", common)).ok, true);
-  await b.request("terminal.detach", { id, project_root: home });
-  assert.equal((await a.request("terminal.lease", common)).ok, true, "detach releases its control lease");
+  b.close();
+  await poll(() => a.request("terminal.lease", common), (result) => result.ok, "a disconnecting client releases its lease", 5000);
+});
+
+test("writing never takes a lease, so one client's input cannot lock out another", async () => {
+  const { a, b, common, id } = await controlHarness();
+  assert.equal((await a.request("terminal.send", { ...common, text: "printf 'FROM_%s\\n' A", submit: true })).ok, true);
+  const fromB = await b.request("terminal.send", { ...common, text: "printf 'FROM_%s\\n' B", submit: true });
+  assert.equal(fromB.ok, true, `a write must not lock out the next writer: ${JSON.stringify(fromB)}`);
+  await poll(() => plainOutput(id), (text) => text.includes("FROM_A") && text.includes("FROM_B"), "both writes must arrive", 8000);
 });
 
 /** The CLI needs a TTY: run it inside a second managed terminal and read its output from there. */
 const tsxLoader = fileURLToPath(import.meta.resolve("tsx"));
 const cliMain = path.resolve("apps/cli/main.ts");
 
-function attachCommand(id: string, marker: string, readOnly: boolean): string {
-  const argv = [process.execPath, "--import", tsxLoader, cliMain, "attach", "--id", id, "--project", home, ...(readOnly ? ["--read-only"] : [])];
+type AttachMode = "shared" | "read-only" | "exclusive";
+
+function attachCommand(id: string, marker: string, mode: AttachMode): string {
+  const flags = mode === "read-only" ? ["--read-only"] : mode === "exclusive" ? ["--exclusive"] : [];
+  const argv = [process.execPath, "--import", tsxLoader, cliMain, "attach", "--id", id, "--project", home, ...flags];
   return `TERMBRIDGE_HOME=${quotePosixArg(home)} ${argv.map(quotePosixArg).join(" ")}; printf '${marker}=%s\\n' $?`;
 }
 
@@ -402,9 +424,9 @@ function exitMarker(output: string, marker: string): number | undefined {
   return match ? Number(match[1]) : undefined;
 }
 
-type Outer = { id: string; attach(target: string, marker: string, readOnly: boolean): Promise<void>; key(raw: string): Promise<void> };
+type Outer = { id: string; attach(target: string, marker: string, mode: AttachMode): Promise<void>; key(raw: string): Promise<void> };
 
-/** One driver connection: sending input claims a write lease for the sender, so every keystroke must come from the same client. */
+/** A second managed terminal that runs the CLI, driven by one client connection. */
 async function outerTerminal(): Promise<Outer> {
   const outer = await create("outer", { cwd: process.cwd() });
   await poll(() => plainOutput(outer.id), (text) => text.length > 0, "outer shell must show a prompt", 15000);
@@ -415,38 +437,45 @@ async function outerTerminal(): Promise<Outer> {
   };
   return {
     id: outer.id,
-    attach: (target, marker, readOnly) => type(attachCommand(target, marker, readOnly), true),
+    attach: (target, marker, mode) => type(attachCommand(target, marker, mode), true),
     key: (raw) => type(raw, false)
   };
 }
 
-test("CLI attach refuses a conflicting writer and read-only Ctrl+C detaches", { skip: process.platform === "win32", timeout: 60000 }, async () => {
+test("CLI --exclusive attach refuses a held lease, a shared attach does not, and read-only Ctrl+C detaches", { skip: process.platform === "win32", timeout: 90000 }, async () => {
   const { a, common, id } = await controlHarness();
   const outer = await outerTerminal();
   const leased = await a.request("terminal.lease", common);
   assert.equal(leased.ok, true, leased.message);
 
-  await outer.attach(id, "TB_WRITER_EXIT", false);
+  await outer.attach(id, "TB_WRITER_EXIT", "exclusive");
   const refused = await poll(() => plainOutput(outer.id), (text) => exitMarker(text, "TB_WRITER_EXIT") !== undefined, "conflicting attach must exit", 30000);
   assert.equal(exitMarker(refused, "TB_WRITER_EXIT"), 1);
   assert.match(refused, /read-only/);
   assert.doesNotMatch(refused, /Attached to/);
 
-  await outer.attach(id, "TB_READER_EXIT", true);
-  await poll(() => plainOutput(outer.id), (text) => text.includes("Attached to"), "read-only attach must connect", 30000);
+  await outer.attach(id, "TB_SHARED_EXIT", "shared");
+  await poll(() => plainOutput(outer.id), (text) => text.includes("Attached to"), "a shared attach must connect despite the lease", 30000);
+  await outer.key("printf 'SHARED_%s\\n' KEYS\r");
+  await poll(() => plainOutput(id), (text) => text.includes("SHARED_KEYS"), "a shared attach's keys must reach the terminal", 15000);
+  await outer.key("\u001d");
+  await poll(() => plainOutput(outer.id), (text) => exitMarker(text, "TB_SHARED_EXIT") !== undefined, "Ctrl+] must detach", 20000);
+
+  await outer.attach(id, "TB_READER_EXIT", "read-only");
+  await poll(() => plainOutput(outer.id), (text) => text.includes("(read-only)"), "read-only attach must connect", 30000);
   await outer.key("\u0003");
   const detached = await poll(() => plainOutput(outer.id), (text) => exitMarker(text, "TB_READER_EXIT") !== undefined, "read-only Ctrl+C must detach", 20000);
   assert.equal(exitMarker(detached, "TB_READER_EXIT"), 0);
 });
 
-test("CLI renews an idle lease while attached and detach releases it", { skip: process.platform === "win32", timeout: 90000 }, async () => {
+test("CLI --exclusive renews an idle lease while attached and detach releases it", { skip: process.platform === "win32", timeout: 90000 }, async () => {
   const { b, common, id } = await controlHarness();
   const outer = await outerTerminal();
-  await outer.attach(id, "TB_WRITER_EXIT", false);
+  await outer.attach(id, "TB_WRITER_EXIT", "exclusive");
   await poll(() => plainOutput(outer.id), (text) => text.includes("Attached to"), "writer must attach", 30000);
   const attachedAt = Date.now();
   const early = await b.request("terminal.lease", common);
-  assert.equal(early.code, ReasonCode.CONTROL_CONFLICT, "the attached CLI holds the write lease");
+  assert.equal(early.code, ReasonCode.CONTROL_CONFLICT, "the exclusive CLI holds the write lease");
   // The default lease lasts 15 s; only a renewing CLI still holds it past that.
   await sleep(Math.max(0, attachedAt + 16500 - Date.now()));
   const late = await b.request("terminal.lease", common);
@@ -461,4 +490,34 @@ test("CLI renews an idle lease while attached and detach releases it", { skip: p
   assert.match(finished, /Detached/);
   const afterDetach = await poll(() => b.request("terminal.lease", common), (result) => result.ok, "detach must release the CLI's lease", 5000);
   assert.equal(afterDetach.ok, true, afterDetach.message);
+});
+
+test("README flow: with a person attached, an agent reads the other program, answers it, and waits for the reply", { skip: process.platform === "win32", timeout: 90000 }, async () => {
+  // The "other agent": reads one line at a time and answers it.
+  const review = await create("review");
+  const agent = client();
+  const target = { id: review.id, generation: review.generation, project_root: home };
+  const started = await agent.request<{ cursor?: string }>("terminal.send", { ...target, text: "while IFS= read -r line; do printf 'REPLY[%s]=%s\\n' \"$line\" \"$((40+2))\"; done", submit: true });
+  assert.equal(started.ok, true, started.message);
+
+  // The person watches it through an ordinary attach.
+  const outer = await outerTerminal();
+  await outer.attach(review.id, "TB_PERSON_EXIT", "shared");
+  await poll(() => plainOutput(outer.id), (text) => text.includes("Attached to"), "the person must attach", 30000);
+
+  // The agent answers while the person is attached: no lease conflict.
+  const sent = await agent.request<{ cursor?: string }>("terminal.send", { ...target, text: "fixed findings 1 and 2", submit: true });
+  assert.equal(sent.ok, true, `an attached person must not lock the agent out: ${JSON.stringify(sent)}`);
+  // Waiting for words the agent itself typed is refused (the echo would match).
+  const echo = await agent.request("terminal.wait", { ...target, cursor: sent.cursor, pattern: "fixed findings", timeout_ms: 3000 });
+  assert.equal(echo.code, ReasonCode.INVALID_ARGUMENT);
+  // Waiting for the program's own marker gets the real reply.
+  const reply = await agent.request<{ match_line?: string }>("terminal.wait", { ...target, cursor: sent.cursor, pattern: "]=42", timeout_ms: 15000 });
+  assert.equal(reply.ok, true, reply.message);
+  assert.match(String(reply.match_line), /REPLY\[fixed findings 1 and 2\]=42/);
+  // The person saw the same exchange.
+  await poll(() => plainOutput(outer.id), (text) => text.includes("REPLY[fixed findings 1 and 2]=42"), "the attached person must see the reply", 15000);
+
+  await outer.key("\u001d");
+  await poll(() => plainOutput(outer.id), (text) => exitMarker(text, "TB_PERSON_EXIT") !== undefined, "Ctrl+] must detach", 20000);
 });
