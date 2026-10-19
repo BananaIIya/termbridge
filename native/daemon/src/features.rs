@@ -76,6 +76,15 @@ fn set(target: &mut Value, key: &str, value: Value) {
 }
 
 /// A worker from another build than the one this daemon would start now.
+/// The terminal a create started for this group: never one it reused.
+fn started_terminal(created: &Value) -> Option<(String, u64)> {
+    if truthy(&created["reused"]) {
+        return None;
+    }
+    let id = created["terminal"]["id"].as_str().filter(|id| !id.is_empty())?;
+    Some((id.to_string(), created["terminal"]["generation"].as_u64().unwrap_or(1)))
+}
+
 pub fn mixed_worker_build(worker: &Value, native_build_id: Option<&str>) -> bool {
     let runtime = &worker["runtime"];
     let Some(build_id) = runtime["build_id"].as_str().filter(|b| !b.is_empty()) else { return false };
@@ -544,6 +553,9 @@ impl Daemon {
             "runtime" => crate::daemon::runtime(),
             "generated_at" => now_ms(),
             "configuration_valid" => crate::config::load_error().is_none(),
+            "configuration_error" => crate::config::load_error(),
+            "configuration_warnings" => crate::config::clamp_warnings(),
+            "config_path" => crate::layout::config_path().display().to_string(),
             "audit" => self.registry.audit_status(),
             "native_snapshot" => json!({ "sampled_at": null, "stale": true, "consecutive_failures": 0, "last_failure_at": null }),
             "terminals" => terminals.clone(),
@@ -617,6 +629,9 @@ impl Daemon {
 
     /// The plan is read on a blocking thread; the rest of the start is synchronous.
     pub async fn start_tasks(self: &Rc<Self>, project: &str, params: &Obj) -> Value {
+        if let Err(refusal) = self.config_checked() {
+            return refusal;
+        }
         let (group, tasks) = Self::selection(params);
         let plan = load_task_plan_async(project, group, tasks).await;
         self.start_tasks_with_plan(project, params, plan)
@@ -858,14 +873,19 @@ impl Daemon {
                 .await;
             let created = created.map_err(|error| format!("{name}: {error}"))?;
             let reused = truthy(&created["reused"]);
+            // A terminal this group started is recorded even when the create
+            // failed after the worker was running (its first connection did
+            // not come up), so tasks.stop and the group can still find it.
+            if let Some((terminal_id, generation)) = started_terminal(&created) {
+                set(&mut group["tasks"][index], "terminal_id", Value::from(terminal_id));
+                set(&mut group["tasks"][index], "generation", Value::from(generation));
+                self.save_group(group)?;
+            }
             if !is_ok(&created) || !created["terminal"].is_object() || reused {
                 return Err(format!("{name}: {}", if reused { "terminal name already in use" } else { message_of(&created) }));
             }
             let terminal_id = created["terminal"]["id"].as_str().unwrap_or("").to_string();
             let generation = created["terminal"]["generation"].as_u64().unwrap_or(1);
-            set(&mut group["tasks"][index], "terminal_id", Value::from(terminal_id.clone()));
-            set(&mut group["tasks"][index], "generation", Value::from(generation));
-            self.save_group(group)?;
             check()?;
             let params = obj! { "id" => terminal_id, "generation" => generation, "command" => task.command, "operation_id" => format!("{group_id}:{name}") };
             let accepted = Box::pin(self.run(&plan.project_root, &params, Some(&format!("tasks-{group_id}")))).await;
@@ -1039,6 +1059,15 @@ mod tests {
         assert_eq!(registry.activity().group_by_operation(&project, "op").unwrap()["group_id"], "g1");
         registry.close();
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_group_records_a_terminal_whose_create_failed_after_it_started() {
+        let unreachable = json!({ "ok": false, "code": "WORKER_UNREACHABLE", "message": "x", "terminal": { "id": "t-1", "generation": 2 }, "reused": false });
+        assert_eq!(started_terminal(&unreachable), Some(("t-1".to_string(), 2)));
+        let reused = json!({ "ok": true, "terminal": { "id": "t-2", "generation": 1 }, "reused": true });
+        assert_eq!(started_terminal(&reused), None, "a reused terminal belongs to someone else");
+        assert_eq!(started_terminal(&json!({ "ok": false, "code": "CONFIG_INVALID", "message": "x" })), None);
     }
 
     #[test]

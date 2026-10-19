@@ -10,7 +10,7 @@ use termbridge_common::diag;
 
 use crate::daemon::{ConnectionStats, Daemon, Flight, LiveWorker};
 use crate::disk::{self, WorkerMeta};
-use crate::procs::{self, kill_tree_if_started, matches_start};
+use crate::procs::{self, matches_start};
 use crate::registry::{Col, TerminalRow};
 use crate::spawn::{self, check_protocol, PingReply, SpawnInput};
 use crate::state::{self, ExitDetails};
@@ -19,6 +19,8 @@ use crate::worker_client::WorkerClient;
 const HEARTBEAT_MS: u64 = 3000;
 const HEARTBEAT_CONCURRENCY: usize = 4;
 const READOPT_BATCH: usize = 8;
+/// How long a new worker gets to write its metadata and answer a ping.
+const HANDSHAKE_TIMEOUT_MS: u64 = if cfg!(test) { 1500 } else { 20_000 };
 const HEARTBEAT_MISS_LIMIT: u32 = 3;
 /// Background readopt waits HEARTBEAT_MS, then doubles up to this cap.
 const READOPT_MAX_DELAY_MS: u64 = 5 * 60_000;
@@ -30,6 +32,13 @@ const READOPT_GIVE_UP_AFTER: u32 = 8;
 /// confirmed a live worker, for example when the socket directory now resolves
 /// elsewhere than when the worker started; reaping on them would kill a live shell.
 const WORKER_GONE_REFUSALS: [&str; 3] = ["no_meta", "pid_gone", "identity_mismatch"];
+
+#[cfg(test)]
+thread_local! {
+    /// Tests share one state tree: a sweep only considers metadata whose id
+    /// starts with this prefix, so it never kills another test's processes.
+    static ORPHAN_SCOPE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
 
 fn readopt_delay_ms(failures: u32) -> u64 {
     let doublings = failures.saturating_sub(1).min(20);
@@ -116,7 +125,10 @@ impl Daemon {
                     if self.has_live(&id) {
                         return;
                     }
-                    if self.worker_alive(&id, None) {
+                    // This row's generation only: metadata for a newer one is a
+                    // respawn this daemon never recorded (it died in between),
+                    // and reaping kills that unregistered worker too.
+                    if self.worker_alive(&id, Some(row.generation)) {
                         self.states.mark_connection_lost(&id);
                     } else {
                         self.reap_gone_worker(&id, true).await;
@@ -134,8 +146,10 @@ impl Daemon {
         if self.disposing.get() {
             return Err("Daemon is shutting down".into());
         }
+        // The boot file carries allowed_shells and retention: never the defaults
+        // standing in for a config.json that does not parse.
+        let config = crate::config::load()?;
         self.spawning.borrow_mut().insert(input.id.clone());
-        let config = self.config();
         let started_at = std::time::Instant::now();
         let outcome = async {
             let spawned = match spawn::spawn_worker(&input, &config) {
@@ -146,19 +160,38 @@ impl Daemon {
                     return Err(error);
                 }
             };
-            if let Some(pid) = spawned.pid.map(i64::from) {
-                self.spawned.borrow_mut().insert(input.id.clone(), (pid, procs::start_time(pid)));
+            // The identity is captured while the child is still ours and
+            // unreaped, so its pid cannot belong to anything else yet.
+            let identity = spawned.pid.map(i64::from).map(|pid| (pid, procs::start_time(pid)));
+            if let Some(identity) = identity {
+                self.spawned.borrow_mut().insert(input.id.clone(), identity);
             }
-            match spawn::wait_for_worker(&input.id, 20_000, input.generation, &spawned).await {
+            match spawn::wait_for_worker(&input.id, HANDSHAKE_TIMEOUT_MS, input.generation, &spawned).await {
                 Ok(meta) => {
                     diag::record("worker_spawn", json!({ "id": input.id, "generation": input.generation, "outcome": "started", "ms": started_at.elapsed().as_millis() as u64 }));
                     Ok(StartOutcome::Started(meta))
                 }
                 Err(error) => {
-                    let _ = self.shutdown_worker(&input.id, None).await;
-                    let started = disk::read_worker_meta(&input.id).and_then(|m| m.started_at).map(|s| s as i64);
-                    kill_tree_if_started(spawned.pid.map(i64::from), started, false).await;
+                    // The worker may never have written its metadata, or wrote it
+                    // and is wedged: either way only the identity captured at
+                    // spawn names it reliably. Its shell, if it got that far,
+                    // comes from metadata that names this very process.
+                    let meta = identity.and_then(|(pid, _)| disk::read_worker_meta(&input.id).filter(|meta| meta.pid as i64 == pid && meta.generation == input.generation));
+                    let pty = meta.as_ref().map(|m| (m.pty_pid.map(|p| p as i64), m.pty_started_at.map(|s| s as i64))).unwrap_or((None, None));
+                    let worker = identity.map(|(pid, started)| {
+                        // No start time at spawn (it was unreadable): read it now
+                        // only if the child has not been reaped, which keeps the pid ours.
+                        let started = started.or_else(|| if spawned.exited.get().is_none() { procs::start_time(pid) } else { None });
+                        (Some(pid), started)
+                    });
+                    let left = procs::kill_terminal(&[pty], &worker.into_iter().collect::<Vec<_>>()).await;
+                    if meta.is_some() {
+                        disk::remove_worker_meta(&input.id);
+                    }
                     disk::discard_worker_boot(&input.id);
+                    if !left.is_empty() {
+                        crate::log(&format!("worker spawn for {} failed and {} process(es) could not be confirmed gone", input.id, left.len()));
+                    }
                     diag::record("worker_spawn", json!({ "id": input.id, "generation": input.generation, "outcome": "failed", "reason": classify_error(&error) }));
                     Ok(StartOutcome::Failed(error))
                 }
@@ -190,6 +223,9 @@ impl Daemon {
     }
 
     /// Pid and start time: a pid reused by another process does not count.
+    /// With a generation, only that generation's worker counts: callers pass
+    /// the row's, so metadata left by a respawn that was never recorded does
+    /// not keep a row whose own worker is dead DETACHED forever.
     pub fn worker_alive(&self, id: &str, generation: Option<u64>) -> bool {
         if let Some(live) = self.live(id).filter(|l| generation.is_none_or(|g| l.generation == g)) {
             return matches_start(live.worker_pid, live.worker_started_at);
@@ -309,6 +345,24 @@ impl Daemon {
         }
     }
 
+    /// Adopt the worker a create or respawn just started, as the terminal's
+    /// reconnect flight. Once its row is RUNNING, background readopt, inspect
+    /// or attach may try to reconnect it too; they wait for this flight instead
+    /// of opening a second connection whose publication would close this one
+    /// mid-handshake and fail the create. Registered before the first await,
+    /// so it is in place the moment the row becomes visible.
+    pub async fn adopt_started(self: &Rc<Self>, id: &str, generation: u64, meta: &WorkerMeta) -> Result<(), String> {
+        let flight = Flight::new();
+        self.reconnect_in_flight.borrow_mut().insert(id.to_string(), flight.clone());
+        let result = self.adopt(id.to_string(), generation, meta).await;
+        let current = self.reconnect_in_flight.borrow().get(id).is_some_and(|f| Rc::ptr_eq(f, &flight));
+        if current {
+            self.reconnect_in_flight.borrow_mut().remove(id);
+        }
+        flight.finish(result.is_ok());
+        result
+    }
+
     /// Connect, authenticate and handshake, then publish the worker as live.
     pub async fn adopt(self: &Rc<Self>, id: String, generation: u64, meta: &WorkerMeta) -> Result<(), String> {
         let client = WorkerClient::new(Path::new(&meta.pipe));
@@ -343,7 +397,7 @@ impl Daemon {
             if daemon.live(&close_id).is_some_and(|live| Rc::ptr_eq(&live.client, &client)) {
                 let daemon = daemon.clone();
                 let id = close_id.clone();
-                tokio::task::spawn_local(async move { daemon.handle_connection_lost(&id).await });
+                tokio::task::spawn_local(async move { daemon.handle_connection_lost(&id, Some(&client)).await });
             }
         }));
         client.connect(3000).await?;
@@ -351,6 +405,11 @@ impl Daemon {
         check_identity(&identity, generation, meta.pid)?;
         let protocol = check_protocol(&identity)?;
         if let Some(previous) = self.live(id) {
+            // A reconnect of an older generation that finishes after a respawn
+            // must not replace the new worker's connection.
+            if previous.generation > generation {
+                return Err(format!("worker generation {generation} is older than the live generation {}", previous.generation));
+            }
             previous.client.close();
         }
         self.live.borrow_mut().insert(
@@ -424,15 +483,25 @@ impl Daemon {
         }
     }
 
-    pub async fn handle_connection_lost(self: &Rc<Self>, id: &str) {
+    /// `failed` is the connection whose RPC failed or that closed; None when
+    /// the caller found no connection at all. Only that connection is dropped:
+    /// by the time this runs (it waits for the terminal's lock) a reconnect may
+    /// have published a newer, healthy one, and one slow RPC on the old client
+    /// must not close it.
+    pub async fn handle_connection_lost(self: &Rc<Self>, id: &str, failed: Option<&Rc<WorkerClient>>) {
         self.states
             .synchronized(id, async {
+                if let Some(live) = self.live(id) {
+                    if !failed.is_some_and(|failed| Rc::ptr_eq(&live.client, failed)) {
+                        return;
+                    }
+                }
                 self.forget_live(id);
                 let Some(row) = self.registry.get(id) else { return };
                 if row.status == state::EXITED || row.status == state::DELETED {
                     return;
                 }
-                if self.worker_alive(id, None) {
+                if self.worker_alive(id, Some(row.generation)) {
                     if self.reconnect(&row).await {
                         return;
                     }
@@ -448,7 +517,9 @@ impl Daemon {
         self.states.synchronized(id, self.reap_gone_worker(id, lost)).await;
     }
 
-    /// Caller holds the terminal's lock.
+    /// Caller holds the terminal's lock. Also kills the worker the metadata
+    /// names when that is a newer generation than the row's: a respawn whose
+    /// row update never happened, so nothing else would ever stop it.
     pub async fn reap_gone_worker(self: &Rc<Self>, id: &str, lost: bool) {
         let row = self.registry.get(id);
         let meta = disk::read_worker_meta(id);
@@ -668,7 +739,7 @@ impl Daemon {
                 let misses = live.heartbeat_misses.get() + 1;
                 live.heartbeat_misses.set(misses);
                 if misses >= HEARTBEAT_MISS_LIMIT {
-                    self.handle_connection_lost(&live.id).await;
+                    self.handle_connection_lost(&live.id, Some(&live.client)).await;
                 }
                 return;
             }
@@ -681,7 +752,9 @@ impl Daemon {
         if !live.capabilities.iter().any(|c| c == "config.update") {
             return;
         }
-        let config = self.config().worker_config();
+        // Never push the defaults over a worker's retention because config.json
+        // stopped parsing; the worker keeps what it was last given.
+        let Ok(config) = crate::config::load().map(|config| config.worker_config()) else { return };
         let Ok(serialized) = serde_json::to_string(&config) else { return };
         if live.config_pushed.borrow().as_deref() == Some(serialized.as_str()) {
             return;
@@ -704,7 +777,7 @@ impl Daemon {
             if self.has_live(&row.id) {
                 continue;
             }
-            if !self.worker_alive(&row.id, None) {
+            if !self.worker_alive(&row.id, Some(row.generation)) {
                 self.handle_worker_gone(&row.id, true).await;
                 continue;
             }
@@ -750,13 +823,31 @@ impl Daemon {
 
     async fn sweep_orphans(self: &Rc<Self>) {
         let known: std::collections::HashSet<String> = self.registry.list_active().into_iter().map(|row| row.id).collect();
+        let registry_born = self.registry.created_at_ms();
         for meta in disk::list_worker_metas() {
             if known.contains(&meta.id) {
                 continue;
             }
-            // An empty registry after a reset/corruption must not massacre live
-            // workers. Dead leftover metadata can still be removed.
-            if known.is_empty() && matches_start(meta.pid as i64, meta.started_at.map(|s| s as i64)) {
+            #[cfg(test)]
+            if ORPHAN_SCOPE.with(|scope| scope.borrow().as_ref().is_some_and(|prefix| !meta.id.starts_with(prefix.as_str()))) {
+                continue;
+            }
+            // Live workers with no active row are spared only when they may
+            // belong to a registry this daemon cannot see: the database was
+            // reset or recreated (deleted, or set aside as corrupt) while they
+            // kept running. Such workers started before this database file
+            // existed. One that started after it was spawned by a daemon using
+            // this very registry, so its missing row means its create or
+            // respawn never committed (the daemon died between the spawn and
+            // the row write); its caller already saw the create fail and nothing
+            // will ever adopt it, so it is killed even when the registry has no
+            // other active terminal (a first-ever create, say). Without a
+            // readable creation time, a live worker is spared as before.
+            // Dead leftover metadata is always removed.
+            let alive = matches_start(meta.pid as i64, meta.started_at.map(|s| s as i64));
+            // Process start times are whole seconds; so is the comparison.
+            let spawned_for_this_registry = meta.started_at.zip(registry_born).is_some_and(|(started, born)| started >= born / 1000 * 1000);
+            if known.is_empty() && alive && !spawned_for_this_registry {
                 continue;
             }
             procs::kill_terminal(&[(meta.pty_pid.map(|p| p as i64), meta.pty_started_at.map(|s| s as i64))], &[(Some(meta.pid as i64), meta.started_at.map(|s| s as i64))]).await;
@@ -1024,6 +1115,288 @@ mod tests {
             });
             registry.close();
         }
+    }
+
+    /// Waits (on the test's event loop, so tokio can reap its child) until none
+    /// of `pids` runs; a zombie has no start time and does not count.
+    async fn all_gone(pids: &[i64], ms: u64) -> bool {
+        let deadline = std::time::Instant::now() + Duration::from_millis(ms);
+        loop {
+            if pids.iter().all(|pid| !procs::exists(*pid) || procs::start_time(*pid).is_none()) {
+                return true;
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    fn kill_all(pids: &[i64]) {
+        for pid in pids {
+            unsafe { libc::kill(*pid as i32, libc::SIGKILL) };
+        }
+    }
+
+    #[test]
+    fn a_failed_spawn_kills_a_worker_that_never_wrote_its_metadata() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = crate::layout::init_test_home();
+        let registry = Rc::new(Registry::open(&home.join("spawn.db")).unwrap());
+        let daemon = Daemon::new(registry.clone());
+        // A worker that runs (with a child of its own, standing in for the
+        // shell) but never writes metadata or answers on its socket.
+        let pid_file = home.join("silent-worker.pids");
+        let script = home.join("silent-worker.sh");
+        std::fs::write(&script, format!("#!/bin/sh\n/bin/sleep 120 &\necho $! >> '{0}'\necho $$ >> '{0}'\nexec /bin/sleep 120\n", pid_file.display())).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        spawn::TEST_WORKER_PROGRAM.with(|p| *p.borrow_mut() = Some(script.clone()));
+        let id = format!("silent-{}", termbridge_common::paths::random_hex(4));
+        let pids = block_on(async {
+            let input = SpawnInput { id: id.clone(), generation: 1, cwd: home.display().to_string(), cols: 80, rows: 24, command: Some("echo started".into()), keep_awake: None, env: None };
+            let outcome = daemon.start_worker(input).await.unwrap();
+            assert!(matches!(outcome, StartOutcome::Failed(_)), "the handshake cannot succeed");
+            let pids: Vec<i64> = std::fs::read_to_string(&pid_file).unwrap_or_default().lines().filter_map(|l| l.trim().parse().ok()).collect();
+            assert_eq!(pids.len(), 2, "the stand-in worker did not start");
+            let gone = all_gone(&pids, 5000).await;
+            if !gone {
+                kill_all(&pids);
+            }
+            assert!(gone, "a failed spawn left its worker or the worker's child running");
+            pids
+        });
+        spawn::TEST_WORKER_PROGRAM.with(|p| *p.borrow_mut() = None);
+        assert!(daemon.spawned.borrow().is_empty() && daemon.spawning.borrow().is_empty());
+        assert!(!crate::layout::worker_boot_path(&id).exists(), "the boot file is discarded");
+        kill_all(&pids);
+        registry.close();
+    }
+
+    fn publish(daemon: &Daemon, id: &str, generation: u64, client: &Rc<WorkerClient>) {
+        let me = std::process::id() as i64;
+        daemon.live.borrow_mut().insert(
+            id.to_string(),
+            Rc::new(LiveWorker {
+                id: id.to_string(),
+                generation,
+                client: client.clone(),
+                worker_pid: me,
+                worker_started_at: procs::start_time(me),
+                encoding: "utf-8".into(),
+                shell_kind: "zsh".into(),
+                heartbeat_misses: std::cell::Cell::new(0),
+                body_subscribed: std::cell::Cell::new(false),
+                protocol_version: 1,
+                capabilities: Vec::new(),
+                worker_build_id: None,
+                config_pushed: std::cell::RefCell::new(None),
+            }),
+        );
+    }
+
+    #[test]
+    fn a_failure_on_an_old_connection_leaves_the_newer_one_alone() {
+        let (daemon, registry, id) = stuck_terminal(None);
+        block_on(async {
+            let pipe = crate::layout::worker_pipe_name(&id, 1).unwrap();
+            let old = WorkerClient::new(&pipe);
+            let newer = WorkerClient::new(&pipe);
+            // A slow inspect on `old` timed out; meanwhile a reconnect published `newer`.
+            publish(&daemon, &id, 1, &newer);
+            daemon.handle_connection_lost(&id, Some(&old)).await;
+            assert!(daemon.live(&id).is_some_and(|live| Rc::ptr_eq(&live.client, &newer)), "a stale failure dropped the healthy connection");
+            // A caller that found no connection at all does not drop one that appeared since.
+            daemon.handle_connection_lost(&id, None).await;
+            assert!(daemon.live(&id).is_some_and(|live| Rc::ptr_eq(&live.client, &newer)));
+            assert_eq!(status(&registry, &id), state::RUNNING);
+            // The failing connection itself is still dropped.
+            daemon.handle_connection_lost(&id, Some(&newer)).await;
+            assert!(daemon.live(&id).is_none_or(|live| !Rc::ptr_eq(&live.client, &newer)));
+        });
+        registry.close();
+    }
+
+    /// A stand-in worker on `pipe` that answers every ping as `pid`/`generation`,
+    /// slowly enough for a second adopter to race the first. Counts connections.
+    fn fake_worker(pipe: &std::path::Path, pid: u64, generation: u64) -> (Rc<std::cell::Cell<u32>>, tokio::task::JoinHandle<()>) {
+        use termbridge_common::protocol::{encode_frame, FrameParser};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let _ = std::fs::remove_file(pipe);
+        let listener = tokio::net::UnixListener::bind(pipe).unwrap();
+        let connections = Rc::new(std::cell::Cell::new(0u32));
+        let counter = connections.clone();
+        let server = tokio::task::spawn_local(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else { return };
+                counter.set(counter.get() + 1);
+                tokio::task::spawn_local(async move {
+                    let mut parser = FrameParser::default();
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        let Ok(n) = stream.read(&mut buf).await else { return };
+                        if n == 0 { return; }
+                        for request in parser.push(&buf[..n]).unwrap_or_default() {
+                            tokio::time::sleep(Duration::from_millis(30)).await;
+                            let reply = json!({ "jsonrpc": "2.0", "id": request["id"], "result": { "pid": pid, "generation": generation, "protocol_version": termbridge_common::contract::WORKER_PROTOCOL_VERSION } });
+                            if stream.write_all(&encode_frame(&reply)).await.is_err() { return; }
+                        }
+                    }
+                });
+            }
+        });
+        (connections, server)
+    }
+
+    #[test]
+    fn a_create_adopt_is_the_reconnect_flight_so_a_racing_readopt_cannot_close_it() {
+        let (daemon, registry, id) = stuck_terminal(None);
+        block_on(async {
+            let meta = disk::read_worker_meta(&id).unwrap();
+            let (connections, server) = fake_worker(Path::new(&meta.pipe), meta.pid, 1);
+            let row = registry.get(&id).unwrap();
+            // The row is RUNNING (create just recorded it) while create adopts;
+            // a heartbeat readopt or an inspect by name reconnects at once.
+            let (adopted, raced) = tokio::join!(daemon.adopt_started(&id, 1, &meta), daemon.reconnect(&row));
+            assert_eq!(adopted, Ok(()), "the create's own adopt failed");
+            assert!(raced, "the racing reconnect shares the create's result");
+            assert_eq!(connections.get(), 1, "the racing reconnect opened a second connection");
+            assert!(daemon.has_live(&id));
+            assert!(daemon.reconnect_in_flight.borrow().is_empty());
+            daemon.forget_live(&id);
+            server.abort();
+            let _ = std::fs::remove_file(&meta.pipe);
+        });
+        registry.close();
+    }
+
+    /// A pid with a start time that no longer runs.
+    fn dead_process() -> (i64, i64) {
+        let (mut child, pid, started) = sleeper();
+        let _ = child.kill();
+        let _ = child.wait();
+        (pid, started)
+    }
+
+    fn write_exit(id: &str, generation: u64, exit_code: i64) {
+        let path = crate::layout::exit_file_path(id, generation);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, json!({ "id": id, "generation": generation, "exit_code": exit_code, "exit_signal": null, "termination_reason": "exit", "output_complete": true, "unpersisted_bytes": 0 }).to_string()).unwrap();
+    }
+
+    #[test]
+    fn recovery_reaps_an_unrecorded_respawn_and_settles_the_row() {
+        // The daemon died mid-respawn: generation 1's worker was stopped, the
+        // generation-2 worker wrote its metadata, and the row never moved on.
+        let (worker_one, worker_one_started) = dead_process();
+        let (mut worker_two, worker_two_pid, worker_two_started) = sleeper();
+        let (mut shell_two, shell_two_pid, shell_two_started) = sleeper();
+        let (daemon, registry, id) = seed_terminal((worker_one, Some(worker_one_started)), (None, None), |id| {
+            json!({
+                "id": id, "generation": 2, "pid": worker_two_pid, "startedAt": worker_two_started,
+                "pipe": crate::layout::worker_pipe_name(id, 2).unwrap().display().to_string(),
+                "ptyPid": shell_two_pid, "ptyStartedAt": shell_two_started, "encoding": "utf-8", "shellKind": "zsh"
+            })
+        });
+        ORPHAN_SCOPE.with(|scope| *scope.borrow_mut() = Some(id.clone()));
+        block_on(async {
+            daemon.recover().await;
+            assert_eq!(status(&registry, &id), state::LOST, "a row whose own worker is dead must not stay DETACHED");
+            assert!(disk::read_worker_meta(&id).is_none());
+            assert!(all_gone(&[worker_two_pid, shell_two_pid], 5000).await, "the unregistered generation-2 worker kept running");
+        });
+        for child in [&mut worker_two, &mut shell_two] {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        registry.close();
+    }
+
+    #[test]
+    fn stopping_a_terminal_whose_worker_is_gone_settles_it_from_the_exit_record() {
+        for (force, exit_record) in [(false, true), (false, false), (true, true), (true, false)] {
+            let (worker, worker_started) = dead_process();
+            let (daemon, registry, id) = seed_terminal((worker, Some(worker_started)), (None, None), |id| {
+                json!({
+                    "id": id, "generation": 1, "pid": worker, "startedAt": worker_started,
+                    "pipe": crate::layout::worker_pipe_name(id, 1).unwrap().display().to_string(),
+                    "ptyPid": null, "ptyStartedAt": null, "encoding": "utf-8", "shellKind": "zsh"
+                })
+            });
+            if exit_record {
+                write_exit(&id, 1, 7);
+            }
+            block_on(async {
+                let reply = daemon.stop(&id, 1, force, Some("tester"), None).await.unwrap();
+                let row = registry.get(&id).unwrap();
+                let case = format!("force={force} exit_record={exit_record}: {reply}");
+                assert!(crate::results::is_ok(&reply), "{case}");
+                assert_eq!(reply["status"].as_str(), Some(row.status.as_str()), "the reply must state the settled status: {case}");
+                assert_ne!(row.status, state::RUNNING, "{case}");
+                if exit_record {
+                    assert_eq!(row.status, state::EXITED, "{case}");
+                    assert_eq!(row.exit_code, Some(7), "the exit record's code, not unknown: {case}");
+                    assert_eq!(row.termination_reason.as_deref(), Some("exit"), "{case}");
+                } else if !force {
+                    assert_eq!(row.status, state::LOST, "{case}");
+                }
+            });
+            registry.close();
+        }
+    }
+
+    fn write_meta(id: &str, worker: (i64, i64)) {
+        let path = crate::layout::worker_meta_path(id);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let meta = json!({
+            "id": id, "generation": 1, "pid": worker.0, "startedAt": worker.1,
+            "pipe": crate::layout::worker_pipe_name(id, 1).unwrap().display().to_string(),
+            "ptyPid": null, "ptyStartedAt": null, "encoding": "utf-8", "shellKind": "zsh"
+        });
+        std::fs::write(&path, meta.to_string()).unwrap();
+    }
+
+    #[test]
+    fn an_interrupted_first_create_does_not_leave_its_worker_running() {
+        let home = crate::layout::init_test_home();
+        let registry = Rc::new(Registry::open(&home.join("first-create.db")).unwrap());
+        assert!(registry.list_active().is_empty());
+        // Spawned by a daemon using this registry, which died before the row write.
+        std::thread::sleep(Duration::from_millis(20));
+        let (mut worker, pid, started) = sleeper();
+        let id = format!("interrupted-{}", termbridge_common::paths::random_hex(4));
+        ORPHAN_SCOPE.with(|scope| *scope.borrow_mut() = Some(id.clone()));
+        write_meta(&id, (pid, started));
+        let daemon = Daemon::new(registry.clone());
+        block_on(async {
+            daemon.sweep_orphans().await;
+            assert!(all_gone(&[pid], 5000).await, "the orphan of an interrupted first create kept running");
+        });
+        assert!(disk::read_worker_meta(&id).is_none());
+        let _ = worker.kill();
+        let _ = worker.wait();
+        registry.close();
+    }
+
+    #[test]
+    fn workers_older_than_a_reset_registry_are_spared() {
+        let (mut worker, pid, started) = sleeper();
+        // Start times have one-second resolution.
+        std::thread::sleep(Duration::from_millis(1100));
+        let home = crate::layout::init_test_home();
+        // The registry was recreated after this worker started.
+        let registry = Rc::new(Registry::open(&home.join("reset.db")).unwrap());
+        let id = format!("pre-reset-{}", termbridge_common::paths::random_hex(4));
+        ORPHAN_SCOPE.with(|scope| *scope.borrow_mut() = Some(id.clone()));
+        write_meta(&id, (pid, started));
+        let daemon = Daemon::new(registry.clone());
+        block_on(async { daemon.sweep_orphans().await });
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(procs::matches_start_strict(pid, Some(started)), "a worker from before the registry reset was killed");
+        assert!(disk::read_worker_meta(&id).is_some());
+        disk::remove_worker_meta(&id);
+        let _ = worker.kill();
+        let _ = worker.wait();
+        registry.close();
     }
 
     #[test]

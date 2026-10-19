@@ -24,6 +24,8 @@ use crate::supervisor::StartOutcome;
 use crate::util::{clamp_number, now_ms, strip_ansi, utf16_len, utf16_prefix};
 
 pub const INSPECT_SCROLLBACK_LINES: usize = 50;
+const NO_TERMINAL_NAMED: &str = "This project has no TermBridge terminal with that name, and macOS has no readable Codex terminal tab. For short tasks keep using the built-in exec/shell.";
+const NO_TERMINAL_IN_PROJECT: &str = "This project has no TermBridge managed terminal yet, and macOS does not capture Codex terminal tabs. For short tasks keep using the built-in shell.";
 const MAX_WAIT_MS: u64 = 30_000;
 const DEFAULT_READ_BYTES: u64 = 32 * 1024;
 const DEFAULT_READ_LINES: u64 = 200;
@@ -341,7 +343,7 @@ impl Daemon {
             }
             return Err(fail_full(
                 code::NO_MANAGED_TERMINAL,
-                "当前项目没有这个名称的 TermBridge 或 Codex 原生终端。短任务请继续用 Codex 内置 exec/shell。",
+                NO_TERMINAL_NAMED,
                 obj! { "native_terminals" => Vec::<Value>::new() },
                 Some(unmanaged_recoveries(None, Some(name))),
                 Some(scope),
@@ -357,7 +359,7 @@ impl Daemon {
         }
         Err(fail_full(
             code::NO_MANAGED_TERMINAL,
-            "当前项目没有 TermBridge 受管终端。macOS 不捕获 Codex 原生标签。短任务请继续用内置 shell。",
+            NO_TERMINAL_IN_PROJECT,
             obj! { "terminals" => Vec::<Value>::new(), "native_terminals" => Vec::<Value>::new() },
             Some(unmanaged_recoveries(None, None)),
             Some(scope),
@@ -413,7 +415,7 @@ impl Daemon {
         if rows.is_empty() {
             return fail_full(
                 code::NO_MANAGED_TERMINAL,
-                "当前项目没有 TermBridge 受管终端。macOS 不捕获 Codex 原生标签。短任务请继续用内置 shell。",
+                NO_TERMINAL_IN_PROJECT,
                 obj! { "terminals" => Vec::<Value>::new(), "native_terminals" => Vec::<Value>::new(), "other_worktrees" => others },
                 Some(unmanaged_recoveries(None, None)),
                 Some(json!({ "project_root": project.display, "project_root_key": project.key, "source": "termbridge_registry" })),
@@ -433,7 +435,7 @@ impl Daemon {
         }
         let Some(row) = self.registry.get(&resolved) else { return fail(code::NOT_FOUND, "Unknown terminal") };
         if (row.status == RUNNING || row.status == DETACHED) && !self.has_live(&row.id) && !self.reconnect(&row).await {
-            self.handle_connection_lost(&row.id).await;
+            self.handle_connection_lost(&row.id, None).await;
         }
         let live = self.live(&row.id);
         let mut screen: Option<Value> = None;
@@ -480,7 +482,8 @@ impl Daemon {
                 Err(_) => {
                     let daemon = self.clone();
                     let lost_id = row.id.clone();
-                    tokio::task::spawn_local(async move { daemon.handle_connection_lost(&lost_id).await });
+                    let client = live.client.clone();
+                    tokio::task::spawn_local(async move { daemon.handle_connection_lost(&lost_id, Some(&client)).await });
                 }
             }
         }
@@ -716,7 +719,8 @@ impl Daemon {
             Err(_) => {
                 let daemon = self.clone();
                 let lost_id = id.to_string();
-                tokio::task::spawn_local(async move { daemon.handle_connection_lost(&lost_id).await });
+                let client = live.client.clone();
+                tokio::task::spawn_local(async move { daemon.handle_connection_lost(&lost_id, Some(&client)).await });
                 return fail(code::INPUT_UNCONFIRMED, "Input may have executed; acknowledgement was lost. Inspect output before retrying.");
             }
             Ok(reply) if !reply.ok => {
@@ -812,7 +816,7 @@ impl Daemon {
             Err(error) => {
                 self.detach(id, key, client_id);
                 if !aborted() {
-                    self.handle_connection_lost(id).await;
+                    self.handle_connection_lost(id, Some(&live.client)).await;
                 }
                 (fail(code::WORKER_UNREACHABLE, &error), None)
             }
@@ -876,7 +880,7 @@ impl Daemon {
         }
         let Some(live) = live else {
             let row = self.registry.get(id);
-            if let Some(row) = row.as_ref().filter(|_| self.worker_alive(id, None)) {
+            if let Some(row) = row.as_ref().filter(|row| self.worker_alive(id, Some(row.generation))) {
                 return Ok(fail_full(
                     code::WORKER_UNREACHABLE,
                     "Worker is temporarily unreachable; stop could not be confirmed and the terminal was kept. Retry stop in a moment.",
@@ -885,12 +889,26 @@ impl Daemon {
                     None,
                 ));
             }
+            // The worker is gone. Settle the row from what it left behind: its
+            // exit record (EXITED with the real code and reason) or, with none,
+            // LOST. The reply then states the status the registry now holds.
             if row.is_some() {
-                self.handle_worker_gone(id, false).await;
+                self.reap_gone_worker(id, true).await;
             }
-            let exit_code = row.as_ref().and_then(|r| r.exit_code);
-            self.states.mark_exited(id, generation, exit_code, "stop_confirmed_dead", None);
-            return Ok(ok_with(obj! { "exit_code" => exit_code }, "Terminal was not live; marked exited"));
+            self.leases.borrow_mut().delete(id);
+            self.audit(client_id, Some(id), "stop", None, Some(code::OK));
+            let settled = self.registry.get(id);
+            let status = settled.as_ref().map(|r| r.status.clone()).unwrap_or_else(|| LOST.into());
+            let message = if status == EXITED { "Terminal was not live; its worker had already exited" } else { "Terminal was not live; its worker is gone and the terminal is LOST" };
+            return Ok(ok_with(
+                obj! {
+                    "exit_code" => settled.as_ref().and_then(|r| r.exit_code),
+                    "exit_signal" => settled.as_ref().and_then(|r| r.exit_signal),
+                    "termination_reason" => settled.as_ref().and_then(|r| r.termination_reason.clone()),
+                    "status" => status
+                },
+                message,
+            ));
         };
         live.client.request("stop", json!({ "force": force }), 20_000).await?;
         self.audit(client_id, Some(id), "stop", None, Some(code::OK));
@@ -1236,7 +1254,10 @@ impl Daemon {
         if command.is_some_and(has_unsafe_display_char) {
             return fail(code::INVALID_ARGUMENT, "claim command must not contain control characters or bidirectional formatting characters");
         }
-        let config = self.config();
+        let config = match self.config_checked() {
+            Ok(config) => config,
+            Err(refusal) => return refusal,
+        };
         let project = normalize_path(project_root);
         if !is_path_allowed(&project.display, &config.security.allowed_roots) {
             return fail(code::PATH_NOT_ALLOWED, "project_root is outside allowed_roots");
@@ -1379,7 +1400,7 @@ impl Daemon {
         if let Some(keep_awake) = keep_awake {
             let live = self.live(&row.id)?;
             if live.client.request("set_keep_awake", json!({ "keep_awake": keep_awake }), 20_000).await.is_err() {
-                self.handle_connection_lost(&row.id).await;
+                self.handle_connection_lost(&row.id, Some(&live.client)).await;
             }
         }
         if !self.has_live(&row.id) {
@@ -1393,7 +1414,10 @@ impl Daemon {
         if !name_pattern().is_match(&input.name) {
             return Ok(fail(code::INVALID_NAME, "Terminal name must be alphanumeric with . _ -"));
         }
-        let config = self.config();
+        let config = match self.config_checked() {
+            Ok(config) => config,
+            Err(refusal) => return Ok(refusal),
+        };
         if !is_path_allowed(&project.display, &config.security.allowed_roots) {
             return Ok(fail(code::PATH_NOT_ALLOWED, "project_root is outside allowed_roots"));
         }
@@ -1416,7 +1440,7 @@ impl Daemon {
             if let Some(reused) = self.reuse_live(existing, input.keep_awake).await {
                 return Ok(reused);
             }
-            if self.worker_alive(&existing.id, None) {
+            if self.worker_alive(&existing.id, Some(existing.generation)) {
                 self.states.mark_connection_lost(&existing.id);
                 let fresh = self.registry.get(&existing.id).unwrap_or_else(|| existing.clone());
                 return Ok(fail_with(code::WORKER_UNREACHABLE, "The existing worker is still alive; retry when its connection recovers. It has not been restarted.", obj! { "terminal" => self.to_summary(&fresh, false), "reused" => true }));
@@ -1481,9 +1505,15 @@ impl Daemon {
             latest_seq: 0,
             oldest_seq: 1,
         };
-        if self.states.mark_created(&row, input.command.as_deref()).is_err() {
+        if let Err(error) = self.states.mark_created(&row, input.command.as_deref()) {
             let _ = self.shutdown_worker(&id, None).await;
             crate::procs::kill_terminal(&[(meta.pty_pid.map(|p| p as i64), meta.pty_started_at.map(|s| s as i64))], &[(Some(meta.pid as i64), meta.started_at.map(|s| s as i64))]).await;
+            if !crate::registry::is_unique_violation(&error) {
+                // Only a real name collision is NAME_IN_USE; anything else is a
+                // registry failure (disk full, locked, I/O) the caller cannot fix
+                // by choosing another name.
+                return Err(format!("The terminal could not be recorded in the registry ({error}); its worker was stopped"));
+            }
             if let Some(again) = self.registry.find_by_name(&project.key, &input.name) {
                 if !self.has_live(&again.id) {
                     self.reconnect(&again).await;
@@ -1494,17 +1524,46 @@ impl Daemon {
             }
             return Ok(fail(code::NAME_IN_USE, "A managed terminal with this name already exists"));
         }
-        self.adopt(id.clone(), 1, &meta).await?;
+        if let Err(error) = self.adopt_started(&id, 1, &meta).await {
+            return Ok(self.started_but_unreachable(&id, &error, input.client_id.as_deref(), "create"));
+        }
         self.audit(input.client_id.as_deref(), Some(&id), "create", None, Some(code::OK));
         Ok(ok_with(obj! { "terminal" => self.to_summary(&row, true), "reused" => false }, "Terminal created"))
     }
 
+    /// The worker runs and its row is recorded, but the first connection
+    /// failed: the terminal exists (DETACHED, readopted in the background), so
+    /// the reply names it rather than reporting a create that never happened.
+    fn started_but_unreachable(self: &Rc<Self>, id: &str, error: &str, client_id: Option<&str>, action: &str) -> Value {
+        self.states.mark_connection_lost(id);
+        self.audit(client_id, Some(id), action, None, Some(code::WORKER_UNREACHABLE));
+        let fresh = self.registry.get(id);
+        let terminal = fresh.as_ref().map(|row| self.to_summary(row, false)).unwrap_or(Value::Null);
+        fail_full(
+            code::WORKER_UNREACHABLE,
+            &format!("The terminal was started, but the daemon could not connect to its worker yet ({error}). It is kept and re-adopted in the background; inspect it before creating it again."),
+            obj! { "terminal" => terminal, "reused" => false },
+            Some(json!([{ "action": "inspect", "tool": "terminal_inspect", "history_recoverable": true }])),
+            None,
+        )
+    }
+
     async fn respawn(self: &Rc<Self>, existing: TerminalRow, cwd: &str, input: &CreateInput, cols: u64, rows: u64) -> Result<Value, String> {
-        let config = self.config();
+        let config = match self.config_checked() {
+            Ok(config) => config,
+            Err(refusal) => return Ok(refusal),
+        };
         if let Some(denied) = self.reject_if_shell_disallowed(&config) {
             return Ok(denied);
         }
-        let generation = existing.generation + 1;
+        // Skip a generation whose files already exist: a respawn the daemon
+        // died during (its worker is reaped as unregistered) leaves the next
+        // generation's log and exit record behind, and a new worker must not
+        // append to them or be settled by that exit record.
+        let mut generation = existing.generation + 1;
+        while crate::layout::log_dir_for(&existing.id, generation).exists() || crate::layout::exit_file_path(&existing.id, generation).exists() {
+            generation += 1;
+        }
         let started = self
             .start_worker(SpawnInput { id: existing.id.clone(), generation, cwd: cwd.to_string(), cols, rows, command: input.command.clone(), keep_awake: input.keep_awake, env: input.env.clone() })
             .await?;
@@ -1539,7 +1598,9 @@ impl Daemon {
             return Ok(fail(code::NOT_FOUND, "Terminal was deleted while it was being recreated"));
         }
         let row = self.registry.get(&existing.id).ok_or("terminal row vanished")?;
-        self.adopt(existing.id.clone(), generation, &meta).await?;
+        if let Err(error) = self.adopt_started(&existing.id, generation, &meta).await {
+            return Ok(self.started_but_unreachable(&existing.id, &error, input.client_id.as_deref(), "respawn"));
+        }
         self.audit(input.client_id.as_deref(), Some(&existing.id), "respawn", None, Some(code::OK));
         Ok(ok_with(obj! { "terminal" => self.to_summary(&row, true), "reused" => false }, "Terminal recreated with a new generation"))
     }
@@ -1581,7 +1642,15 @@ impl Daemon {
 
     pub async fn sweep_logs(self: &Rc<Self>) -> disk::SweepResult {
         self.registry.prune_audit();
-        let config = self.config();
+        // An unusable config.json must not sweep history with the default
+        // retention (2 days / 200 MB) the file may have been raising.
+        let config = match crate::config::load() {
+            Ok(config) => config,
+            Err(error) => {
+                crate::log(&format!("retention sweep skipped: {error}"));
+                return disk::SweepResult::default();
+            }
+        };
         let mut protect = self.owned_log_dirs();
         // Freeze the candidate set before yielding. New generations must never
         // enter a sweep with an ownership snapshot from before their creation.
@@ -1685,6 +1754,23 @@ mod tests {
         for good in ["npm run dev", "echo 'héllo 你好 🙂'", "printf '%s\\n' x"] {
             assert!(!has_unsafe_display_char(good), "{good:?}");
         }
+    }
+
+    #[test]
+    fn no_managed_terminal_messages_are_english() {
+        let home = crate::layout::init_test_home();
+        let registry = Rc::new(crate::registry::Registry::open(&home.join("messages.db")).unwrap());
+        let daemon = Daemon::new(registry.clone());
+        let project = home.display().to_string();
+        let listed = daemon.list(&project, false);
+        let by_name = daemon.resolve_id(None, Some("missing"), &project).unwrap_err();
+        let by_project = daemon.resolve_id(None, None, &project).unwrap_err();
+        for result in [&listed, &by_name, &by_project] {
+            assert_eq!(results::code_of(result), code::NO_MANAGED_TERMINAL);
+            let message = results::message_of(result);
+            assert!(message.is_ascii() && message.contains("TermBridge"), "{message}");
+        }
+        registry.close();
     }
 
     #[test]

@@ -533,7 +533,7 @@
     "code": "number:-32601",
     "message": "string",
     "data": {
-     "code": "string:INVALID_ARGUMENT"
+     "code": "string:FEATURE_UNAVAILABLE"
     }
    }
   }
@@ -858,6 +858,11 @@
    },
    "generated_at": "number",
    "configuration_valid": "boolean",
+   "configuration_error": "null",
+   "configuration_warnings": [
+    "string"
+   ],
+   "config_path": "string",
    "audit": {
     "pending": "number",
     "failures": "number",
@@ -1024,6 +1029,14 @@
      "message": "string"
     }
    ],
+   "config": {
+    "path": "string",
+    "valid": "boolean",
+    "error": "null",
+    "warnings": [
+     "string"
+    ]
+   },
    "daemon": {
     "pid": "number",
     "ppid": "number",
@@ -1145,6 +1158,11 @@
    },
    "generated_at": "number",
    "configuration_valid": "boolean",
+   "configuration_error": "null",
+   "configuration_warnings": [
+    "string"
+   ],
+   "config_path": "string",
    "audit": {
     "pending": "number",
     "failures": "number",

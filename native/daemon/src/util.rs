@@ -89,6 +89,26 @@ pub fn sha256_16(text: &str) -> String {
     crate::layout::sha256_hex(text)[..16].to_string()
 }
 
+/// HMAC-SHA256 (RFC 2104) over sha2: no extra dependency for one construction.
+pub fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    const BLOCK: usize = 64;
+    let mut block = [0u8; BLOCK];
+    if key.len() > BLOCK {
+        block[..32].copy_from_slice(&Sha256::digest(key));
+    } else {
+        block[..key.len()].copy_from_slice(key);
+    }
+    let pad = |byte: u8| block.map(|b| b ^ byte);
+    let inner = Sha256::new().chain_update(pad(0x36)).chain_update(message).finalize();
+    Sha256::new().chain_update(pad(0x5c)).chain_update(inner).finalize().into()
+}
+
+/// The first 16 hex digits of HMAC-SHA256(key, text).
+pub fn hmac_16(key: &[u8], text: &str) -> String {
+    hmac_sha256(key, text.as_bytes())[..8].iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 pub fn strip_ansi(text: &str) -> String {
     termbridge_common::protocol::strip_ansi(text)
 }

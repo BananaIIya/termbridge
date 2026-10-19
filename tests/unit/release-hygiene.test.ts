@@ -138,6 +138,10 @@ test("daemon faults and unknown methods are not reported as bad arguments", () =
   assert.equal(fail(RpcErrorCode.INTERNAL).code, "DAEMON_INTERNAL_ERROR");
   assert.equal(fail(RpcErrorCode.METHOD_NOT_FOUND).code, "FEATURE_UNAVAILABLE");
   assert.equal(fail(RpcErrorCode.INTERNAL, { code: "RESOURCE_EXHAUSTED" }).code, "RESOURCE_EXHAUSTED");
+  // What the daemon now sends with an internal failure, and with an unknown method.
+  assert.equal(fail(RpcErrorCode.INTERNAL, { code: "DAEMON_INTERNAL_ERROR" }).code, "DAEMON_INTERNAL_ERROR");
+  assert.equal(fail(RpcErrorCode.METHOD_NOT_FOUND, { code: "FEATURE_UNAVAILABLE" }).code, "FEATURE_UNAVAILABLE");
+  assert.equal(fail(RpcErrorCode.INTERNAL, { code: "CONFIG_INVALID" }).code, "CONFIG_INVALID");
   assert.equal(fail(RpcErrorCode.INVALID_PARAMS).code, "INVALID_ARGUMENT");
 });
 

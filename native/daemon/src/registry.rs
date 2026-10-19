@@ -144,6 +144,12 @@ const BASE_SCHEMA: &str = r#"
 
 const EXIT_COLUMNS: [(&str, &str); 4] = [("exit_signal", "INTEGER"), ("termination_reason", "TEXT"), ("output_complete", "INTEGER"), ("unpersisted_bytes", "INTEGER")];
 
+/// A UNIQUE constraint failure: for terminals, another row has this name in
+/// this project (terminals_project_name).
+pub fn is_unique_violation(error: &rusqlite::Error) -> bool {
+    matches!(error, rusqlite::Error::SqliteFailure(failure, _) if failure.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE || failure.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY)
+}
+
 fn is_busy(error: &rusqlite::Error) -> bool {
     matches!(error, rusqlite::Error::SqliteFailure(e, _) if e.code == rusqlite::ErrorCode::DatabaseBusy || e.code == rusqlite::ErrorCode::DatabaseLocked)
         || error.to_string().contains("database is locked")
@@ -233,6 +239,13 @@ impl Registry {
         registry.migrate().map_err(|e| e.to_string())?;
         restrict_sqlite(file);
         Ok(registry)
+    }
+
+    /// When this registry's database file was created (its birth time), in ms.
+    pub fn created_at_ms(&self) -> Option<u64> {
+        let path = self.db.path().filter(|p| !p.is_empty())?;
+        let born = std::fs::metadata(path).ok()?.created().ok()?;
+        born.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_millis() as u64)
     }
 
     pub fn activity(&self) -> ActivityStore<'_> {
@@ -692,6 +705,37 @@ mod tests {
         registry.db.execute_batch("DROP TRIGGER fail_exit").unwrap();
         assert!(machine.mark_exited("a", 1, Some(0), "worker_exit", None));
         assert_eq!(registry.get("a").unwrap().status, "EXITED");
+        registry.close();
+    }
+
+    /// A respawn whose status write fails reports the failure; it used to read
+    /// as "not applied", which the caller reports as a deleted terminal.
+    #[test]
+    fn a_failed_respawn_write_is_an_error_not_a_missing_row() {
+        let home = crate::layout::init_test_home();
+        let registry = std::rc::Rc::new(Registry::open(&home.join("respawn-write.db")).unwrap());
+        registry.insert(&fresh_row("r"), None).unwrap();
+        let machine = crate::state::TerminalStateMachine::new(registry.clone());
+        registry.db.execute_batch("CREATE TRIGGER fail_respawn BEFORE UPDATE ON terminals BEGIN SELECT RAISE(FAIL, 'injected'); END").unwrap();
+        let error = machine.mark_respawned("r", 2, &[], None).unwrap_err();
+        assert!(error.to_string().contains("injected"), "{error}");
+        registry.db.execute_batch("DROP TRIGGER fail_respawn").unwrap();
+        assert_eq!(registry.get("r").unwrap().generation, 1);
+        assert!(machine.mark_respawned("r", 2, &[], None).unwrap());
+        assert!(!machine.mark_respawned("missing", 2, &[], None).unwrap(), "a row that is gone is still Ok(false)");
+        registry.close();
+    }
+
+    #[test]
+    fn only_a_name_collision_counts_as_a_unique_violation() {
+        let home = crate::layout::init_test_home();
+        let registry = Registry::open(&home.join("unique.db")).unwrap();
+        registry.insert(&fresh_row("u1"), None).unwrap();
+        let mut twin = fresh_row("u2");
+        twin.name = "u1".into();
+        assert!(is_unique_violation(&registry.insert(&twin, None).unwrap_err()));
+        registry.db.execute_batch("CREATE TRIGGER fail_insert BEFORE INSERT ON terminals BEGIN SELECT RAISE(FAIL, 'injected'); END").unwrap();
+        assert!(!is_unique_violation(&registry.insert(&fresh_row("u3"), None).unwrap_err()), "any other failure is not NAME_IN_USE");
         registry.close();
     }
 

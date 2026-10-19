@@ -84,3 +84,17 @@ test("ensurePrivateDir refuses a logs symlink that escapes the state tree", () =
     fs.rmSync(outside, { recursive: true, force: true });
   }
 });
+
+test("unknown config keys are warnings, but wrong types still fail the load", () => {
+  const file = configPath();
+  fs.writeFileSync(file, JSON.stringify({ security: { allowed_roots: [home], future_flag: true }, future_section: { x: 1 } }));
+  const stamped = fs.statSync(file).mtimeMs;
+  fs.utimesSync(file, new Date(stamped + 40), new Date(stamped + 40));
+  assert.deepEqual(loadConfig().security.allowed_roots, [home], "an unknown key must not discard the known ones");
+  assert.match(configClampWarnings().join("\n"), /security\.future_flag/);
+  assert.match(configClampWarnings().join("\n"), /future_section/);
+  // saveConfig validates the same way: a forward-compatible file still saves.
+  saveConfig({ ...structuredClone(DEFAULT_CONFIG), extra: { y: 2 } } as never);
+  assert.equal(loadConfig().terminal.max_total, DEFAULT_CONFIG.terminal.max_total);
+  assert.throws(() => saveConfig({ ...structuredClone(DEFAULT_CONFIG), security: { allowed_roots: "nope" } } as never), /Invalid config array/);
+});

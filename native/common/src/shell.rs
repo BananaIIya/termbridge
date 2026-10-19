@@ -25,6 +25,7 @@ pub fn resolve_shell(env: &BTreeMap<OsString, OsString>) -> Result<ShellLaunch, 
     if unsafe { libc::access(c_exe.as_ptr(), libc::X_OK) } != 0 {
         return Err(format!("EACCES: permission denied, access '{executable}'"));
     }
+    check_login_shell(&executable, Path::new("/etc/shells"))?;
     // zsh records a line before the command runs. The option has to be on
     // before rc files return, and again after them: see the worker's zsh shim.
     let args = if kind == "zsh" {
@@ -33,6 +34,28 @@ pub fn resolve_shell(env: &BTreeMap<OsString, OsString>) -> Result<ShellLaunch, 
         vec!["-il".into()]
     };
     Ok(ShellLaunch { executable, args, kind })
+}
+
+/// A basename of zsh or bash is not enough: any file called zsh would pass.
+/// The shell, symlinks resolved, must still be zsh or bash and must be one of
+/// the login shells the administrator listed in `shells_file` (each entry
+/// resolved too, so a listed Homebrew symlink still matches its target).
+fn check_login_shell(executable: &str, shells_file: &Path) -> Result<(), String> {
+    let resolved = std::fs::canonicalize(executable).map_err(|e| format!("cannot resolve TERMBRIDGE_SHELL {executable}: {e}"))?;
+    let kind = resolved.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    if kind != "zsh" && kind != "bash" {
+        return Err(format!("TERMBRIDGE_SHELL {executable} resolves to {}, which is not zsh or bash", resolved.display()));
+    }
+    let listed = std::fs::read_to_string(shells_file).unwrap_or_default();
+    let allowed = listed
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with('/'))
+        .any(|line| std::fs::canonicalize(line).is_ok_and(|entry| entry == resolved));
+    if !allowed {
+        return Err(format!("TERMBRIDGE_SHELL {executable} resolves to {}, which is not listed in {}", resolved.display(), shells_file.display()));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -66,5 +89,36 @@ mod tests {
         assert!(resolve_shell(&env(Some("/bin/sh"))).is_err(), "only zsh and bash carry the shell integration");
         let missing = resolve_shell(&env(Some("/missing/zsh"))).unwrap_err();
         assert!(missing.contains("EACCES"), "{missing}");
+    }
+
+    #[test]
+    fn a_shell_must_resolve_to_a_listed_login_shell() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("tb-shells-{}-{}", std::process::id(), crate::paths::random_hex(4)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let shells = dir.join("shells");
+        std::fs::write(&shells, "# comment\n/bin/zsh\n/bin/bash\n").unwrap();
+        // Any executable named zsh passed the old basename check.
+        let fake = dir.join("zsh");
+        std::fs::write(&fake, "#!/bin/sh\necho pwned\n").unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let error = check_login_shell(fake.to_str().unwrap(), &shells).unwrap_err();
+        assert!(error.contains("not listed"), "{error}");
+        assert!(resolve_shell(&env(Some(fake.to_str().unwrap()))).is_err(), "resolve_shell must apply the check");
+        // A link named bash that resolves to a listed shell is that shell.
+        let link = dir.join("bash");
+        std::os::unix::fs::symlink("/bin/bash", &link).unwrap();
+        check_login_shell(link.to_str().unwrap(), &shells).unwrap();
+        // A link named zsh that resolves to something else is not zsh.
+        let disguised = dir.join("sub");
+        std::fs::create_dir_all(&disguised).unwrap();
+        let disguised = disguised.join("zsh");
+        std::os::unix::fs::symlink("/bin/sh", &disguised).unwrap();
+        assert!(check_login_shell(disguised.to_str().unwrap(), &shells).unwrap_err().contains("not zsh or bash"));
+        // A listed path is accepted; an unlisted real shell is not.
+        check_login_shell("/bin/zsh", &shells).unwrap();
+        std::fs::write(&shells, "/bin/zsh\n").unwrap();
+        assert!(check_login_shell("/bin/bash", &shells).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

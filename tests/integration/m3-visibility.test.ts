@@ -37,7 +37,7 @@ test("screenshot-style miss returns scoped NO_MANAGED_TERMINAL and optional clai
   assert.equal(inspect.ok, false);
   assert.equal(inspect.code, ReasonCode.NO_MANAGED_TERMINAL);
   assert.match(inspect.message, /TermBridge/);
-  assert.doesNotMatch(inspect.message, /^没有终端$/);
+  assert.doesNotMatch(inspect.message, /[\u4e00-\u9fff]/, "user-facing text must be English");
   assert.ok(inspect.recoveries?.some((item) => item.tool === "terminal_create"));
   assert.ok(inspect.recoveries?.some((item) => item.tool === "terminal_claim_prepare"));
   assert.ok(inspect.recoveries?.some((item) => item.tool === "exec"));

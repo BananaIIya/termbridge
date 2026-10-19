@@ -32,14 +32,27 @@ let configWarnings: string[] = [];
 export function configLoadError(): string | null { return configError; }
 export function configClampWarnings(): string[] { return [...configWarnings]; }
 
-function parseConfig(raw: unknown): TermBridgeConfig {
+/**
+ * Strict about what it understands, lenient about what it does not, exactly
+ * like the daemon (native/daemon/src/config.rs): an unknown section or key,
+ * say one a newer CLI wrote, is ignored with a warning. Invalid JSON, a wrong
+ * type or an invalid value stays fatal.
+ */
+function parseConfig(raw: unknown, warnings: string[] = []): TermBridgeConfig {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("config must be an object");
   const value = structuredClone(DEFAULT_CONFIG);
   for (const [section, fields] of Object.entries(raw)) {
-    if (!Object.hasOwn(DEFAULT_CONFIG, section) || !fields || typeof fields !== "object" || Array.isArray(fields)) throw new Error(`Invalid config section: ${section}`);
+    if (!Object.hasOwn(DEFAULT_CONFIG, section)) {
+      warnings.push(`Unknown config section ${section} was ignored`);
+      continue;
+    }
+    if (!fields || typeof fields !== "object" || Array.isArray(fields)) throw new Error(`Invalid config section: ${section}`);
     const defaults = DEFAULT_CONFIG[section as keyof TermBridgeConfig] as Record<string, unknown>;
     for (const [key, field] of Object.entries(fields)) {
-      if (!Object.hasOwn(defaults, key)) throw new Error(`Unknown config field: ${section}.${key}`);
+      if (!Object.hasOwn(defaults, key)) {
+        warnings.push(`Unknown config field ${section}.${key} was ignored`);
+        continue;
+      }
       const expected = defaults[key];
       if (Array.isArray(expected)) {
         if (!Array.isArray(field) || field.some(item => typeof item !== "string" || !item.trim() || item.includes("\0"))) throw new Error(`Invalid config array: ${section}.${key}`);
@@ -77,13 +90,14 @@ export function loadConfig(): TermBridgeConfig {
   }
   cacheMiss("config");
   let value: TermBridgeConfig;
+  const warnings: string[] = [];
   if (!fs.existsSync(file)) {
     value = structuredClone(DEFAULT_CONFIG);
   } else {
     try {
-      value = parseConfig(JSON.parse(fs.readFileSync(file, "utf8")));
+      value = parseConfig(JSON.parse(fs.readFileSync(file, "utf8")), warnings);
     } catch (error) {
-      configError = `Invalid TermBridge configuration: ${error instanceof Error ? error.message : "cannot read config"}`;
+      configError = `Invalid TermBridge configuration in ${file}: ${error instanceof Error ? error.message : "cannot read config"}`;
       if (configCache?.file === file) {
         configCache = { ...configCache, at: now, mtimeMs };
         return configCache.value;
@@ -92,7 +106,6 @@ export function loadConfig(): TermBridgeConfig {
     }
   }
   configError = null;
-  const warnings: string[] = [];
   if (!fs.existsSync(file)) warnings.push("config.json is missing; using defaults");
   const configuredMax = Number(value.terminal.max_total);
   if (!Number.isInteger(configuredMax) || configuredMax <= 0) {

@@ -76,6 +76,10 @@ fn executable(path: &Path) -> bool {
 /// The worker binary: TERMBRIDGE_WORKER_BIN when set, otherwise
 /// `termbridge-worker` next to this daemon. There is no other implementation.
 pub fn worker_program() -> Result<PathBuf, String> {
+    #[cfg(test)]
+    if let Some(bin) = TEST_WORKER_PROGRAM.with(|p| p.borrow().clone()) {
+        return Ok(bin);
+    }
     if let Some(bin) = std::env::var("TERMBRIDGE_WORKER_BIN").ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) {
         let resolved = termbridge_common::paths::resolve(Path::new(&bin));
         if !executable(&resolved) {
@@ -89,6 +93,13 @@ pub fn worker_program() -> Result<PathBuf, String> {
         Some(path) => Err(format!("worker binary missing: {} is not executable; reinstall with `termbridge install` or set TERMBRIDGE_WORKER_BIN", path.display())),
         None => Err("worker binary missing: cannot resolve this daemon's own path; set TERMBRIDGE_WORKER_BIN".to_string()),
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A stand-in worker for this test thread only; the environment is shared
+    /// by every test in the process.
+    pub static TEST_WORKER_PROGRAM: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
 }
 
 pub struct Spawned {

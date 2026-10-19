@@ -267,8 +267,17 @@ impl Daemon {
         self.live.borrow().keys().cloned().collect()
     }
 
+    /// For reporting only (doctor, health): the last good or default values.
     pub fn config(&self) -> crate::config::Config {
         crate::config::load_or_default()
+    }
+
+    /// For anything that starts or recreates a terminal: fails closed when
+    /// config.json exists but cannot be parsed and no earlier version of it
+    /// parsed in this daemon. The defaults would allow every project root and
+    /// reset allowed_shells, so they are never a stand-in for a broken file.
+    pub fn config_checked(&self) -> Result<crate::config::Config, Value> {
+        crate::config::load().map_err(|error| config_refusal(&error))
     }
 
     /// registry.audit with the deferred flush timer the TypeScript registry keeps.
@@ -302,6 +311,70 @@ impl Daemon {
     }
 }
 
+/// The reply for a request refused because config.json is unusable.
+pub fn config_refusal(error: &str) -> Value {
+    let path = crate::layout::config_path().display().to_string();
+    crate::results::fail_full(
+        crate::results::code::CONFIG_INVALID,
+        &format!("{error}. TermBridge will not create, recreate or claim terminals, or start task groups, until {path} parses again; existing terminals can still be listed, inspected, read, stopped and deleted. Fix the file, or delete it to return to the defaults."),
+        obj! { "config_path" => path, "config_error" => error },
+        Some(serde_json::json!([{ "action": "fix_config", "tool": "terminal_doctor", "history_recoverable": false }])),
+        None,
+    )
+}
+
+thread_local! {
+    static AUDIT_KEY: std::cell::OnceCell<Vec<u8>> = const { std::cell::OnceCell::new() };
+}
+
+/// The per-install secret that keys audit digests: random, created once,
+/// 0600 in the state directory. If it cannot be read or created, a key for
+/// this process only is used, so digests still never become plain hashes.
+fn audit_key() -> Vec<u8> {
+    AUDIT_KEY.with(|key| {
+        key.get_or_init(|| match termbridge_common::paths::read_or_create_token(&crate::layout::audit_key_path()) {
+            Ok(secret) if secret.len() >= 32 => secret.into_bytes(),
+            _ => termbridge_common::paths::random_hex(32).into_bytes(),
+        })
+        .clone()
+    })
+}
+
+/// The audit log's fingerprint of an argument (sent text, a claim name).
+/// Keyed, so a low-entropy input such as a password or an OTP typed into a
+/// terminal cannot be recovered by hashing guesses; equal inputs still match.
 pub fn digest(text: &str) -> String {
-    crate::util::sha256_16(text)
+    crate::util::hmac_16(&audit_key(), text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hmac_matches_rfc_4231() {
+        // Test case 2.
+        let mac = crate::util::hmac_sha256(b"Jefe", b"what do ya want for nothing?");
+        let hex: String = mac.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(hex, "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843");
+        // Test case 6: a key longer than the block is hashed first.
+        let mac = crate::util::hmac_sha256(&[0xaa; 131], b"Test Using Larger Than Block-Size Key - Hash Key First");
+        let hex: String = mac.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(hex, "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54");
+    }
+
+    #[test]
+    fn audit_digests_are_keyed_by_a_private_install_secret() {
+        use std::os::unix::fs::PermissionsExt;
+        crate::layout::init_test_home();
+        let otp = "424242";
+        let digest_one = digest(otp);
+        assert_eq!(digest_one.len(), 16);
+        assert_eq!(digest(otp), digest_one, "equal input, equal digest");
+        assert_ne!(digest_one, crate::layout::sha256_hex(otp)[..16], "an unsalted hash is brute-forceable");
+        let key_file = crate::layout::audit_key_path();
+        assert_eq!(std::fs::metadata(&key_file).unwrap().permissions().mode() & 0o777, 0o600);
+        let secret = std::fs::read_to_string(&key_file).unwrap();
+        assert_eq!(digest_one, crate::util::hmac_16(secret.trim().as_bytes(), otp), "the digest is keyed by that file");
+    }
 }

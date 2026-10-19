@@ -106,6 +106,11 @@ pub fn config_path() -> PathBuf {
     state_root().join("config.json")
 }
 
+/// The secret that keys audit digests (sessions' `digest`).
+pub fn audit_key_path() -> PathBuf {
+    state_root().join("state").join("audit.key")
+}
+
 pub fn token_path() -> PathBuf {
     state_root().join("auth.token")
 }

@@ -189,7 +189,9 @@ impl TerminalStateMachine {
             let from = self.status(id);
             let mut full = patch.to_vec();
             full.push(Col::Int("generation", Some(generation as i64)));
-            let applied = self.registry.transition_status(id, &[RUNNING, DETACHED, EXITED, LOST], RUNNING, &full);
+            // A failed write is an error, not "not applied": the caller would
+            // report the terminal as deleted while it was being recreated.
+            let applied = self.registry.try_transition_status(id, &[RUNNING, DETACHED, EXITED, LOST], RUNNING, &full)?;
             if !applied {
                 return Ok(false);
             }

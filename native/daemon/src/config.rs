@@ -121,21 +121,30 @@ fn mtime_ms() -> f64 {
         .unwrap_or(0.0)
 }
 
-fn parse(raw: &Value) -> Result<Config, String> {
+/// Strict about what it understands, lenient about what it does not: a key or
+/// section this daemon does not know (written by a newer CLI, or a typo) is
+/// ignored with a warning, so a forward-compatible config never stops the
+/// daemon. Invalid JSON, a wrong type or an invalid value is fatal, because
+/// guessing there could silently widen allowed_roots or shorten retention.
+fn parse(raw: &Value, warnings: &mut Vec<String>) -> Result<Config, String> {
     let Value::Object(sections) = raw else { return Err("config must be an object".into()) };
     let mut value = Config::default();
     for (section, fields) in sections {
-        let Value::Object(fields) = fields else { return Err(format!("Invalid config section: {section}")) };
         let known: &[&str] = match section.as_str() {
             "daemon" => &["autostart", "start_mode", "ipc"],
             "retention" => &["max_memory_mb_per_terminal", "max_disk_mb_total", "max_age_days"],
             "security" => &["allowed_roots", "allowed_shells"],
             "terminal" => &["default_cols", "default_rows", "max_total", "scrollback_lines", "checkpoint_interval_ms"],
-            _ => return Err(format!("Invalid config section: {section}")),
+            _ => {
+                warnings.push(format!("Unknown config section {section} was ignored"));
+                continue;
+            }
         };
+        let Value::Object(fields) = fields else { return Err(format!("Invalid config section: {section}")) };
         for (key, field) in fields {
             if !known.contains(&key.as_str()) {
-                return Err(format!("Unknown config field: {section}.{key}"));
+                warnings.push(format!("Unknown config field {section}.{key} was ignored"));
+                continue;
             }
             apply_field(&mut value, section, key, field)?;
         }
@@ -192,17 +201,18 @@ pub fn load() -> Result<Config, String> {
     }
     let file = config_path();
     let exists = file.exists();
+    let mut warnings = Vec::new();
     let mut value = if !exists {
         Config::default()
     } else {
         let parsed = fs::read_to_string(&file)
             .map_err(|_| "cannot read config".to_string())
             .and_then(|text| serde_json::from_str::<Value>(&text).map_err(|e| e.to_string()))
-            .and_then(|raw| parse(&raw));
+            .and_then(|raw| parse(&raw, &mut warnings));
         match parsed {
             Ok(value) => value,
             Err(error) => {
-                let message = format!("Invalid TermBridge configuration: {error}");
+                let message = format!("Invalid TermBridge configuration in {}: {error}", file.display());
                 ERROR.with(|e| *e.borrow_mut() = Some(message.clone()));
                 let previous = CACHE.with(|c| {
                     let mut cache = c.borrow_mut();
@@ -218,7 +228,6 @@ pub fn load() -> Result<Config, String> {
     };
     ERROR.with(|e| *e.borrow_mut() = None);
     let defaults = Config::default();
-    let mut warnings = Vec::new();
     if !exists {
         warnings.push("config.json is missing; using defaults".to_string());
     }
@@ -274,7 +283,37 @@ pub fn load() -> Result<Config, String> {
     Ok(value)
 }
 
-/// For error paths that must not fail: the last good or default configuration.
+/// The last good configuration, or the defaults when there is none. Only for
+/// reporting (doctor, health): anything that starts, spawns or sweeps must use
+/// `load()` and stop when it fails, since the defaults allow every project
+/// root and would apply the default retention to existing history.
 pub fn load_or_default() -> Config {
     load().unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parsed(text: &str) -> (Result<Config, String>, Vec<String>) {
+        let mut warnings = Vec::new();
+        let value = serde_json::from_str::<Value>(text).map_err(|e| e.to_string()).and_then(|raw| parse(&raw, &mut warnings));
+        (value, warnings)
+    }
+
+    #[test]
+    fn unknown_keys_and_sections_are_ignored_with_a_warning() {
+        let (value, warnings) = parsed(r#"{"security":{"allowed_roots":["/p"],"future_flag":true},"future":{"x":1}}"#);
+        let value = value.expect("an unknown key must not make the file invalid");
+        assert_eq!(value.security.allowed_roots, ["/p"], "the known keys still apply");
+        assert!(warnings.iter().any(|w| w.contains("security.future_flag")), "{warnings:?}");
+        assert!(warnings.iter().any(|w| w.contains("section future")), "{warnings:?}");
+    }
+
+    #[test]
+    fn wrong_types_and_invalid_values_stay_fatal() {
+        for text in [r#"{"security":{"allowed_roots":"/p"}}"#, r#"{"retention":{"max_age_days":"2"}}"#, r#"{"daemon":{"start_mode":"cron"}}"#, r#"{"security":[]}"#, "[]"] {
+            assert!(parsed(text).0.is_err(), "{text} must be rejected");
+        }
+    }
 }

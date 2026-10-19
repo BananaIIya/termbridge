@@ -259,6 +259,8 @@ impl SequencedOutput {
 
 struct Connection {
     client_id: String,
+    /// Why every request on this connection is refused (a sandboxed peer), if it is.
+    peer_refusal: Option<String>,
     project_root: RefCell<Option<String>>,
     aborted: Cell<bool>,
     inflight: Cell<usize>,
@@ -378,7 +380,12 @@ impl Daemon {
         let writer = ConnWriter::new(write_half, fd);
         self.connections.borrow_mut().push(writer.clone());
         let writer_task = tokio::task::spawn_local(writer.clone().run());
+        let peer_refusal = peer_refusal(fd);
+        if peer_refusal.is_some() {
+            diag::record_throttled("ipc_rejected:sandboxed", 5000, "ipc_rejected", json!({ "stage": "peer_sandboxed" }));
+        }
         let conn = Rc::new(Connection {
+            peer_refusal,
             client_id: format!("cli-{}", termbridge_common::paths::random_uuid()),
             project_root: RefCell::new(None),
             aborted: Cell::new(false),
@@ -467,7 +474,14 @@ impl Daemon {
             None | Some(Value::Null) => Value::Object(Obj::new()),
             Some(value) => value.clone(),
         };
-        let authed = message.get("auth").and_then(Value::as_str).is_some_and(|auth| termbridge_common::paths::tokens_equal(auth, &crate::daemon::auth_token()));
+        if let Some(refusal) = &conn.peer_refusal {
+            self.audit_denied(&conn.client_id, &method, &params, code::AUTH_FAILED);
+            if let Some(id) = &id {
+                conn.writer.write(error_response(id, RPC_AUTH, refusal, Some(code::AUTH_FAILED)));
+            }
+            return;
+        }
+        let authed = authorized(message.get("auth").and_then(Value::as_str), &crate::daemon::auth_token());
         if !authed {
             diag::record_throttled(&format!("ipc_rejected:auth:{method}"), 5000, "ipc_rejected", json!({ "stage": "auth", "method": method }));
             self.audit_denied(&conn.client_id, &method, &params, code::AUTH_FAILED);
@@ -516,9 +530,7 @@ impl Daemon {
             }
             Err((rpc_code, error)) => {
                 if let Some(id) = &id {
-                    let lowered = error.to_lowercase();
-                    let exhausted = ["emfile", "enfile", "enospc", "enomem", "too many open files"].iter().any(|needle| lowered.contains(needle));
-                    conn.writer.write(error_response(id, rpc_code, &error, Some(if exhausted { code::RESOURCE_EXHAUSTED } else { code::INVALID_ARGUMENT })));
+                    conn.writer.write(error_response(id, rpc_code, &error, Some(failure_code(rpc_code, &error))));
                 }
             }
         }
@@ -808,6 +820,68 @@ impl Daemon {
     }
 }
 
+/// An empty token (auth.token unreadable or not created) authorizes nobody,
+/// even a client that sends an empty string.
+fn authorized(auth: Option<&str>, token: &str) -> bool {
+    !token.is_empty() && auth.is_some_and(|auth| termbridge_common::paths::tokens_equal(auth, token))
+}
+
+#[cfg(target_os = "macos")]
+extern "C" {
+    /// libsystem_sandbox (part of libSystem): nonzero when `pid` runs under a
+    /// sandbox profile, for a NULL operation and SANDBOX_FILTER_NONE.
+    fn sandbox_check(pid: libc::pid_t, operation: *const libc::c_char, filter: libc::c_int, ...) -> libc::c_int;
+}
+
+/// The pid at the other end of a connected Unix socket.
+#[cfg(target_os = "macos")]
+fn peer_pid(fd: RawFd) -> Option<libc::pid_t> {
+    let mut pid: libc::pid_t = 0;
+    let mut len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
+    let rc = unsafe { libc::getsockopt(fd, libc::SOL_LOCAL, libc::LOCAL_PEERPID, &mut pid as *mut libc::pid_t as *mut libc::c_void, &mut len) };
+    (rc == 0 && pid > 0).then_some(pid)
+}
+
+#[cfg(target_os = "macos")]
+fn process_sandboxed(pid: libc::pid_t) -> bool {
+    unsafe { sandbox_check(pid, std::ptr::null(), 0) != 0 }
+}
+
+/// Codex runs model-issued commands under a seatbelt sandbox that can still
+/// read auth.token and, with network access, connect to this socket; such a
+/// command would drive terminals without the MCP approval prompts. So a
+/// sandboxed peer is refused whatever token it presents. TermBridge's own MCP
+/// server and CLI run unsandboxed (Codex starts MCP servers outside the
+/// sandbox). A peer whose pid cannot be read is refused too.
+fn peer_refusal(fd: RawFd) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        let Some(pid) = peer_pid(fd) else { return Some("Authentication failed: cannot identify the connecting process".into()) };
+        if process_sandboxed(pid) {
+            return Some("Sandboxed processes can't drive TermBridge: this connection comes from a sandboxed process (such as a command Codex runs in its sandbox). Use the TermBridge MCP tools instead.".into());
+        }
+        None
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = fd;
+        None
+    }
+}
+
+/// The ReasonCode sent with a request that failed inside the daemon. Argument
+/// problems never get here (they are ok:false results), so a fault must not
+/// read as INVALID_ARGUMENT: that sends a model off to rewrite correct
+/// parameters. Running out of files, memory or disk is RESOURCE_EXHAUSTED.
+fn failure_code(rpc_code: i64, error: &str) -> &'static str {
+    if rpc_code == RPC_METHOD_NOT_FOUND {
+        return code::FEATURE_UNAVAILABLE;
+    }
+    let lowered = error.to_lowercase();
+    let exhausted = ["emfile", "enfile", "enospc", "enomem", "too many open files", "no space left", "disk is full"].iter().any(|needle| lowered.contains(needle));
+    if exhausted { code::RESOURCE_EXHAUSTED } else { code::DAEMON_INTERNAL_ERROR }
+}
+
 /// Results a client sees all the time; not worth a record outside verbose mode.
 const ROUTINE_CODES: [&str; 3] = [code::NO_OUTPUT_YET, code::WAIT_TIMEOUT, code::NO_MANAGED_TERMINAL];
 /// Methods that block on purpose (long polls, interactive attach).
@@ -824,5 +898,48 @@ fn record_request(method: &str, ok: bool, result_code: &str, elapsed_ms: u64) {
         diag::record("ipc_request", data);
     } else if slow || (!ok && !ROUTINE_CODES.contains(&result_code)) {
         diag::record_throttled(&format!("ipc_request:{method}:{result_code}:{slow}"), 10_000, "ipc_request", data);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn daemon_faults_are_not_reported_as_bad_arguments() {
+        assert_eq!(failure_code(RPC_INTERNAL, "Processes stopped but the exit state could not be persisted"), code::DAEMON_INTERNAL_ERROR);
+        assert_eq!(failure_code(RPC_INTERNAL, "open: Too many open files (os error 24)"), code::RESOURCE_EXHAUSTED);
+        assert_eq!(failure_code(RPC_INTERNAL, "database or disk is full"), code::RESOURCE_EXHAUSTED);
+        assert_eq!(failure_code(RPC_METHOD_NOT_FOUND, "Method not found: x"), code::FEATURE_UNAVAILABLE);
+    }
+
+    #[test]
+    fn an_empty_token_authorizes_nobody() {
+        assert!(!authorized(Some(""), ""), "an unreadable auth.token must not accept an empty auth");
+        assert!(!authorized(None, ""));
+        assert!(!authorized(Some("x"), "secret"));
+        assert!(authorized(Some("secret"), "secret"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_sandboxed_peer_is_identified_and_refused() {
+        // Our own end of a socket pair: an unsandboxed peer is accepted.
+        let (left, _right) = std::os::unix::net::UnixStream::pair().unwrap();
+        assert_eq!(peer_pid(left.as_raw_fd()), Some(std::process::id() as libc::pid_t));
+        assert_eq!(peer_refusal(left.as_raw_fd()), None);
+        // sandbox-exec applies the profile, then execs the command in place.
+        let mut child = std::process::Command::new("/usr/bin/sandbox-exec").args(["-p", "(version 1)(allow default)", "/bin/sleep", "30"]).spawn().unwrap();
+        let pid = child.id() as libc::pid_t;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut sandboxed = false;
+        while !sandboxed && std::time::Instant::now() < deadline {
+            sandboxed = process_sandboxed(pid);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(sandboxed, "sandbox_check did not report the sandbox-exec child as sandboxed");
+        assert!(!process_sandboxed(std::process::id() as libc::pid_t));
     }
 }
