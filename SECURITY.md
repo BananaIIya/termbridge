@@ -59,8 +59,16 @@ termbridge CLI / termbridge-mcp ──┐
 - **No network listener.** The daemon and every worker listen only on Unix
   domain sockets. The socket directory is per user (`/tmp/termbridge-<uid>` by
   default, so the path fits macOS's 104-byte socket limit). It is created with
-  mode `0700`, and TermBridge refuses to use it if it is a symlink or owned by
-  another user. Sockets are `0600`.
+  mode `0700`. If that directory is a symlink, owned by another user or not
+  private, TermBridge doesn't use it and falls back to a socket directory inside
+  the state directory. Sockets are `0600`.
+- **Sandboxed processes are refused.** The daemon reads each client's process
+  id from the socket and refuses every request from a sandboxed process, such
+  as a command Codex runs inside its sandbox. Such a command can often read
+  `auth.token`, and with network access it could otherwise reach the socket and
+  drive terminals without any MCP approval. The MCP server and the CLI that you
+  or Codex start normally are not sandboxed and are unaffected. An empty or
+  unreadable token authorizes nobody.
 - **Shared-secret token.** On first start TermBridge generates 32 random bytes
   (hex-encoded) and writes them to `auth.token` in the state directory
   (`~/Library/Application Support/TermBridge/` by default), with mode `0600`
@@ -71,8 +79,10 @@ termbridge CLI / termbridge-mcp ──┐
   token too.
 - **Not in process listings.** The token is passed through files, never on a
   command line or in the environment of managed shells. The initial command of a
-  terminal is also kept out of the worker's environment, so it doesn't appear in
-  `ps -E`.
+  terminal (`terminal_create`'s `command`) is kept out of the worker's
+  environment, but the shell receives it in its environment, so `ps -E` on the
+  shell process shows it for as long as that shell runs. Don't put secrets in an
+  initial command.
 - **Claim tokens** (`terminal_claim_prepare`) are separate from `auth.token`.
   Because you paste one into a terminal, it does appear on a command line, so
   it is single-use and expires after 5 minutes. The token alone can't complete
@@ -124,11 +134,27 @@ through `codex app-server`. They are read-only, scoped to the current project,
 and omit hidden reasoning, system/developer instructions and full tool results.
 They do **not** redact credentials you pasted into a chat.
 
+## Known limitations
+
+- Tool results carry terminal output and chat text as ordinary strings, with
+  no separate envelope that marks them as untrusted for the model, and every
+  tool is annotated `openWorldHint: false`. The skill and server instructions
+  are what tell the model to treat that text as data.
+- There is no cap on the number of client connections. Each connection is
+  limited to 32 requests in flight and a bounded reply backlog, but a process
+  running as you could open many connections. That is within the trust
+  boundary above: such a process can already drive TermBridge.
+- `tasks trust` refuses to run inside a TermBridge-managed terminal, but the
+  approval is a file anything running as you can write.
+
 ## Data at rest
 
 The state directory holds terminal output logs, run records (including command
 text and cwd), the event log and a SQLite registry. Output is kept until
-retention limits or `delete` remove it. Back it up, sync it and share it with the
+retention limits or `delete` remove it. Audit records keep a keyed digest
+(HMAC-SHA256 under a per-install secret) of the text sent to a terminal, never
+the text itself, so a short input such as a password typed at a prompt can't be
+recovered by guessing. Back it up, sync it and share it with the
 same care as your shell history. `termbridge uninstall --purge` deletes it.
 
 More detail, including project scoping rules and destructive-operation
