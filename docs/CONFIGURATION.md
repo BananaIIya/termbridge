@@ -38,7 +38,9 @@ defaults apply. Edit it with any text editor; it is plain JSON.
 ```
 
 You can leave out any section or key; missing ones keep their defaults. Unknown
-sections, unknown keys and values of the wrong type are errors, not ignored.
+sections and keys (for example ones a newer version writes) are ignored with a
+warning that `termbridge doctor` shows. Invalid JSON, values of the wrong type
+and out-of-range values make the file invalid.
 
 ### Keys
 
@@ -80,11 +82,14 @@ finding.
 ### An invalid file
 
 If `config.json` cannot be parsed or fails validation, `termbridge doctor`
-reports `Invalid TermBridge configuration: ...` under `configuration`. A daemon
-that already loaded a valid file keeps using that one until the file is fixed;
-one that has not uses the built-in defaults. The CLI and MCP server read the
-same file when they need to start a daemon, and fail with that error until it
-is fixed.
+reports `Invalid TermBridge configuration: ...` under `configuration`, and its
+overall result is not ok. A daemon that already loaded a valid file keeps using
+that one until the file is fixed. A daemon that has not fails closed instead of
+falling back to the defaults, which would drop your `allowed_roots`,
+`allowed_shells` and retention settings: creating terminals, claims and task
+groups fail with `CONFIG_INVALID`, and log cleanup is skipped, while reading,
+stopping and deleting keep working. The CLI and MCP server read the same file
+when they need to start a daemon, and fail with that error until it is fixed.
 
 ## Environment variables
 
