@@ -29,6 +29,10 @@ const RPC_INTERNAL: i64 = -32603;
 const RPC_AUTH: i64 = -32001;
 const HIGH_WATER_MARK: usize = 16 * 1024;
 const MAX_BUFFERED: usize = 1024 * 1024;
+/// Hard ceiling on one connection's unsent replies. One frame may always be
+/// queued onto an empty queue (a reply can be up to MAX_FRAME_BYTES); past
+/// that, a client that does not read its replies is disconnected.
+const MAX_BACKLOG: usize = termbridge_common::protocol::MAX_FRAME_BYTES;
 const MAX_SKIPPED: u32 = 200;
 const MAX_INFLIGHT: usize = 32;
 const CLIENT_SNDBUF: libc::c_int = 256 * 1024;
@@ -48,12 +52,13 @@ pub struct ConnWriter {
     ending: Cell<bool>,
     wake: Notify,
     closed: Notify,
+    progress: Notify,
     drain: RefCell<Vec<DrainCallback>>,
 }
 
 impl ConnWriter {
     fn new(half: OwnedWriteHalf, fd: RawFd) -> Rc<Self> {
-        Rc::new(ConnWriter { half, fd, queue: RefCell::new(VecDeque::new()), front_offset: Cell::new(0), queued: Cell::new(0), destroyed: Cell::new(false), ending: Cell::new(false), wake: Notify::new(), closed: Notify::new(), drain: RefCell::new(Vec::new()) })
+        Rc::new(ConnWriter { half, fd, queue: RefCell::new(VecDeque::new()), front_offset: Cell::new(0), queued: Cell::new(0), destroyed: Cell::new(false), ending: Cell::new(false), wake: Notify::new(), closed: Notify::new(), progress: Notify::new(), drain: RefCell::new(Vec::new()) })
     }
 
     pub fn destroyed(&self) -> bool {
@@ -83,12 +88,32 @@ impl ConnWriter {
             }
         }
         if written < frame.len() {
+            let before = self.queued.get();
             let rest = if written == 0 { frame } else { frame[written..].to_vec() };
-            self.queued.set(self.queued.get() + rest.len());
+            if before > 0 && before + rest.len() > MAX_BACKLOG {
+                // Every reply goes through here (responses, errors, auth
+                // failures, output), so this bounds them all.
+                self.destroy();
+                return false;
+            }
+            self.queued.set(before + rest.len());
             self.queue.borrow_mut().push_back(rest);
             self.wake.notify_one();
         }
         self.queued.get() < HIGH_WATER_MARK
+    }
+
+    /// Wait until no more than `limit` bytes are queued (or the connection is gone).
+    pub async fn below(&self, limit: usize) {
+        loop {
+            let progress = self.progress.notified();
+            tokio::pin!(progress);
+            progress.as_mut().enable();
+            if self.destroyed.get() || self.queued.get() <= limit {
+                return;
+            }
+            progress.await;
+        }
     }
 
     pub fn once_drain(&self, callback: DrainCallback) {
@@ -112,6 +137,7 @@ impl ConnWriter {
         self.queued.set(0);
         self.drain.borrow_mut().clear();
         self.closed.notify_waiters();
+        self.progress.notify_waiters();
         self.wake.notify_one();
     }
 
@@ -142,6 +168,7 @@ impl ConnWriter {
             match result {
                 Ok(n) => {
                     self.queued.set(self.queued.get().saturating_sub(n));
+                    self.progress.notify_waiters();
                     let offset = self.front_offset.get() + n;
                     let finished = self.queue.borrow().front().is_some_and(|f| offset >= f.len());
                     if finished {
@@ -363,6 +390,14 @@ impl Daemon {
         let mut parser = FrameParser::default();
         let mut buf = vec![0u8; 64 * 1024];
         loop {
+            // Backpressure: while this client leaves its replies unread, stop
+            // reading its requests, so it cannot make the daemon queue more.
+            if writer.writable_length() > MAX_BUFFERED {
+                writer.below(MAX_BUFFERED).await;
+                if writer.destroyed() {
+                    break;
+                }
+            }
             let read = tokio::select! {
                 read = reader.read(&mut buf) => read,
                 _ = writer.closed.notified() => break,
@@ -510,6 +545,12 @@ impl Daemon {
             *conn.project_root.borrow_mut() = raw_project.and_then(Value::as_str).map(str::to_string);
         }
         let project = conn.project_root.borrow().clone().unwrap_or_else(|| crate::daemon::startup_cwd().display().to_string());
+        // Scope checks below look up the project's git roots synchronously;
+        // resolve them here, off the event loop, so a hanging git cannot stall
+        // every other connection.
+        if method != "ping" {
+            crate::scope::git_roots(&project).await;
+        }
         let empty = Obj::new();
         let map = params.as_object().unwrap_or(&empty);
         self.dispatch(conn, method, map, &project, is_notification).await.map_err(|error| (RPC_INTERNAL, error))
@@ -533,8 +574,8 @@ impl Daemon {
             "terminal.history_read" => self.history_read(project, p, false).await,
             "terminal.history_search" => self.history_read(project, p, true).await,
             "terminal.diagnostics" => self.diagnostics(project, strict_flag(p.get("bundle"))).await,
-            "tasks.plan" => self.task_plan(project, p),
-            "tasks.start" => self.start_tasks(project, p),
+            "tasks.plan" => self.task_plan(project, p).await,
+            "tasks.start" => self.start_tasks(project, p).await,
             "tasks.status" => self.task_status(project, optional_text(p.get("group_id")).as_deref()),
             "tasks.stop" => self.stop_tasks(project, &text(p.get("group_id"))).await,
             "ping" => {

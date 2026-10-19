@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use regex::Regex;
 use serde_json::Value;
-use termbridge_common::procs::{descendants, process_exists, signal, start_time_ms, Identity};
+use termbridge_common::procs::{descendants, process_exists, session_members, signal, start_time_ms, Identity};
 
 use crate::obj;
 
@@ -42,14 +42,30 @@ pub fn start_time(pid: i64) -> Option<i64> {
 }
 
 /// killProcessTreeIfStartedAsync: only when `pid` is still the process that
-/// started at `started_at`; returns whether it was.
-pub async fn kill_tree_if_started(pid: Option<i64>, started_at: Option<i64>, hangup: bool) -> bool {
-    let Some(pid) = pid else { return false };
+/// started at `started_at`. None when it was not; otherwise the targets that
+/// were still alive after the SIGKILL round. A `hangup` root is a PTY shell:
+/// its whole session goes too, including jobs already reparented away.
+pub async fn kill_tree_if_started(pid: Option<i64>, started_at: Option<i64>, hangup: bool) -> Option<Vec<Identity>> {
+    let pid = pid?;
     if !matches_start_strict(pid, started_at) {
-        return false;
+        return None;
     }
-    kill_tree(Identity { pid: pid as i32, started_at: started_at.map(|time| time as u64) }, hangup).await;
-    true
+    Some(kill_tree(Identity { pid: pid as i32, started_at: started_at.map(|time| time as u64) }, hangup).await)
+}
+
+/// Force-stop a terminal whose worker cannot do it itself: each PTY shell with
+/// its tree and session first, while the (possibly suspended) worker still
+/// pins the shell, then the worker's own tree. Returns whatever survived.
+pub async fn kill_terminal(ptys: &[(Option<i64>, Option<i64>)], workers: &[(Option<i64>, Option<i64>)]) -> Vec<Identity> {
+    let mut survivors = Vec::new();
+    for (pid, started_at) in ptys {
+        survivors.extend(kill_tree_if_started(*pid, *started_at, true).await.unwrap_or_default());
+    }
+    for (pid, started_at) in workers {
+        survivors.extend(kill_tree_if_started(*pid, *started_at, false).await.unwrap_or_default());
+    }
+    survivors.retain(alive);
+    survivors
 }
 
 fn signal_targets(targets: &[Identity], sig: libc::c_int) {
@@ -66,15 +82,54 @@ fn signal_group(pid: i32, sig: libc::c_int) {
     }
 }
 
+/// Still running as the same process. A zombie has no readable start time,
+/// so it no longer counts.
+fn alive(target: &Identity) -> bool {
+    target.still_same()
+}
+
+/// The members of the session `leader` leads, while that session id can still
+/// only be the leader's: the leader is unchanged or gone (an exited or zombie
+/// leader keeps its id reserved for the jobs it left). A pid reused by another
+/// process with a readable start time stops the scan.
+fn session_of(leader: Identity) -> Vec<Identity> {
+    let Some(expected) = leader.started_at else { return Vec::new() };
+    if start_time_ms(leader.pid).is_some_and(|current| current != expected) {
+        return Vec::new();
+    }
+    session_members(leader.pid).into_iter().filter(|member| member.started_at.is_some_and(|at| at >= expected)).collect()
+}
+
+fn merge(targets: &mut Vec<Identity>, found: Vec<Identity>) {
+    for identity in found {
+        if !targets.iter().any(|t| t.pid == identity.pid && t.started_at == identity.started_at) {
+            targets.push(identity);
+        }
+    }
+}
+
 /// SIGHUP (when asked) and SIGTERM to the tree and its group, a grace period
-/// that does not block, then SIGKILL for whatever is left.
-async fn kill_tree(root: Identity, hangup: bool) {
+/// that does not block, then SIGKILL for whatever is left. A `hangup` root
+/// also takes its session, re-enumerated after the grace period so a job
+/// forked while handling SIGTERM is not missed. Returns the survivors.
+async fn kill_tree(root: Identity, hangup: bool) -> Vec<Identity> {
     let pid = root.pid;
     if !root.still_same() {
-        return;
+        return Vec::new();
     }
-    let mut targets = descendants(pid);
-    targets.reverse();
+    let leader = hangup && unsafe { libc::getsid(pid) } == pid;
+    let collect = |targets: &mut Vec<Identity>| {
+        if root.still_same() {
+            let mut tree = descendants(pid);
+            tree.reverse();
+            merge(targets, tree);
+        }
+        if leader {
+            merge(targets, session_of(root));
+        }
+    };
+    let mut targets = Vec::new();
+    collect(&mut targets);
     if hangup && root.still_same() {
         signal(pid, libc::SIGHUP);
         signal_targets(&targets, libc::SIGHUP);
@@ -84,13 +139,35 @@ async fn kill_tree(root: Identity, hangup: bool) {
         signal_group(pid, libc::SIGTERM);
     }
     let deadline = Instant::now() + Duration::from_millis(1500);
-    while Instant::now() < deadline && (process_exists(pid) || targets.iter().any(|t| process_exists(t.pid))) {
+    while Instant::now() < deadline && (alive(&root) || targets.iter().any(alive)) {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
+    collect(&mut targets);
     signal_targets(&targets, libc::SIGKILL);
     if root.still_same() {
         signal_group(pid, libc::SIGKILL);
     }
+    // Anything forked between the last scan and its SIGKILL is still in the
+    // session; a few short rounds catch it.
+    let mut rounds = 0;
+    loop {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let before = targets.len();
+        if leader {
+            merge(&mut targets, session_of(root));
+        }
+        let fresh: Vec<Identity> = targets[before..].to_vec();
+        signal_targets(&fresh, libc::SIGKILL);
+        rounds += 1;
+        if (fresh.is_empty() && !targets.iter().any(alive)) || rounds >= 40 {
+            break;
+        }
+    }
+    let mut survivors: Vec<Identity> = targets.into_iter().filter(alive).collect();
+    if alive(&root) {
+        survivors.push(root);
+    }
+    survivors
 }
 
 thread_local! {

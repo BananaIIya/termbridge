@@ -41,6 +41,9 @@ pub type Shared = Rc<RefCell<Worker>>;
 pub const SEQ_NOTE_MS: u64 = 25;
 const NOTIFY_HIGH_WATER: usize = 64 * 1024;
 const NOTIFY_MAX_BUFFERED: usize = 1024 * 1024;
+/// Unsent bytes one peer may hold: a single frame onto an empty queue always
+/// fits; beyond that a peer that does not read its replies is disconnected.
+const MAX_REPLY_BACKLOG: usize = termbridge_common::protocol::MAX_FRAME_BYTES;
 const NOTIFY_MAX_SKIPPED: usize = 200;
 const HANDOFF_WINDOW_MS: u64 = 500;
 const HANDOFF_POLL_MS: u64 = 25;
@@ -289,7 +292,12 @@ pub struct Client {
 
 impl Client {
     fn send(&self, frame: Vec<u8>) {
-        self.queued.set(self.queued.get() + frame.len());
+        let before = self.queued.get();
+        if before > 0 && before + frame.len() > MAX_REPLY_BACKLOG {
+            self.shut();
+            return;
+        }
+        self.queued.set(before + frame.len());
         if self.tx.send(frame).is_err() {
             self.queued.set(0);
         }

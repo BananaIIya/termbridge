@@ -527,9 +527,7 @@ export function runInstall(): Record<string, string> {
   // Worker runtime files stay out of Time Machine; registry and tblogs do not.
   // Spotlight still skips the log tree. runUninstall puts both settings back.
   const excluded = excludeVolatileStateFromBackups();
-  const loaded = loadConfig();
-  const allowedShellsRepaired = repairUnusableAllowedShells(loaded);
-  saveConfig(loaded);
+  const { config: loaded, allowedShellsRepaired } = persistInstallConfig();
   const binDir = writeBinWrappers();
   const config = userIntegrations ? writeCodexConfig() : "";
   const grokConfig = userIntegrations ? writeGrokConfig() : "";
@@ -563,13 +561,24 @@ function captureAutostartRollback(): () => void {
   return process.platform === "darwin" ? launchAgentRollback() : () => {};
 }
 
-/** Reset `allowed_shells` only when the persisted list has no name that is
- *  valid on this platform. A still-usable (even if narrower) allowlist is left
- *  alone: this is a security policy, not a version-upgrade merge. */
+/** The configuration step of an install: the persisted config, repaired only
+ *  where it is unusable on this platform, written back. */
+export function persistInstallConfig(): { config: TermBridgeConfig; allowedShellsRepaired: boolean } {
+  const config = loadConfig();
+  const allowedShellsRepaired = repairUnusableAllowedShells(config);
+  saveConfig(config);
+  return { config, allowedShellsRepaired };
+}
+
+/** Reset `allowed_shells` only when the persisted list names shells, none of
+ *  them valid on this platform (a config carried over from another OS). A
+ *  still-usable (even if narrower) allowlist is left alone, and so is an
+ *  explicit empty list: the runtime treats `[]` as "refuse every shell", so it
+ *  is a security policy, not a broken config. */
 export function repairUnusableAllowedShells(config: TermBridgeConfig): boolean {
   const platformShells = DEFAULT_CONFIG.security.allowed_shells;
   const stored = config.security.allowed_shells;
-  if (Array.isArray(stored) && stored.some((shell) => platformShells.includes(shell))) {
+  if (Array.isArray(stored) && (stored.length === 0 || stored.some((shell) => platformShells.includes(shell)))) {
     return false;
   }
   config.security.allowed_shells = [...platformShells];

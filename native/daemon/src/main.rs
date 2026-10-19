@@ -314,10 +314,13 @@ async fn run() -> Result<(), String> {
     sweeper.abort();
     daemon.disposing.set(true);
     daemon.flush_seq_updates();
-    if kill_workers {
-        daemon.kill_all_workers().await;
-    } else {
-        daemon.disconnect_all();
+    // In-flight creates never reached their caller; nothing they started may
+    // outlive this daemon, whichever way it shuts down.
+    let unconfirmed_spawns = daemon.cancel_spawns().await;
+    let unconfirmed = if kill_workers { daemon.kill_all_workers().await } else { daemon.disconnect_all(); Vec::new() };
+    if unconfirmed_spawns > 0 || !unconfirmed.is_empty() {
+        log(&format!("shutdown could not confirm exit: {unconfirmed_spawns} spawned process(es), terminals {unconfirmed:?}"));
+        diag::record("daemon_shutdown", json!({ "unconfirmed_spawns": unconfirmed_spawns, "unconfirmed_terminals": unconfirmed }));
     }
     daemon.close_ipc();
     let _ = std::fs::remove_file(&pipe);

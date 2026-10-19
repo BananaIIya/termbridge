@@ -318,15 +318,58 @@ pub fn trust_for_test(project: &str) {
     std::fs::write(&file, store.to_string()).unwrap();
 }
 
+const PLAN_FILE_LIMIT: u64 = 1024 * 1024;
+/// A plan read that has not finished by then (a stuck filesystem) is abandoned.
+const PLAN_READ_DEADLINE: Duration = Duration::from_millis(3000);
+
+/// Read `.termbridge.json` without ever blocking on it: opened non-blocking so
+/// a FIFO or device cannot hang the open, only a regular file is read, and
+/// never more than the limit even if it grows while being read.
+fn read_plan_file(file: &Path) -> Result<String, String> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    // stat first: its errors are the ones loadTaskPlan always reported.
+    let meta = std::fs::metadata(file).map_err(|e| node_fs_error(&e, "stat", file))?;
+    if meta.is_file() && meta.len() > PLAN_FILE_LIMIT {
+        return Err(".termbridge.json exceeds 1 MiB".into());
+    }
+    let handle = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(file)
+        .map_err(|e| node_fs_error(&e, "open", file))?;
+    let meta = handle.metadata().map_err(|e| node_fs_error(&e, "stat", file))?;
+    if !meta.is_file() {
+        return Err(".termbridge.json is not a regular file".into());
+    }
+    if meta.len() > PLAN_FILE_LIMIT {
+        return Err(".termbridge.json exceeds 1 MiB".into());
+    }
+    let mut bytes = Vec::new();
+    handle.take(PLAN_FILE_LIMIT + 1).read_to_end(&mut bytes).map_err(|e| node_fs_error(&e, "read", file))?;
+    if bytes.len() as u64 > PLAN_FILE_LIMIT {
+        return Err(".termbridge.json exceeds 1 MiB".into());
+    }
+    String::from_utf8(bytes).map_err(|_| "SyntaxError: .termbridge.json is not valid UTF-8".to_string())
+}
+
+/// `load_task_plan` on a blocking thread, so a slow project filesystem cannot
+/// stall the daemon's event loop.
+pub async fn load_task_plan_async(project: &str, group: Option<String>, tasks: Option<Vec<String>>) -> Result<TaskPlan, String> {
+    let project = project.to_string();
+    let job = tokio::task::spawn_blocking(move || load_task_plan(&project, group.as_deref(), tasks.as_deref()));
+    match tokio::time::timeout(PLAN_READ_DEADLINE, job).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(error)) => Err(error.to_string()),
+        Err(_) => Err(".termbridge.json could not be read in time".into()),
+    }
+}
+
 /// loadTaskPlan.
 pub fn load_task_plan(project: &str, group: Option<&str>, tasks: Option<&[String]>) -> Result<TaskPlan, String> {
     let root = std::fs::canonicalize(project).map_err(|e| node_fs_error(&e, "realpath", Path::new(project)))?;
     let file = root.join(".termbridge.json");
-    let meta = std::fs::metadata(&file).map_err(|e| node_fs_error(&e, "stat", &file))?;
-    if meta.len() > 1024 * 1024 {
-        return Err(".termbridge.json exceeds 1 MiB".into());
-    }
-    let raw = std::fs::read_to_string(&file).map_err(|e| node_fs_error(&e, "open", &file))?;
+    let raw = read_plan_file(&file)?;
     let config: Value = serde_json::from_str(&raw).map_err(|e| format!("SyntaxError: {e}"))?;
     let config = config.as_object().ok_or_else(|| issue("(root)", "Invalid input: expected object"))?;
     check_keys(config, &["version", "tasks", "groups"], "(root)")?;

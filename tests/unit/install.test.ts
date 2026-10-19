@@ -12,6 +12,7 @@ import {
   installLibexec,
   installLogonTask,
   localMarketplace,
+  persistInstallConfig,
   pluginManifest,
   portableMcpConfig,
   repairUnusableAllowedShells,
@@ -158,10 +159,12 @@ test("allowed_shells repair resets only an unusable allowlist", () => {
   assert.equal(repairUnusableAllowedShells(broken), true);
   assert.deepEqual(broken.security.allowed_shells, platform);
 
+  // An explicit empty list is the deny-all policy the daemon enforces; a
+  // reinstall must not quietly turn shells back on.
   const empty = structuredClone(DEFAULT_CONFIG);
   empty.security.allowed_shells = [];
-  assert.equal(repairUnusableAllowedShells(empty), true);
-  assert.deepEqual(empty.security.allowed_shells, platform);
+  assert.equal(repairUnusableAllowedShells(empty), false);
+  assert.deepEqual(empty.security.allowed_shells, []);
 
   const subset = structuredClone(DEFAULT_CONFIG);
   subset.security.allowed_shells = [platform[0]!];
@@ -171,6 +174,27 @@ test("allowed_shells repair resets only an unusable allowlist", () => {
   const already = structuredClone(DEFAULT_CONFIG);
   assert.equal(repairUnusableAllowedShells(already), false);
   assert.deepEqual(already.security.allowed_shells, platform);
+});
+
+test("reinstalling keeps an explicit deny-all shell policy and fills a missing one", () => {
+  const previous = process.env.TERMBRIDGE_HOME;
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "tb-install-shells-"));
+  process.env.TERMBRIDGE_HOME = home;
+  const file = path.join(home, "config.json");
+  const persisted = () => JSON.parse(fs.readFileSync(file, "utf8")).security.allowed_shells;
+  try {
+    fs.writeFileSync(file, JSON.stringify({ security: { allowed_shells: [] } }));
+    assert.equal(persistInstallConfig().allowedShellsRepaired, false);
+    assert.deepEqual(persisted(), []);
+
+    fs.writeFileSync(file, JSON.stringify({ retention: { max_disk_mb_total: 100 } }));
+    fs.utimesSync(file, new Date(), new Date(Date.now() + 5000));
+    persistInstallConfig();
+    assert.deepEqual(persisted(), DEFAULT_CONFIG.security.allowed_shells);
+  } finally {
+    if (previous === undefined) delete process.env.TERMBRIDGE_HOME; else process.env.TERMBRIDGE_HOME = previous;
+    fs.rmSync(home, { recursive: true, force: true });
+  }
 });
 
 function repoRootFromTest(): string {

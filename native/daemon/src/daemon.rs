@@ -176,6 +176,8 @@ pub struct Daemon {
     pub reconnect_in_flight: RefCell<HashMap<String, Rc<Flight<bool>>>>,
     pub reconnect_stats: RefCell<HashMap<String, ConnectionStats>>,
     pub spawning: RefCell<HashSet<String>>,
+    /// Worker processes spawned but not yet handshaken: id -> (pid, start time).
+    pub spawned: RefCell<HashMap<String, (i64, Option<i64>)>>,
     pub subscribe_in_flight: RefCell<HashSet<String>>,
     pub beating: Cell<bool>,
     pub disposing: Cell<bool>,
@@ -218,6 +220,7 @@ impl Daemon {
             reconnect_in_flight: RefCell::new(HashMap::new()),
             reconnect_stats: RefCell::new(HashMap::new()),
             spawning: RefCell::new(HashSet::new()),
+            spawned: RefCell::new(HashMap::new()),
             subscribe_in_flight: RefCell::new(HashSet::new()),
             beating: Cell::new(false),
             disposing: Cell::new(false),

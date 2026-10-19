@@ -199,13 +199,20 @@ impl TerminalStateMachine {
         })
     }
 
-    pub fn mark_deleted(&self, id: &str) -> bool {
+    /// DELETED and, unless logs are kept, the erasure of its commands, as one
+    /// transaction. An error means neither happened.
+    pub fn mark_deleted(&self, id: &str, erase_commands: bool) -> rusqlite::Result<bool> {
         let from = self.status(id);
-        let applied = self.registry.transition_status(id, &[RUNNING, DETACHED, EXITED, LOST], DELETED, &[Col::Int("pid", None)]);
+        let applied = self.registry.transaction(|| {
+            if erase_commands {
+                self.registry.erase_terminal_commands(id)?;
+            }
+            self.registry.try_transition_status(id, &[RUNNING, DETACHED, EXITED, LOST], DELETED, &[Col::Int("pid", None)])
+        })?;
         if applied {
             self.record(id, from, DELETED, "deleted");
         }
-        applied
+        Ok(applied)
     }
 
     pub fn recent_transitions(&self, limit: usize) -> Vec<Value> {

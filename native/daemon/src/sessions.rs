@@ -874,11 +874,17 @@ impl Daemon {
             return Ok(fail(code::GENERATION_MISMATCH, "Delete targeted an old generation"));
         }
         let shutdown = self.shutdown_worker(id, Some(generation)).await?;
-        if !keep_logs {
-            self.registry.erase_terminal_commands(id).map_err(|error| error.to_string())?;
+        // Record the deletion before removing anything: files are only
+        // removed once the registry says DELETED, never the other way round.
+        match self.states.mark_deleted(id, !keep_logs) {
+            Ok(true) => {}
+            Ok(false) => return Ok(fail(code::NOT_FOUND, "Unknown terminal")),
+            Err(error) => {
+                termbridge_common::diag::record("terminal_delete", json!({ "id": id, "generation": generation, "outcome": "state_write_failed", "error": error.to_string() }));
+                return Ok(fail(code::RESOURCE_EXHAUSTED, "Delete could not be recorded; the terminal record, commands and logs were kept"));
+            }
         }
         self.forget_terminal_state(id);
-        self.states.mark_deleted(id);
         let mut logs_retained = keep_logs;
         if !keep_logs {
             logs_retained = !disk::remove_terminal_files(id, row.generation);
@@ -1307,7 +1313,7 @@ impl Daemon {
         let existing = self.registry.find_by_name(&project.key, &input.name);
         let git = match &existing {
             Some(existing) if existing.project_root_key == project.key => crate::scope::GitRoots { worktree_root: existing.worktree_root.clone(), git_common_dir: existing.git_common_dir.clone() },
-            _ => detect_git_roots(&cwd.display),
+            _ => crate::scope::git_roots(&cwd.display).await,
         };
         if let Some(existing) = existing.as_ref().filter(|e| e.status == RUNNING || e.status == DETACHED) {
             if !self.has_live(&existing.id) {
@@ -1383,7 +1389,7 @@ impl Daemon {
         };
         if self.states.mark_created(&row, input.command.as_deref()).is_err() {
             let _ = self.shutdown_worker(&id, None).await;
-            crate::procs::kill_tree_if_started(Some(meta.pid as i64), meta.started_at.map(|s| s as i64), false).await;
+            crate::procs::kill_terminal(&[(meta.pty_pid.map(|p| p as i64), meta.pty_started_at.map(|s| s as i64))], &[(Some(meta.pid as i64), meta.started_at.map(|s| s as i64))]).await;
             if let Some(again) = self.registry.find_by_name(&project.key, &input.name) {
                 if !self.has_live(&again.id) {
                     self.reconnect(&again).await;
@@ -1430,12 +1436,12 @@ impl Daemon {
         let applied = match self.states.mark_respawned(&existing.id, generation, &patch, input.command.as_deref()) {
             Ok(applied) => applied,
             Err(error) => {
-                crate::procs::kill_tree_if_started(Some(meta.pid as i64), meta.started_at.map(|s| s as i64), false).await;
+                crate::procs::kill_terminal(&[(meta.pty_pid.map(|p| p as i64), meta.pty_started_at.map(|s| s as i64))], &[(Some(meta.pid as i64), meta.started_at.map(|s| s as i64))]).await;
                 return Err(error.to_string());
             }
         };
         if !applied {
-            crate::procs::kill_tree_if_started(Some(meta.pid as i64), meta.started_at.map(|s| s as i64), false).await;
+            crate::procs::kill_terminal(&[(meta.pty_pid.map(|p| p as i64), meta.pty_started_at.map(|s| s as i64))], &[(Some(meta.pid as i64), meta.started_at.map(|s| s as i64))]).await;
             return Ok(fail(code::NOT_FOUND, "Terminal was deleted while it was being recreated"));
         }
         let row = self.registry.get(&existing.id).ok_or("terminal row vanished")?;

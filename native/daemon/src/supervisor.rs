@@ -129,6 +129,11 @@ impl Daemon {
 
     /// Spawn and handshake. Err propagates a spawn that could not happen at all.
     pub async fn start_worker(self: &Rc<Self>, input: SpawnInput) -> Result<StartOutcome, String> {
+        // The shutdown barrier: once disposing is set, nothing new starts, and
+        // everything that did start is in `spawned` for `cancel_spawns`.
+        if self.disposing.get() {
+            return Err("Daemon is shutting down".into());
+        }
         self.spawning.borrow_mut().insert(input.id.clone());
         let config = self.config();
         let started_at = std::time::Instant::now();
@@ -141,6 +146,9 @@ impl Daemon {
                     return Err(error);
                 }
             };
+            if let Some(pid) = spawned.pid.map(i64::from) {
+                self.spawned.borrow_mut().insert(input.id.clone(), (pid, procs::start_time(pid)));
+            }
             match spawn::wait_for_worker(&input.id, 20_000, input.generation, &spawned).await {
                 Ok(meta) => {
                     diag::record("worker_spawn", json!({ "id": input.id, "generation": input.generation, "outcome": "started", "ms": started_at.elapsed().as_millis() as u64 }));
@@ -158,7 +166,27 @@ impl Daemon {
         }
         .await;
         self.spawning.borrow_mut().remove(&input.id);
+        self.spawned.borrow_mut().remove(&input.id);
         outcome
+    }
+
+    /// Shutdown: kill every worker still between spawn and handshake. Its
+    /// create already failed for the caller, so nothing may run afterwards.
+    pub async fn cancel_spawns(self: &Rc<Self>) -> usize {
+        let pending: Vec<(String, (i64, Option<i64>))> = self.spawned.borrow().iter().map(|(id, v)| (id.clone(), *v)).collect();
+        let mut survivors = 0;
+        for (id, (pid, started_at)) in pending {
+            let meta = disk::read_worker_meta(&id).filter(|meta| meta.pid as i64 == pid);
+            let pty = meta.as_ref().map(|m| (m.pty_pid.map(|p| p as i64), m.pty_started_at.map(|s| s as i64))).unwrap_or((None, None));
+            let left = procs::kill_terminal(&[pty], &[(Some(pid), started_at)]).await;
+            survivors += left.len();
+            if meta.is_some() {
+                disk::remove_worker_meta(&id);
+            }
+            disk::discard_worker_boot(&id);
+            diag::record("worker_spawn", json!({ "id": id, "outcome": "cancelled_by_shutdown", "left_running": left.len() }));
+        }
+        survivors
     }
 
     /// Pid and start time: a pid reused by another process does not count.
@@ -425,13 +453,16 @@ impl Daemon {
         let row = self.registry.get(id);
         let meta = disk::read_worker_meta(id);
         self.forget_live(id);
+        let mut ptys = Vec::new();
+        let mut workers = Vec::new();
         if let Some(row) = &row {
-            kill_tree_if_started(row.pid, row.pid_started_at, true).await;
+            ptys.push((row.pid, row.pid_started_at));
         }
         if let Some(meta) = &meta {
-            kill_tree_if_started(Some(meta.pid as i64), meta.started_at.map(|s| s as i64), false).await;
-            kill_tree_if_started(meta.pty_pid.map(|p| p as i64), meta.pty_started_at.map(|s| s as i64), true).await;
+            ptys.push((meta.pty_pid.map(|p| p as i64), meta.pty_started_at.map(|s| s as i64)));
+            workers.push((Some(meta.pid as i64), meta.started_at.map(|s| s as i64)));
         }
+        procs::kill_terminal(&ptys, &workers).await;
         disk::remove_worker_meta(id);
         let Some(row) = row else { return };
         if !lost || row.status == state::EXITED || row.status == state::DELETED {
@@ -507,14 +538,17 @@ impl Daemon {
         ];
         let any_owned = || targets.iter().any(|(p, t, _)| still_owned(*p, *t));
         let forced = any_owned();
-        for (pid, identity, hangup) in targets {
-            kill_tree_if_started(pid, identity, hangup).await;
-        }
+        // PTY shells (and their sessions) before workers: a suspended worker
+        // still pins its shell's session, so reparented jobs can be found.
+        let ptys: Vec<_> = targets.iter().filter(|(_, _, pty)| *pty).map(|(p, t, _)| (*p, *t)).collect();
+        let workers: Vec<_> = targets.iter().filter(|(_, _, pty)| !*pty).map(|(p, t, _)| (*p, *t)).collect();
+        let mut survivors = procs::kill_terminal(&ptys, &workers).await;
         let deadline = std::time::Instant::now() + Duration::from_millis(1500);
-        while std::time::Instant::now() < deadline && any_owned() {
+        while std::time::Instant::now() < deadline && (any_owned() || !survivors.is_empty()) {
             tokio::time::sleep(Duration::from_millis(10)).await;
+            survivors.retain(|s| s.still_same());
         }
-        if any_owned() {
+        if any_owned() || !survivors.is_empty() {
             return Err("Shutdown could not confirm process exit; terminal metadata and logs were preserved".into());
         }
         let completion = row.as_ref().and_then(|r| disk::read_terminal_exit(id, r.generation));
@@ -573,13 +607,20 @@ impl Daemon {
         }
     }
 
-    pub async fn kill_all_workers(self: &Rc<Self>) {
+    /// Returns the terminals whose processes could not be confirmed gone.
+    pub async fn kill_all_workers(self: &Rc<Self>) -> Vec<String> {
+        let mut failed = Vec::new();
         for id in self.live_ids() {
-            let _ = self.shutdown_worker(&id, None).await;
+            if self.shutdown_worker(&id, None).await.is_err() {
+                failed.push(id);
+            }
         }
         for row in self.registry.list_active() {
-            let _ = self.shutdown_worker(&row.id, None).await;
+            if self.shutdown_worker(&row.id, None).await.is_err() && !failed.contains(&row.id) {
+                failed.push(row.id);
+            }
         }
+        failed
     }
 
     pub async fn read_worker_details(self: &Rc<Self>, id: &str, timeout_ms: u64) -> Option<Value> {
@@ -718,8 +759,7 @@ impl Daemon {
             if known.is_empty() && matches_start(meta.pid as i64, meta.started_at.map(|s| s as i64)) {
                 continue;
             }
-            kill_tree_if_started(Some(meta.pid as i64), meta.started_at.map(|s| s as i64), false).await;
-            kill_tree_if_started(meta.pty_pid.map(|p| p as i64), meta.pty_started_at.map(|s| s as i64), true).await;
+            procs::kill_terminal(&[(meta.pty_pid.map(|p| p as i64), meta.pty_started_at.map(|s| s as i64))], &[(Some(meta.pid as i64), meta.started_at.map(|s| s as i64))]).await;
             disk::remove_worker_meta(&meta.id);
         }
     }

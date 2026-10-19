@@ -408,8 +408,17 @@ impl Registry {
     /// Compare-and-swap status transition. A change of status appends a
     /// `terminal.<status>` activity event with the exit code and reason when set.
     pub fn transition_status(&self, id: &str, from: &[&str], status: &str, patch: &[Col]) -> bool {
+        self.try_transition_status(id, from, status, patch).unwrap_or_else(|error| {
+            termbridge_common::diag::record("registry_write_failed", serde_json::json!({ "id": id, "status": status, "error": error.to_string() }));
+            false
+        })
+    }
+
+    /// `transition_status` that reports a failed write instead of treating it
+    /// as "not applied", for transitions followed by irreversible work.
+    pub fn try_transition_status(&self, id: &str, from: &[&str], status: &str, patch: &[Col]) -> rusqlite::Result<bool> {
         if from.is_empty() {
-            return false;
+            return Ok(false);
         }
         let previous = self.get(id).map(|row| row.status);
         let mut assignments: Vec<String> = patch.iter().map(|c| format!("{} = ?", c.name())).collect();
@@ -419,7 +428,7 @@ impl Registry {
         values.push(SqlValue::Text(id.to_string()));
         values.extend(from.iter().map(|s| SqlValue::Text(s.to_string())));
         let placeholders = vec!["?"; from.len()].join(", ");
-        let changed = self.db.execute(&format!("UPDATE terminals SET {} WHERE id = ? AND status IN ({placeholders})", assignments.join(", ")), params_from_iter(values)).unwrap_or(0);
+        let changed = self.db.execute(&format!("UPDATE terminals SET {} WHERE id = ? AND status IN ({placeholders})", assignments.join(", ")), params_from_iter(values))?;
         let applied = changed > 0;
         if applied && previous.as_deref() != Some(status) {
             let mut data = crate::obj! { "status" => status };
@@ -436,7 +445,7 @@ impl Registry {
             }
             self.activity().terminal_event(id, &format!("terminal.{}", status.to_lowercase()), Value::Object(data), None);
         }
-        applied
+        Ok(applied)
     }
 
     pub fn insert_generation(&self, id: &str, generation: u64, command: Option<&str>) -> rusqlite::Result<()> {
