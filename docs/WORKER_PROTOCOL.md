@@ -1,135 +1,158 @@
-# Daemon ↔ Worker 协议
+[中文](zh-CN/WORKER_PROTOCOL.md)
 
-契约用 TypeScript（zod）写成，实现只有一套：Rust worker（`native/worker`）与 Rust daemon（`native/daemon`）。TypeScript daemon/worker 在 S2 删除（最后版本在 tag `pre-s2`）；schema 留下来是因为它仍是可执行的规格——契约测试拿它校验 Rust 进程在 socket 和磁盘上的每一个字节。
+# Daemon ↔ Worker Protocol
 
-| 角色 | 位置 |
+The contract is written in TypeScript (zod). It has one implementation on each side: the Rust worker (`native/worker`) and the Rust daemon (`native/daemon`). The zod schemas are the executable spec: contract tests use them to check every byte the Rust processes put on the socket and on disk.
+
+| Role | Location |
 |---|---|
-| 事实来源（zod schema） | `packages/worker-protocol/index.ts` |
-| 版本与上限常量 | `packages/protocol/constants.ts`（Rust 由 `build.rs` 生成 `contract.rs`，缺一个就编译失败） |
-| 测试侧 daemon 替身：校验每个回复和通知 | `tests/helpers/worker-client.ts`（`call()` / `notify()` / `onNotification`），`tests/helpers/worker-process.ts` 负责起进程 |
-| Rust 镜像 | `native/worker/src/wire.rs`（方法、通知）；`native/common/src/wire.rs`（`Run` 等落盘结构）、`boot.rs`（boot 文件）、`store.rs`（日志段与 index），worker 和 Rust daemon 共用 |
-| Rust daemon 侧 | `native/daemon/src/worker_client.rs`、`supervisor.rs`、`spawn.rs`（`TERMBRIDGE_WORKER_BIN` 或 daemon 同目录的 `termbridge-worker`，见 [native/daemon/README.md](../native/daemon/README.md)） |
-| 守门测试 | `tests/integration/worker-contract.test.ts`：结果按 **strict** schema 校验，落盘文件用 `tests/helpers/reference/`（原 TS daemon 读取代码的只读副本）读回 |
+| Source of truth (zod schemas) | `packages/worker-protocol/index.ts` |
+| Version and limit constants | `packages/protocol/constants.ts`. `native/common/build.rs` generates `contract.rs` from it, and the build fails if a constant is missing or has no Rust type |
+| Test-side stand-in for the daemon | `tests/helpers/worker-client.ts` (`call()` / `notify()` / `onNotification`) checks params, results and notifications against the schemas; `tests/helpers/worker-process.ts` starts the worker with the same boot file and environment the daemon uses |
+| Rust mirror | `native/worker/src/wire.rs` (methods, notifications); `native/common/src/wire.rs` (`Run` and other shared records), `boot.rs` (boot file), `store.rs` (journal segments and index), shared by the worker and the daemon |
+| Rust daemon side | `native/daemon/src/worker_client.rs`, `supervisor.rs`, `spawn.rs` (the worker binary is `TERMBRIDGE_WORKER_BIN` or `termbridge-worker` next to the daemon; see [native/daemon/README.md](../native/daemon/README.md)) |
+| Gate tests | `tests/integration/worker-contract.test.ts`: results are checked against the **strict** schemas, and on-disk files are read back with the reference readers in `tests/helpers/reference/`. `tests/unit/worker-protocol.test.ts` pins the schemas themselves |
 
-daemon 用宽松（loose）schema，未知字段透传；契约测试用严格（strict）schema，任何没写进 schema 的字段都会让测试失败。
+The daemon is loose: it ignores fields it does not know. The contract test is strict: any field not in the schema fails it.
 
-## 1. 启动：boot 文件
+`tests/helpers/reference/` holds test-only TypeScript readers for the files a worker writes: the journal (`output-store.ts`, also the search oracle), the exit record and screen checkpoint (`disk.ts`), and the ANSI stripper search uses (`ansi-stripper.ts`). They validate against `packages/worker-protocol` and never write, so tests can check disk artifacts without trusting the daemon's own view of them.
 
-daemon 把 `state/workers/boot/<id>.json`（0600，与 meta 文件分目录）写好，再用环境变量 `TERMBRIDGE_WORKER_BOOT` 把路径传给 worker。worker 读完立即删除，被拒绝时也删除，因为文件里有初始命令和额外环境变量。worker 没能读到它时（spawn 抛错、握手失败），daemon 在失败路径上删除；daemon 启动时还会清理超过 5 分钟的残留 boot 文件，以及旧版本留在 `state/workers/` 下的 `*.boot.json`。
+## 1. Startup: the boot file
 
-worker **不从 `TERMBRIDGE_HOME` 推导任何路径，也不读 `config.json`**。状态树布局和配置只归 daemon 管，全部解析好放进 boot 文件：
+The daemon writes `state/workers/boot/<id>.json` (mode 0600, in its own 0700 directory, separate from the meta files) and passes its path to the worker in the `TERMBRIDGE_WORKER_BOOT` environment variable. The worker reads the file and deletes it immediately, even when it rejects it, because the file holds the initial command and extra environment variables. If the worker never gets to read it (the spawn fails, or the handshake fails), the daemon deletes it on the failure path. At startup the daemon also removes boot files older than 5 minutes, both in `state/workers/boot/` and as `<id>.boot.json` directly in `state/workers/`.
 
-| 字段 | 含义 |
+The worker **derives no state path from `TERMBRIDGE_HOME` and does not read `config.json`**. The state-tree layout and the configuration belong to the daemon, which resolves both into the boot file:
+
+| Field | Meaning |
 |---|---|
-| `boot_version` | 当前为 `2`。不一致时 worker 以退出码 2 退出，stderr 写明原因 |
-| `id` / `generation` / `command` / `cwd` / `cols` / `rows` / `keep_awake` / `env` | 终端本身 |
-| `daemon_build_id` | 拉起它的 daemon 构建，用于 `runtime.build_id` |
-| `paths.state_root` | 状态根目录。启动完成后 worker 不会重建它 |
-| `paths.watch_state_root` | 为 true 时，状态根被删除或替换，worker 立即退出（显式设置了 `TERMBRIDGE_HOME` 时为 true，与之前行为一致） |
-| `paths.socket` / `token_file` / `diagnostics_file` / `workers_dir` / `meta_file` / `log_dir` / `exit_file` / `checkpoint_file` / `run_dir` | worker 读写的每一个位置 |
-| `config.*` | 见 §6 |
+| `boot_version` | Currently `2` (`WORKER_BOOT_VERSION`). On a mismatch, or a file that does not parse, the worker exits with code 2 and writes the reason to stderr |
+| `id` / `generation` / `command` / `cwd` / `cols` / `rows` / `keep_awake` / `env` | The terminal itself |
+| `daemon_build_id` | The build of the daemon that spawned the worker, reported as `runtime.build_id` |
+| `paths.state_root` | The state root. Once startup is done, the worker refuses to recreate it |
+| `paths.watch_state_root` | When true, the worker exits as soon as the state root is deleted or replaced. The daemon sets it to true when `TERMBRIDGE_HOME` is set explicitly |
+| `paths.socket` / `token_file` / `diagnostics_file` / `workers_dir` / `meta_file` / `log_dir` / `exit_file` / `checkpoint_file` / `run_dir` | Every location the worker reads or writes |
+| `config.*` | See §6 |
 
-worker 只使用 boot 里给出的路径：启动时把状态根和诊断文件钉在 boot 的值上（`native/worker/src/boot.rs`），此后私有目录防护等仍然参考状态根的辅助函数也与 daemon 一致。
+The worker uses only the paths in the boot file. At startup it pins the state root and the diagnostics file to the boot values (`native/worker/src/main.rs`), so helpers that still refer to the state root, such as the private-directory checks, agree with the daemon.
 
-worker 仍然读取的环境变量：`TERMBRIDGE_WORKER_BOOT`、`TERMBRIDGE_WORKER_ID` / `TERMBRIDGE_GENERATION`（只用于进程识别和测试清理）、`TERMBRIDGE_SHELL` / `TERMBRIDGE_ZDOTDIR`（选择 shell）、`TERMBRIDGE_WORKER_ORPHAN_MS`、`TERMBRIDGE_DIAGNOSTICS=off`，以及测试开关 `TERMBRIDGE_TEST_FAIL_JOURNAL_OPEN`。`TERMBRIDGE_WORKER_BOOT` 不会传给 shell。
+Environment variables the worker reads:
 
-## 2. 传输
-
-- 使用 Unix socket `paths.socket`，socket 文件 0600，目录 0700。帧格式为 4 字节大端长度加 UTF-8 JSON，单帧上限 16 MiB。
-- 消息是 JSON-RPC 2.0，每条都带 `auth`（`auth.token` 的内容，常量时间比较）。替换 token 文件即可轮换密钥。
-- 没有 `id` 的消息是通知。worker 只接受 `send` 和 `unsubscribe` 两种通知，不合规的通知直接丢弃。
-
-| 错误码 | 含义 |
+| Variable | Use |
 |---|---|
-| `-32601` | 未知方法，消息为 `unknown method <name>` |
-| `-32602` | 参数不合规。**不做类型转换**：数字字段传字符串、正整数字段传 0、params 不是对象，都会返回这个错误 |
-| `-32603` | 处理失败。`data.code` 为 `RESOURCE_EXHAUSTED`（EMFILE/ENOSPC/ENOMEM 等）或 `INVALID_ARGUMENT` |
+| `TERMBRIDGE_WORKER_BOOT` | Path of the boot file. Not passed on to the shell |
+| `TERMBRIDGE_WORKER_ID` | Labels a panic in diagnostics. The daemon also sets `TERMBRIDGE_GENERATION`, which the worker does not read |
+| `TERMBRIDGE_SHELL` | Absolute path to zsh or bash; default `/bin/zsh` |
+| `TERMBRIDGE_ZDOTDIR` | zsh config directory for the managed shell. Without it, a host `ZDOTDIR` is kept only when it lies under `TERMBRIDGE_HOME` (the only use the worker makes of `TERMBRIDGE_HOME`) |
+| `TERMBRIDGE_WORKER_ORPHAN_MS` | How long the worker lives with no daemon connected. Default and maximum 24 h, minimum 250 ms |
+| `TERMBRIDGE_DIAGNOSTICS` | `off` disables diagnostics records; `verbose` adds one record per request |
+| `TERMBRIDGE_TEST_FAIL_JOURNAL_OPEN` | Test switch: `1` makes opening a journal segment fail with ENOSPC. Not passed on to the shell |
 
-`send`、`run`、`search` 结果里的 `code` 以及错误的 `data.code` 取自 `WORKER_RESULT_CODES`（`OK`、`INVALID_ARGUMENT`、`TERMINAL_EXITED`、`RUN_BUSY`、`RUN_NOT_READY`、`INPUT_UNCONFIRMED`、`RESOURCE_EXHAUSTED`、`SEARCH_FAILED`）。strict schema 把 worker 限制在这个集合里；daemon 的 loose schema 接受任意字符串，并用 `reasonCodeOr` 把不认识的值归为调用方给定的默认码。
-| `-32001` | 认证失败 |
+See [CONFIGURATION.md](CONFIGURATION.md) for the variables the daemon and CLI read.
 
-## 3. 版本、能力与构建
+## 2. Transport
 
-- `WORKER_PROTOCOL_VERSION = 2`。`ping` 返回 `protocol_version`、`worker_impl`（当前恒为 `rust`）、`worker_build_id`、`capabilities`。
-- `ping` 里没有 `protocol_version` 的 worker 视为版本 1，通常是升级前就在运行的 worker。daemon 仍然接管它，只是不向它推送 `config.update`（它自己读 `config.json`）。
-- 版本超出 daemon 支持的范围（`MIN_WORKER_PROTOCOL_VERSION..WORKER_PROTOCOL_VERSION`）时，接管会以 `WorkerProtocolVersionError` 拒绝；新拉起的 worker 直接判定启动失败，错误里附上 worker 日志。
-- **兼容规则**：只新增可选字段时不升版本；改名、删除字段、改类型或改变方法语义，都必须升版本。
-- 构建标识有两个：
-  - `runtime.build_id`：拉起 worker 的 daemon 的构建（来自 boot 文件）。
-  - `runtime.worker_build_id`：可执行文件自身的构建，`build.rs` 算出的源码哈希，可以用 `termbridge-worker --build-id` 查看。两者不同即 daemon 的 `terminal.diagnostics` 报 `mixed_build`。
-  - 诊断里的 `mixed_builds` 两个都比较，所以只重新编译了 Rust 二进制时，已经在跑的旧 worker 也会被标记出来。
+- A Unix socket at `paths.socket`: the socket file is 0600, its directory 0700 and owned by the current user. Frames are a 4-byte big-endian length followed by UTF-8 JSON, at most 16 MiB per frame (`MAX_FRAME_BYTES`); an oversized frame closes the connection.
+- Messages are JSON-RPC 2.0 (`jsonrpc: "2.0"` is required), and every message carries `auth`: the contents of `auth.token`, compared in constant time. The worker re-reads the token file when it changes, so replacing the file rotates the key.
+- A message without `id` is a notification and gets no reply. The worker acts on `send`, `subscribe` and `unsubscribe` notifications; a notification that fails auth, a malformed `send`, and any other notification are dropped. The daemon sends `send` and `unsubscribe` as notifications.
 
-## 4. 方法
+| Error code | Meaning |
+|---|---|
+| `-32601` | Unknown method. Message `unknown method <name>`, `data.code` `INVALID_ARGUMENT` |
+| `-32602` | Invalid params, `data.code` `INVALID_ARGUMENT`. **No coercion**: a string where a number belongs, 0 where a positive integer belongs, or params that are not an object all return this error. Absent or null params count as `{}`; unknown fields are ignored |
+| `-32603` | Handler failure. `data.code` is `RESOURCE_EXHAUSTED` (EMFILE, ENFILE, ENOSPC, ENOMEM) or `INVALID_ARGUMENT` |
+| `-32001` | Authentication failed (wrong or missing token, or no `jsonrpc: "2.0"`). Message `worker auth failed`, no `data` |
 
-参数和结果的完整定义以 schema 为准，下表只列语义。
+The `code` in `send`, `run` and `search` results, and an error's `data.code`, come from `WORKER_RESULT_CODES` (`OK`, `INVALID_ARGUMENT`, `TERMINAL_EXITED`, `RUN_BUSY`, `RUN_NOT_READY`, `INPUT_UNCONFIRMED`, `RESOURCE_EXHAUSTED`, `SEARCH_FAILED`). The strict schema holds the worker to this set. The daemon accepts any string and maps a value it does not recognize to a default code chosen by the caller (`code::or` in `native/daemon/src/results.rs`, the counterpart of `reasonCodeOr` in `packages/protocol`).
 
-| 方法 | 参数 | 语义 |
+## 3. Versions, capabilities and builds
+
+- `WORKER_PROTOCOL_VERSION = 2`, `MIN_WORKER_PROTOCOL_VERSION = 1`. `ping` returns `protocol_version`, `worker_impl` (always `rust`), `worker_build_id` and `capabilities` (currently `["config.update"]`).
+- A worker whose `ping` has no `protocol_version` speaks version 1. The daemon still adopts it, but sends it no `config.update`, because it does not advertise that capability.
+- When the version is outside the range the daemon supports (`MIN_WORKER_PROTOCOL_VERSION..WORKER_PROTOCOL_VERSION`), adoption fails with `worker speaks protocol <n>; this daemon supports 1..2`. For a newly spawned worker, the start fails and the error includes the tail of the worker's log.
+- **Compatibility rule**: adding an optional field needs no version bump. Renaming, removing or retyping a field, or changing what a method means, requires one.
+- There are two build ids:
+  - `runtime.build_id`: the build of the daemon that spawned the worker (from the boot file).
+  - `runtime.worker_build_id`: the executable's own build, a source hash computed by `native/worker/build.rs`. `termbridge-worker --build-id` prints it.
+  - `terminal.diagnostics` reports `mixed_builds: true` when a running worker's `runtime.build_id` differs from the current daemon's build, or when its `runtime.worker_build_id` differs from what the `termbridge-worker` binary on disk reports. The second check catches a worker that is still running after only the Rust binary was rebuilt.
+
+## 4. Methods
+
+The schemas hold the complete definition of params and results. This table covers semantics only.
+
+| Method | Params | Semantics |
 |---|---|---|
-| `ping` | — | 身份（pid、generation、ptyPid）、`durable_seq`、`exited`、版本与能力 |
-| `inspect` | `scrollback_lines?`（null 或省略表示全部）、`include_recent_ansi?`（false 时省略 `recent_output`）、`wait_for_screen?` | 屏幕快照、持久化状态、最近输出、命令集成状态 |
-| `read` | `from_seq?`、`from_offset?`、`max_bytes?`、`max_lines?` | 按 seq 读日志，事件 payload 为 base64。字段名沿用驼峰（`nextSeq` 等），属于版本 1 遗留，改名需要升版本 |
-| `search` | `query`、`regex?`、`max_hits?`、`from_seq?` | 结果为 `{ok:true,hits}` 或 `{ok:false,code:"SEARCH_FAILED",message}` |
-| `send` | `text`、`submit?` | 结果为 `{ok,code,message}`。NUL、超长、空文本等内容问题返回 `ok:false`，不是 RPC 错误 |
-| `resize` | `cols`、`rows`（正整数，worker 会钳到 20–400 和 5–120） | 返回实际生效的尺寸 |
-| `stop` | `force?` | 软停止发 Ctrl+C；强制停止先挂断 shell，再结束整个会话，先回复后执行 |
-| `shutdown` | — | 先回复，再停止、落盘、广播退出后结束进程 |
-| `subscribe` / `unsubscribe` | — | 是否接收 `terminal.output` |
-| `run` | `run`（CommandRun） | 提交跟踪命令。参数结构不合规返回 -32602；内容不合规（id 或 generation 对不上）返回 `ok:false, INVALID_ARGUMENT` |
-| `run.get` | `run_id` | 读取已保存的 run，没有时为 null |
-| `diagnostics` | — | `runtime`、持久化状态、内存 |
-| `set_keep_awake` | `keep_awake` | 持有或释放防睡眠断言 |
-| `config.update` | `config` | 协议 2，能力 `config.update`，见 §6 |
+| `ping` | — | Identity (`pid`, `generation`, `ptyPid` once the PTY exists), `durable_seq`, `exited`, `keep_awake`, `degraded`, versions and capabilities |
+| `inspect` | `scrollback_lines?` (null or absent: all of the snapshot's, at most 500), `include_recent_ansi?` (false omits `recent_output`), `wait_for_screen?` | Screen snapshot, persistence state, recent output, command integration state. The screen is updated in the same step that makes output durable, so `wait_for_screen` always holds and needs no wait |
+| `read` | `from_seq?`, `from_offset?`, `max_bytes?` (default 32 KiB, capped at 1 MiB), `max_lines?` (default 200, capped at 5000) | Reads the journal by seq; event payloads are base64. The result fields are camelCase (`nextSeq` and so on) because they date from protocol 1; renaming them needs a version bump |
+| `search` | `query`, `regex?`, `max_hits?` (default 20, capped at 100), `from_seq?` | Result is `{ok:true,hits}` or `{ok:false,code:"SEARCH_FAILED",message}` (bad or unsafe regex, too many queued searches, or the 5 s budget ran out) |
+| `send` | `text`, `submit?` | Result is `{ok,code,message,next_seq}`. Content problems (NUL, more than 64 KiB, empty text without `submit`) return `ok:false` with `INVALID_ARGUMENT`, not an RPC error |
+| `resize` | `cols`, `rows` (positive integers; the worker clamps them to 20–400 and 5–120) | Returns the size actually applied |
+| `stop` | `force?` | A soft stop sends Ctrl+C. A forced stop replies first, then hangs up the shell, signals its descendants and session, and sends SIGKILL to whatever is left after 1.5 s |
+| `shutdown` | — | Replies first, then stops the shell, flushes the journal, writes the exit file, broadcasts the exit and ends the process |
+| `subscribe` / `unsubscribe` | — | Turns `terminal.output` notifications on or off for this connection |
+| `run` | `run` (CommandRun) | Submits a tracked command. A malformed params structure returns -32602. Invalid content (bad `run_id`, `terminal_id` or `generation` that do not match this worker, command over 64 KiB) returns `ok:false, INVALID_ARGUMENT`. Other refusals: `RUN_BUSY`, `RUN_NOT_READY` (no idle prompt confirmed within 4 s), `INPUT_UNCONFIRMED` |
+| `run.get` | `run_id` | Reads a saved run; null when there is none |
+| `diagnostics` | — | `runtime`, persistence state, memory, input queue state, `config_updates` and the retention quotas in effect |
+| `set_keep_awake` | `keep_awake` | Takes or releases the keep-awake assertion (`caffeinate -i -w <worker pid>`) |
+| `config.update` | `config` | Protocol 2, capability `config.update`. See §6 |
 
-## 5. 通知
+## 5. Notifications
 
-| 通知 | 接收方 | 说明 |
+| Notification | Sent to | Notes |
 |---|---|---|
-| `terminal.output` | 已 subscribe 的客户端 | 一批已落盘的输出 |
-| `terminal.seq` | 所有已认证客户端，节流 25 ms | 持久化水位 |
-| `terminal.run` | 所有已认证客户端 | 跟踪命令状态变化 |
-| `terminal.exit` | 所有已认证客户端 | shell 结束。worker 先写 `paths.exit_file`，再广播 |
+| `terminal.output` | Subscribed clients | One batch of durable output |
+| `terminal.seq` | Every authenticated client, throttled to one per 25 ms | The durable watermark |
+| `terminal.run` | Every authenticated client | A tracked run changed state |
+| `terminal.exit` | Every authenticated client | The shell finished. The worker writes `paths.exit_file` first, then broadcasts |
 
-daemon 丢弃不合规的通知并记录诊断 `worker_protocol`，丢弃不会丢状态：输出和水位在下一次 read/ping 时补上，run 已由 worker 落盘，没收到的退出会在 worker 进程消失后从退出文件恢复。所有有序退出都会广播；只有 worker 被 SIGKILL 或关键任务崩溃（没有走到 finalize）时，daemon 才记录 LOST。
+The daemon drops a notification that does not match its schema and records a `worker_protocol` diagnostic (a result that does not match is recorded the same way and fails the call). Dropping one loses no state: output and the watermark are picked up by the next `read` or `ping`, runs are already saved to disk by the worker, and a missed exit is recovered from the exit file once the worker process is gone. Every orderly exit is announced. The daemon records LOST only when the worker is killed with SIGKILL or a critical task crashes before the exit is finalized.
 
-退出排空期间 reader 和日志写入继续协作，直到 EOF 且队列为空，或排空预算耗尽。`output_complete` 只有在 reader 正常结束且无待写、丢弃输出时才为 true。`output_unread: true` 表示仍有数量未知的未读/未交接输出，此时 `unpersisted_bytes` 只是已知未持久化字节数的下界。旧退出文件可省略 `output_unread`。
+While the exit drains, the PTY reader and the journal writer keep working until the reader reaches EOF and the queue is empty, or the drain budget (2.5 s) runs out. `output_complete` is true only when the reader ended normally and no output is pending or dropped. `output_unread: true` means an unknown amount of output was never read or handed over; `unpersisted_bytes` is then only a lower bound on what was lost. `output_unread` is optional in the schema, so exit files that omit it still parse.
 
-输入写入失败不会返回成功；部分写入返回 `INPUT_UNCONFIRMED`。入队回执明确标为 queued。`diagnostics` 新增可选的 `pending_input_bytes`、`input_error`，用于查询待写字节及异步写入失败。
+A failed input write never reports success. A partial write returns `INPUT_UNCONFIRMED`; once a write has failed, later `send` calls are refused. Accepted input that has not reached the PTY yet is reported as queued in the message (`Input queued until the shell is ready`, or `Input queued for PTY; execution is not confirmed`). The optional `pending_input_bytes` and `input_error` fields in `diagnostics` show bytes still waiting to be written and an asynchronous write failure.
 
-## 6. 配置下发
+Note: when a PTY write fails before any byte is written, or after an earlier write failure, `send` returns the code `WORKER_UNREACHABLE`, which is not in `WORKER_RESULT_CODES`.
 
-- boot 文件带完整的 `config`：`max_memory_bytes`、`max_segment_bytes`、`retention_max_disk_bytes`（`max_disk_mb_total / max_total`）、`retention_max_age_ms`、`scrollback_lines`、`checkpoint_interval_ms`、`allowed_shells`。换算在 `resolveWorkerConfig()` 里完成，worker 不再自己算。
-- 运行中只有两个保留配额（`retention_max_disk_bytes` 和 `retention_max_age_ms`）会在下一次清理时生效，其余字段只在启动时读取。
-- daemon 在接管 worker 时，以及每次心跳（3 s）时，把当前配置与上次推送给该 worker 的比较，有变化才发 `config.update`。修改配额后，正在运行的终端大约 3–5 s 内生效。
-- 没有 daemon 连着的孤儿 worker 收不到更新，继续使用最后一次拿到的配置。
+## 6. Configuration
 
-## 7. 落盘格式
+- The boot file carries the full `config`: `max_memory_bytes`, `max_segment_bytes`, `retention_max_disk_bytes` (`max_disk_mb_total / max_total`), `retention_max_age_ms`, `scrollback_lines` (capped at `MAX_SCREEN_HISTORY_LINES`, 2000), `checkpoint_interval_ms` and `allowed_shells`. The daemon does the conversion (`Config::worker_config` in `native/daemon/src/config.rs`, matching `resolveWorkerConfig()` in the schema package); the worker computes nothing itself. See [CONFIGURATION.md](CONFIGURATION.md) for the user-facing settings.
+- On a running worker, only the two retention quotas (`retention_max_disk_bytes` and `retention_max_age_ms`) take effect, at the next prune: the next journal write, or the worker's once-a-minute sweep when the terminal is idle. The other fields are read only at startup.
+- When the daemon adopts a worker, and on every heartbeat (every 3 s), it compares the current config with the last one it pushed to that worker and sends `config.update` only when it changed. An edited `config.json` therefore reaches running workers within about one heartbeat.
+- An orphaned worker with no daemon connected gets no updates and keeps the last config it received.
 
-daemon 读这些文件的代码在 `native/common/src/store.rs`（日志）、`native/daemon/src/disk.rs`（exit、checkpoint）、`native/common/src/runs.rs`（run 记录）；`packages/worker-meta`（meta 文件）与 `packages/command-runs` 仍被 CLI 使用。测试用 `tests/helpers/reference/` 里的只读 TS 读取器（原 daemon 代码）交叉校验，不合规的文件当作不存在。
+## 7. On-disk formats
 
-这些目录归 worker 所有，daemon 对它们只读：index 落后于 segment 文件时只在内存中修复，不写回。唯一的例外是 retention 清理，它只处理没有存活 worker 的目录。
+The daemon reads these files with `native/common/src/store.rs` (journal), `native/daemon/src/disk.rs` (meta, exit, checkpoint, retention) and `native/common/src/runs.rs` (saved runs). The CLI still uses `packages/worker-meta` (meta files) and `packages/command-runs`. Tests cross-check the files with the reference readers in `tests/helpers/reference/`. A file that does not match its schema is treated as absent.
 
-writer 重新打开日志目录时使用新分段，避免在撕裂记录后追加。已有分段保持原样，读端不截断文件。
+The worker owns these directories and the daemon only reads them while the worker lives: when an index lags behind the segment files, the daemon repairs it in memory and does not write it back. The daemon changes them only when no live worker owns them: retention sweeps, and removing a terminal's files when it is deleted or pruned.
 
-| 文件 | 格式 |
+A writer that reopens a journal directory starts a new segment, so it never appends behind a torn record. Existing segments stay as they are, and readers do not truncate files.
+
+| File | Format |
 |---|---|
-| `paths.meta_file`（`state/workers/<id>.json`） | `{id, generation, pid, startedAt, pipe, ptyPid, ptyStartedAt, encoding, shellKind}`。worker 存活期间存在，daemon 靠它重新接管 |
-| `paths.log_dir/segment-NNNNNN.tblog` | 文件头为 4 字节魔数 `TBL1`，之后逐条记录：`u32 LE seq`、`u64 LE ts(ms)`、`u32 LE len`、payload。seq 在记录里只有 32 位，单个 generation 超过 2³² 条记录前需要改格式。旧的 JSONL 段仍然可读 |
-| `paths.log_dir/index.json` | `{oldestSeq, latestSeq, segments:[{file, firstSeq, lastSeq, bytes, createdAt, lastWriteAt?, positions?:[{seq, offset}]}]}`，其中 `positions` 大约每 16 KiB 一个。`createdAt`、`lastWriteAt` 是整数毫秒：写入方必须写整数（strict），读取方兼容旧版本重建 index 时写入的小数（loose） |
-| `paths.checkpoint_file` | 与 `inspect.screen` 相同的屏幕快照 |
-| `paths.exit_file` | 与 `terminal.exit` 相同 |
-| `paths.run_dir/<run_id>.json` | CommandRun。同目录下的 `ready`、`*.start`、`*.done` 标记和 `integration.sh` 是 worker 与自己的 shell 之间的约定，不属于本契约；但两个 worker 生成的脚本逐字节相同，由 `tests/fixtures/shell-integration` 同时锁定 |
+| `paths.meta_file` (`state/workers/<id>.json`) | `{id, generation, pid, startedAt, pipe, ptyPid, ptyStartedAt, encoding, shellKind}`. Exists while the worker is alive; the daemon uses it to re-adopt the worker |
+| `paths.log_dir/segment-NNNNNN.tblog` | A 4-byte magic `TBL1`, then records: `u32 LE seq`, `u64 LE ts (ms)`, `u32 LE len`, payload. A record stores only 32 bits of seq, so the writer refuses new records once seq nears 2³² (`0xffff_fff0`); a longer-lived generation would need a format change. Legacy JSONL segments are still readable |
+| `paths.log_dir/index.json` | `{oldestSeq, latestSeq, segments:[{file, firstSeq, lastSeq, bytes, createdAt, lastWriteAt?, positions?:[{seq, offset}]}]}`, with a `positions` entry about every 16 KiB. `createdAt` and `lastWriteAt` are integer milliseconds: writers must write integers (strict), and readers accept the fractional values that older index rebuilds wrote (loose) |
+| `paths.checkpoint_file` | The same screen snapshot as `inspect.screen`, written every `checkpoint_interval_ms` and on exit |
+| `paths.exit_file` | The same record as `terminal.exit` |
+| `paths.run_dir/<run_id>.json` | A CommandRun. The other files in that directory (`ready`, `*.start` and `*.done` markers, `integration.sh`, the zsh startup shim in `zdot/` and `shell_history`) are private to the worker and its own shell and not part of this contract. The generated integration scripts are pinned byte for byte by `tests/fixtures/shell-integration`, which both `native/worker/src/runs.rs` and `packages/command-runs/shell.ts` are tested against |
 
-## 8. 允许的实现差异
+## 8. Implementation notes
 
-与已删除的 TS worker 相比的已知差异（正则引擎、会话清理范围等）记录在 [native/worker/README.md](../native/worker/README.md#known-differences)，用于解释 golden / 历史文档里的行为；契约测试断言的是 Rust 的文档化行为。
+The worker's documented implementation choices (regex engine, screen model, how far session cleanup reaches) are listed under [Known differences in native/worker/README.md](../native/worker/README.md#known-differences). The contract tests assert that documented behavior.
 
-以下曾经的差异已经消除，并由契约测试守住：长行搜索按 UTF-16 单元切窗、snippet 不切断代理对（与 daemon 的磁盘搜索逐条一致）；屏幕历史上限两边都是 `MAX_SCREEN_HISTORY_LINES`（2000，`resolveWorkerConfig` 统一下发）；`wait_for_screen` 在两边都保证屏幕已追上落盘输出；`soft_stop.child_states` 两边都是 `"<pgid> <状态字母>"`。
+These guarantees hold:
 
-## 9. 修改协议
+- Search windows long lines by UTF-16 code units, and snippets never split a surrogate pair, so live-worker hits match the reference disk search hit for hit (pinned by the contract test).
+- Screen history is capped at `MAX_SCREEN_HISTORY_LINES` (2000) through the `scrollback_lines` value the daemon resolves.
+- `wait_for_screen` holds: the screen has parsed every durable byte (pinned by the contract test).
+- The `soft_stop` diagnostic records `child_states` as `"<pgid> <state letter>"`.
 
-1. 改 `packages/worker-protocol/index.ts`，按 §3 的兼容规则判断是否升级 `WORKER_PROTOCOL_VERSION`。
-2. Rust worker 改 `wire.rs` / `boot.rs`。
-3. daemon 侧如果依赖新字段或新方法，在低版本或缺少对应能力的 worker 上要有降级路径。
-4. 在 `tests/integration/worker-contract.test.ts` 里覆盖新字段或新方法；`npm run test:integration` 会先编译 Rust 再跑整套集成测试。
-   新增或修改常量只改 `packages/protocol/constants.ts`，Rust 侧重新编译即可。
-5. 更新本文档。
+## 9. Changing the protocol
+
+1. Edit `packages/worker-protocol/index.ts`, and decide with the compatibility rule in §3 whether `WORKER_PROTOCOL_VERSION` must go up.
+2. Update the Rust worker: `native/worker/src/wire.rs`, and `native/common/src/boot.rs` / `wire.rs` for shared records.
+3. If the daemon depends on a new field or method, give it a fallback for workers on an older version or without the matching capability (`native/daemon/src/spawn.rs`, `supervisor.rs`, `worker_client.rs`).
+4. Cover the new field or method in `tests/integration/worker-contract.test.ts`. `npm run test:integration` builds the Rust binaries first, then runs the whole integration suite.
+   To add or change a constant, edit only `packages/protocol/constants.ts`; rebuilding the Rust side picks it up.
+5. Update this document.

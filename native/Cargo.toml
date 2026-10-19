@@ -5,6 +5,8 @@ members = ["common", "worker", "daemon"]
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
+# Kept equal to native/rust-toolchain.toml: the only toolchain CI tests.
+rust-version = "1.98"
 license = "MIT"
 publish = false
 

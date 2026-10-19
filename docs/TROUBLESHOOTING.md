@@ -1,67 +1,232 @@
-# macOS 故障排查
+[中文](zh-CN/TROUBLESHOOTING.md)
 
-先执行 `termbridge doctor --project .`；若尚未安装命令入口，使用 `node dist/apps/cli/main.js doctor --project .`。
+# Troubleshooting on macOS
 
-| 症状 | 检查 / 处理 |
+Start with `termbridge doctor --project .`. If the `termbridge` command is not
+installed yet, run `node dist/apps/cli/main.js doctor --project .` from the
+checkout.
+
+| Symptom | What to check or do |
 |---|---|
-| `termbridge: command not found` | 把 `~/Library/Application Support/TermBridge/bin` 加入 PATH，或使用仓库 dist CLI。 |
-| `termbridged not found` / `worker binary missing` | 没有构建或安装 Rust 二进制。`npm run build`（需要 cargo）后重新 `install`；doctor 的 `worker_binary` 一项会指出 `libexec/termbridge-worker` 是否存在且可执行。 |
-| shell 未找到 | `TERMBRIDGE_SHELL` 必须是存在且可执行的 zsh/bash 绝对路径；默认 `/bin/zsh`。 |
-| `NO_MANAGED_TERMINAL` | 当前项目没有受管会话。Mac 不捕获 Codex 原生标签；用 create，或把 claim-prepare 返回命令粘贴到空闲提示符。 |
-| `GENERATION_MISMATCH` | 重新 inspect，使用新的 generation / cursor。 |
-| 项目中找不到已有会话 | 确认 `--project`、用户账号和 `TERMBRIDGE_HOME` 一致；worktree 按不同路径列出。 |
-| `WORKER_UNREACHABLE` | 看状态目录 `state/workers/ID.log`；确认 shell 可启动、`termbridge-worker` 与 daemon 在同一目录。daemon 重启后会尝试接回仍存活的 Worker。 |
-| Worker 被 SIGTERM 后变成 EXITED 而不是 LOST | 这是当前行为：SIGTERM 会刷盘、写 `exit.json`、按 shutdown 退出。要模拟崩溃请用 SIGKILL；`termbridge stop --force` 才是产品内的强制停止。 |
-| `TERMINAL_LIMIT` | 已达到 `terminal.max_total`（默认 24）。先 `stop --force` / `delete` 再 create。`daemon stop` 不杀 worker，重启仍占名额。 |
-| `RESOURCE_EXHAUSTED` | 单条 IPC 连接超过 32 个 in-flight，或 OS 返回 EMFILE/ENOSPC/ENOMEM。失败不排队；检查 `ulimit -n`、磁盘和 `command_integration.last_error`。 |
-| `DAEMON_INTERNAL_ERROR` | daemon 处理请求时内部出错，不是参数问题，不要改参数重试。查看 `daemon.log` 和 `termbridge diagnostics log --kind daemon_error`。 |
-| `FEATURE_UNAVAILABLE` | 也会在 daemon 不认识该方法时返回，通常是 CLI/MCP 与 daemon 版本不一致；重新 `install` 并重启 daemon。 |
-| 需要备份/回退 | 停 daemon 后复制整棵 `TERMBRIDGE_HOME`。没有 `backup` 子命令。见 [HANDOFF.md](HANDOFF.md)。 |
-| `Daemon instance is busy` | 另一个 daemon 仍持有实例锁，可能暂时无响应。等待其恢复后重试；不要删除 `run/daemon-lock.sqlite` 或 socket 强行启动第二个实例。 |
-| 登录服务不运行 | 用下方 launchctl 命令检查；LaunchAgent 执行 `libexec/termbridged`，工作目录是状态目录（仓库放在 `~/Desktop`、`~/Documents` 等 TCC 保护目录下时，这一点避免了 launchd 起的 daemon 在 getcwd 上卡住）。SSH 无图形登录域时使用直接 daemon start。 |
-| 首个请求卡住、`launch-agent.log` 无输出 | 多半是 TCC：daemon 启动时会先读一次工作目录，被拦时会在启动阶段就失败而不是首个请求。确认 plist 的 `WorkingDirectory` 是状态目录（重新 `install` 会改写）。 |
-| 原生标签为空 | Mac 上属于明确的平台限制，doctor 的 `native_screen_capture` 为 false。 |
-| socket 路径过长 | 默认使用短路径 `/tmp/termbridge-UID`；如设置 `XDG_RUNTIME_DIR`，确保完整 socket 路径短于 104 字节。 |
-| 后台任务在睡眠时暂停 | 正常系统行为。macOS 上用 `terminal_create` 的 `keep_awake`（CLI `--keep-awake`）可以挡住*空闲*睡眠；合盖睡眠和系统重启后的进程恢复仍然不在承诺范围内。 |
+| `termbridge: command not found` | Add `~/Library/Application Support/TermBridge/bin` to `PATH` (see [INSTALL.md](INSTALL.md#path)), or run `node dist/apps/cli/main.js` from the checkout. |
+| `no termbridged binary under ...` or `worker binary missing` | The Rust binaries were not built or installed. Run `npm run build` (needs `cargo`), then `install` again. The `worker_binary` check in `doctor` says whether `libexec/termbridge-worker` exists and is executable. |
+| `UNSUPPORTED_SHELL`, or the shell cannot be found | `TERMBRIDGE_SHELL` must be an absolute path to an executable `zsh` or `bash`; the default is `/bin/zsh`. The shell must also be in `security.allowed_shells` in `config.json`. |
+| `NO_MANAGED_TERMINAL` | This project has no managed terminal. macOS cannot capture a Codex tab's screen; use `create`, or run `claim-prepare` and paste the command it returns at an idle prompt in the terminal you want to adopt. |
+| `GENERATION_MISMATCH` | The terminal was restarted. Run `inspect` again and use the new generation and cursor. |
+| A terminal you created is not listed | Check that `--project`, the user account and `TERMBRIDGE_HOME` are the same as when you created it. Each git worktree is its own project path. `termbridge list --all` lists every project. |
+| `WORKER_UNREACHABLE` | Read `state/workers/ID.log` in the state directory. Check that the shell starts and that `termbridge-worker` is in the same directory as `termbridged`. A restarted daemon tries to reconnect to workers that are still alive. |
+| A worker sent SIGTERM ends up EXITED, not LOST | That is intended. On SIGTERM a worker flushes its output, writes `exit.json` and exits as a shutdown. To simulate a crash, use SIGKILL. Inside TermBridge, `termbridge stop --force` is the forced stop. |
+| `TERMINAL_LIMIT` | `terminal.max_total` active terminals (default 24) already exist. `stop --force` or `delete` one before creating another. `daemon stop` does not end workers, so their terminals still count after the daemon restarts. |
+| `RESOURCE_EXHAUSTED` | One IPC connection had more than 32 requests in flight, or the OS reported EMFILE, ENFILE, ENOSPC or ENOMEM. Failed requests are not queued. Check `ulimit -n`, free disk space and `daemon.log`. |
+| Error message `Method not found: ...`, or `FEATURE_UNAVAILABLE` | The CLI or MCP server and the daemon are different versions. Run `install` again and restart the daemon (`termbridge daemon stop`, then `termbridge daemon start`). |
+| `DAEMON_INTERNAL_ERROR`, or an `INVALID_ARGUMENT` whose message is not about your parameters | The daemon failed while handling the request. This is not a parameter problem, so changing the parameters will not help. `daemon.log` has a line `ipc METHOD failed (rpc CODE): ...`, and `termbridge diagnostics log --kind ipc_request` shows the request with code `DAEMON_INTERNAL_ERROR`. |
+| `Daemon instance is busy; its lock is still held` | Another daemon still holds the instance lock and may be unresponsive for a moment. Wait for it and retry. Do not delete `run/daemon-lock.sqlite` or the socket to force a second daemon to start. `termbridge daemon stop --force` kills the daemon recorded in `daemon.pid`, after checking that the pid still belongs to it. |
+| The login service is not running | Check it with the `launchctl` command below. The LaunchAgent runs `libexec/termbridged` with the state directory as its working directory. Over SSH there is no GUI login domain; start the daemon directly (see [INSTALL.md](INSTALL.md#without-a-gui-session)). |
+| The daemon started by launchd never answers | Usually macOS privacy controls (TCC). The daemon reads its working directory once at startup, before it opens its socket, so a blocked read shows up as a daemon that never comes up rather than as a hang on the first request. Check that the plist's `WorkingDirectory` is the state directory; running `install` again rewrites it. |
+| Native tabs show nothing | A macOS platform limit: `doctor` reports `native_screen_capture: false`. |
+| Socket path too long | The socket is `/tmp/termbridge-<uid>/termbridge-v1-<hash>.sock` by default. If you set `XDG_RUNTIME_DIR`, keep the full socket path under 104 bytes. |
+| Background jobs pause while the Mac sleeps | Normal system behavior. `keep_awake` on `terminal_create` (CLI `--keep-awake`) prevents *idle* sleep while the terminal runs. Sleep when the lid closes, and bringing processes back after a reboot, are not covered. |
+
+<!-- TODO(lead): the daemon attaches data.code INVALID_ARGUMENT (or RESOURCE_EXHAUSTED) to every JSON-RPC error it returns (native/daemon/src/ipc.rs:521), including "Method not found" (-32601, ipc.rs:535) and internal errors (-32603, ipc.rs:556). packages/ipc-client/index.ts mapRpcError (lines 293-295) prefers data.code, so clients currently see INVALID_ARGUMENT instead of FEATURE_UNAVAILABLE / DAEMON_INTERNAL_ERROR. The two rows above are written to match that. If the daemon is fixed to omit data.code for those errors, simplify the rows. -->
 
 ```sh
 launchctl print "gui/$(id -u)/io.termbridge.daemon"
 termbridge daemon start
 ```
 
-默认日志在 `~/Library/Application Support/TermBridge/daemon.log`、`launch-agent.log` 和 `state/workers/*.log`。不要将 auth.token 或未经检查的终端日志公开。
+The logs are in the state directory (`~/Library/Application Support/TermBridge`
+by default): `daemon.log` (rotated to `daemon.log.1` at 2 MiB),
+`launch-agent.log` (launchd's capture of the daemon's output, emptied each time
+the daemon starts) and `state/workers/*.log`. Do not publish `auth.token` or
+terminal logs you have not reviewed.
 
-`daemon stop`、daemon 崩溃或被强杀都不会结束终端：Worker 默认在没有 daemon 连接的情况下继续运行 24 小时，这段时间内 `daemon start` 会 re-adopt 同一 Worker，shell 和其中的任务不中断。daemon 在 60 秒内连续启动 6 次时会判定为崩溃循环并以 0 退出，launchd 不再拉起它；此时终端仍在运行，排查 `daemon.log` 后手动 `daemon start` 即可接回。超过该无连接阈值（可用 `TERMBRIDGE_WORKER_ORPHAN_MS` 调整，最小 250ms，最大 24 小时）后 Worker 会自行结束 PTY，以免无人管理的进程一直占内存；随后 start 会把该终端记为 EXITED/LOST，需要重新 create。`uninstall` 会先让 daemon 结束所有 Worker；若用 `--force` 跳过了这一步，残留 Worker 最多存活到该阈值，可用 `pkill -f termbridge-worker` 手动结束。安装了 LaunchAgent 时，start 请求 launchd 启动。修改 `TERMBRIDGE_SHELL` 等安装环境后要重新 install，仅修改当前终端变量不会改变已经注册的服务环境。
+## When the daemon stops
 
-历史 Windows 说明见 [WINDOWS.md](WINDOWS.md)。
+Terminals do not end when the daemon stops, whether by `daemon stop`, a crash
+or a kill. A worker keeps running with no daemon connected for up to 24 hours by
+default. If the daemon starts again in that time, it reconnects to the same
+worker, and the shell and its jobs carry on.
 
-## 输入、日志和游标
+When launchd starts the daemon six times within 60 seconds, the daemon treats
+it as a crash loop and exits with status 0, so launchd stops restarting it.
+Terminals keep running. Look at `daemon.log`, then run `termbridge daemon
+start` to reconnect them.
 
-- `INPUT_UNCONFIRMED` 表示输入可能已经交给 PTY，只是未收到确认。先 inspect/read 检查结果，再决定是否重试；TermBridge 不会自动重发。
-- 可写 attach 先获取 15 秒写租约，每 5 秒续租；冲突时提示持有人与到期时间。可用 `attach --read-only` 观察，它不会调整尺寸或发送按键，`Ctrl+]` / `Ctrl+C` 均可分离。运行中失去控制权会明确报错并结束 attach，不会稍后重放被拒绝的输入。
-- 写租约随 detach 或 IPC 连接结束释放；单独运行 CLI `lease` 的租约会在该命令退出时结束。
-- CLI 操作失败返回非零退出码。inspect 的 `TERMINAL_EXITED` / `NO_OUTPUT_YET` 若包含终端信息，仍视为成功读取状态。
-- 托管日志读取可能返回带事件内字节偏移的新游标；将 `next_cursor` 原样传回，不要拆分或自行修改。旧四段游标仍可用。`READ_LIMIT_TOO_SMALL` 会给出容纳下一个完整 UTF-8 字符所需的 `required_bytes`。
-- 活跃 Worker 在串行写盘路径中清理封闭分段；每个 Worker 的日志预算为总预算除以 `terminal.max_total`，为其它活跃终端预留空间。当前分段大小限制为该配额的四分之一（最多 4 MiB）。磁盘统计可能短暂超过预算一个写入记录；非活跃日志每 10 秒参与总量清理，空闲 Worker 每分钟执行过期清理。
-- 日志预算覆盖托管输出分段；屏幕快照、SQLite 和 daemon/Worker 诊断文件不计入该预算。过期数据读取会报告 OUTPUT_GAP。
-- 存储变慢或写入失败时，待写数据达到 64 KiB 会暂停 PTY 读取；写入恢复并降到低水位后继续，失败按 250–5000 ms 退避。待写队列硬上限为 8 MiB；若生产者无法暂停，超出部分计入 `output_dropped_bytes`，`output_complete` 为 false。inspect/read 不会无限等待刷盘。
-- 索引写入失败会报告 `persistence_state: degraded`，即使没有新输出也会重试。日志读取会核对实际分段并修复陈旧索引；文件已缺失时报告 `OUTPUT_GAP`。
-- `exit_code: null` 表示未知退出码或信号终止，不能视为成功。inspect、wait 和终端摘要同时提供 `exit_signal`、`termination_reason`、`output_complete`、`unpersisted_bytes`。正常 shell 退出、强制停止和 Worker 意外消失可分别识别；日志完整性未知时为 null。即使 shell 退出码是 0，也可能有未保存的输出。
-- Worker 会在本代日志目录保存 `exit.json`，供 daemon 断线后恢复最终结果。若存储和 daemon 同时不可用，结果可能无法保存；恢复会标记 LOST，不能推断任务成功。
-- search 重建跨事件文本行；超长无换行输出使用 64 KiB 窗口并保留边界重叠。复杂正则超过执行预算会失败，不会继续占用 daemon/Worker 主线程。
+After 24 hours without a daemon (set with `TERMBRIDGE_WORKER_ORPHAN_MS`;
+values below 250 ms are ignored, and the maximum is 24 hours) a worker ends its
+shell, so an unmanaged process does not hold memory forever. The next daemon
+start records that terminal as EXITED or LOST, and you need to create it again.
 
-## 持续诊断记录
+`uninstall` asks the daemon to end every worker first. If you skipped that with
+`--force`, leftover workers live at most until that limit; `pkill -f
+termbridge-worker` ends them sooner (for every TermBridge instance under your
+account).
 
-间歇性故障靠一次复现抓不到，`~/Library/Application Support/TermBridge/diagnostics.jsonl` 因此长期累积事件，每行一条 JSON。单个文件 4 MiB 时轮转，保留三代（`diagnostics.jsonl.1` 最新到 `.3` 最旧），合计不超过 16 MiB。记录只含状态：pid、进程组、计数、标志和固定词表的错误分类，不含命令文本、程序输出或错误原文——原文仍在 daemon/Worker 日志里。
+`termbridge daemon start` asks launchd to restart the LaunchAgent when the
+daemon recorded in `daemon.pid` is still alive; otherwise, including after a
+clean stop, it starts the daemon directly. After changing installation
+settings such as `TERMBRIDGE_SHELL`, run `install` again; changing the variable
+in your current terminal does not change the registered service.
 
-- `termbridge diagnostics log --summary` 看累计计数，`--kind KIND --limit N` 看具体记录。读取只读磁盘文件，不会启动 daemon。
-- `termbridge diagnostics verbose on` 打开详细模式（`off` 关闭，不带参数查看状态）：daemon 每个 IPC 请求、每次 MCP 工具调用都记一条 `ipc_request` / `mcp_call`，只有方法名、结果码和耗时（`ms`），没有参数和文本。开关是状态目录下的 `diagnostics-verbose` 文件，daemon 和 MCP server 2 秒内生效，不用重启；`TERMBRIDGE_DIAGNOSTICS=verbose` 也能打开。排查问题或试用新版本时打开，平时关掉。
-- 不开详细模式也会记录：非例行的失败请求和超过 2 秒的请求（`ipc_request`，同一方法和结果码 10 秒内只记一条；`NO_OUTPUT_YET`、`WAIT_TIMEOUT`、`NO_MANAGED_TERMINAL` 算例行）、被拒的连接或请求（`ipc_rejected`：parse、invalid_request、auth、in_flight）、MCP 调用失败（`mcp_call`）、客户端超时或断连（`ipc_client`）、状态页访问（`ui_access`）、Worker 启动成功与失败（`worker_spawn`：`started` 带耗时，`spawn_failed` / `failed` 带错误分类）、daemon 停止原因（`daemon_stop`）。daemon 内部错误的原文写进 `daemon.log`，不进 `diagnostics.jsonl`。
-- `soft_stop`：一次软停的结果。`interrupted` 作业被中断且 shell 已收回 tty；`no_foreground_group` 作业已死、Darwin `tpgid=100000`（无前台组），不是作业仍占着；`job_survived` 作业仍占前台（要找的故障）；`shell_idle` 当时无作业；`shell_gone` 观察窗口内 shell 退出。`deferred` 表示是否走了前台交接的延迟中断，`signalled` 表示是否真的有 SIGINT 送达某个作业组，`run` 给出被跟踪命令在软停前后的状态。
-- `worker_exit`：Worker 结束时的退出码、信号、终止原因，以及是否向 daemon 通报（未通报即 daemon 记 LOST）。
-- `worker_lost`：daemon 收殓一个消失的 Worker。`exited_late` 表示找到了尚未读取的 `exit.json`，`lost` 表示没有。
-- `reconnect`：`readopted` 重连成功；`refused` 附带被哪一项前置检查拒绝；`failed` 附带握手错误分类。
-- `output_dropped`、`worker_spawn`、`worker_error`、`daemon_error`、`daemon_start`：分别是丢字节、Worker 启动失败、未捕获异常和 daemon 启动分界。
-- 高频故障按键节流，同一故障不会刷满文件。`TERMBRIDGE_DIAGNOSTICS=off` 关闭记录，`TERMBRIDGE_DIAGNOSTICS_FILE` 指定另一个文件。
+## Input, logs and cursors
 
-更新代码不会替换已经运行的 Worker。新代码构建后，重启 daemon 可更新管理逻辑；要应用 Worker 写盘和背压修复，需要在合适时机停止并重新创建对应的托管终端。
+- `INPUT_UNCONFIRMED` means the input may already have reached the terminal
+  but no confirmation came back. Check with `inspect` or `read` before you
+  retry. TermBridge never resends input on its own.
+- A writable `attach` takes a write lease, which it keeps renewing. If someone
+  else holds the lease, attach says who and when it expires. `attach
+  --read-only` watches without resizing the terminal or sending keys. In
+  writable mode `Ctrl+]` detaches and `Ctrl+C` goes to the shell; in read-only
+  mode both detach. If attach loses control while running, it says so and
+  exits; input that was refused is not replayed later.
+- A write lease ends on detach or when its IPC connection closes. A lease taken
+  with the standalone `termbridge lease` command ends when that command exits.
+- Failed CLI commands exit with a non-zero status. `inspect` results with code
+  `TERMINAL_EXITED`, `NO_OUTPUT_YET` or `WORKER_UNREACHABLE` that still include
+  the terminal count as a successful status read.
+- Reading a managed log can return a new cursor that points inside an event.
+  Pass `next_cursor` back unchanged; do not split or edit it.
+  `READ_LIMIT_TOO_SMALL` gives `required_bytes`, the size needed for the next
+  complete UTF-8 character.
+- A running worker removes closed log segments as part of its own write path.
+  Each worker's disk budget is `retention.max_disk_mb_total` divided by
+  `terminal.max_total`, which leaves room for the other terminals. A segment is
+  at most a quarter of that share, and at most 4 MiB. Disk usage can briefly
+  exceed the budget by one write record. The daemon trims the logs of terminals
+  that are not running at startup and then once a minute, and an idle worker
+  removes expired output once a minute.
+- The disk budget covers terminal output segments. Screen checkpoints, the
+  SQLite registry and the daemon and worker diagnostic files are not counted.
+  Reading output that has been removed reports `OUTPUT_GAP`.
+- When storage is slow or writes fail, a worker stops reading from the
+  terminal once 64 KiB are waiting to be written, and resumes when writes
+  recover and the backlog drains. Failed writes are retried with a backoff from
+  250 ms up to 5 s. The backlog is capped at 8 MiB; if the program cannot be
+  paused, bytes past that are counted in `output_dropped_bytes` and
+  `output_complete` is false. `inspect` and `read` never wait indefinitely for
+  a flush.
+- A failed index write is reported as `persistence_state: degraded` and is
+  retried even when no new output arrives. Log reads check the actual segments
+  and repair a stale index; missing files are reported as `OUTPUT_GAP`.
+- `exit_code: null` means the exit code is unknown or the process was ended by
+  a signal; do not read it as success. `inspect`, `wait` and terminal summaries
+  also give `exit_signal`, `termination_reason`, `output_complete` and
+  `unpersisted_bytes`, which tell a normal shell exit, a forced stop and a
+  worker that vanished apart. They are null when log completeness is unknown.
+  A shell exit code of 0 can still come with unsaved output.
+- A worker writes `exit.json` into its log directory so a daemon that was
+  disconnected can still recover the final result. If storage and the daemon
+  are both unavailable, the result may not be saved; recovery then marks the
+  terminal LOST, which says nothing about whether the job succeeded.
+- `search` rebuilds text lines across events. Very long output without newlines
+  is searched in 64 KiB windows that overlap at the edges. A regular expression
+  that exceeds its execution budget fails instead of tying up the daemon or
+  the worker.
+
+<!-- TODO(lead): the write lease TTL and renewal are changing. Today apps/cli/attach.ts requests ttl_ms 15000 and renews every 5000 ms (lines 80, 229-236); add numbers here once they are settled. -->
+
+## The diagnostics record
+
+Intermittent faults rarely show up in a single reproduction, so TermBridge
+keeps appending events to `diagnostics.jsonl` in the state directory, one JSON
+object per line. The file rotates at 4 MiB and keeps three older generations
+(`diagnostics.jsonl.1` newest to `.3` oldest), 16 MiB at most in total. Records
+hold state only: pids, process groups, counts, flags and error classes from a
+fixed list. They never contain command text, program output or raw error
+messages; those stay in the daemon and worker logs.
+
+- `termbridge diagnostics log --summary` shows totals; `--kind KIND --limit N`
+  shows individual records. It only reads the files on disk and never starts
+  the daemon.
+- `termbridge diagnostics verbose on` turns on verbose mode (`off` turns it
+  off; no argument shows the current state). The daemon then records every IPC
+  request as `ipc_request`, and the MCP server every tool call as `mcp_call`,
+  with only the method, result code and duration (`ms`), never parameters or
+  text. The switch is a file named `diagnostics-verbose` in the state
+  directory; the daemon and MCP servers notice it within 2 seconds, without a
+  restart. `TERMBRIDGE_DIAGNOSTICS=verbose` turns it on too. Use it while
+  chasing a problem or trying a new version, and turn it off otherwise.
+- Without verbose mode, TermBridge still records:
+  - failed requests other than routine results, and requests that took 2
+    seconds or longer, except the ones that wait by design such as `wait`
+    and `attach` (`ipc_request`, at most one per method and result code every
+    10 seconds; `NO_OUTPUT_YET`, `WAIT_TIMEOUT` and `NO_MANAGED_TERMINAL` are
+    routine);
+  - rejected connections or requests (`ipc_rejected`, with stage `parse`,
+    `invalid_request`, `auth` or `in_flight`);
+  - failed MCP tool calls (`mcp_call`);
+  - client timeouts and dropped connections (`ipc_client`);
+  - status page access (`ui_access`);
+  - worker starts (`worker_spawn`: `started` with its duration, `spawn_failed`
+    or `failed` with an error class);
+  - why the daemon stopped (`daemon_stop`).
+
+  The text of a daemon-internal error goes to `daemon.log`, not to
+  `diagnostics.jsonl`.
+- `soft_stop`: what a soft stop (Ctrl+C) did. `interrupted`: the job was
+  interrupted and the shell has the terminal back. `no_foreground_group`: the
+  job is gone and the terminal has no foreground process group (on macOS,
+  `tpgid` 100000); it does not mean the job is still holding the terminal.
+  `job_survived`: the job still holds the foreground, which is the fault to
+  look for. `shell_idle`: nothing was running. `shell_gone`: the shell exited
+  while TermBridge was watching. `deferred` says whether the interrupt waited
+  for a foreground handoff, `signalled` whether a SIGINT actually reached a job,
+  and `run` gives the tracked command's status before and after.
+- `worker_exit`: a worker's exit code, signal and termination reason, and
+  whether it reported to the daemon (if it did not, the daemon records LOST).
+- `worker_lost`: the daemon cleaning up after a worker that disappeared.
+  `exited_late` means it found an `exit.json` that had not been read yet;
+  `lost` means it did not.
+- `reconnect`: `readopted` when reconnecting worked, `refused` with the check
+  that refused it, `failed` with the handshake error class.
+- `output_dropped`, `worker_error`, `daemon_error` and `daemon_start`: dropped
+  output bytes, uncaught errors in a worker or the daemon, and the point where
+  a daemon started.
+- Frequent faults are throttled per key, so one fault cannot fill the file.
+  `TERMBRIDGE_DIAGNOSTICS=off` turns recording off, and
+  `TERMBRIDGE_DIAGNOSTICS_FILE` writes to another file instead (that file is
+  never rotated).
+
+## After updating
+
+Updating the code does not replace workers that are already running. After
+building new code, restarting the daemon updates the management logic. Fixes
+in a worker itself, such as how it writes output or applies backpressure, reach
+a terminal only after you stop it and create it again. See
+[INSTALL.md](INSTALL.md#updating).
+
+## Backup and restore
+
+There is no backup command. To back up, copy the whole state directory
+(`TERMBRIDGE_HOME`, by default `~/Library/Application Support/TermBridge`)
+while the daemon is stopped:
+
+```sh
+termbridge daemon stop
+ditto "$HOME/Library/Application Support/TermBridge" /path/to/backup/TermBridge
+```
+
+Any CLI command or MCP tool call starts the daemon again, so avoid them, and
+close Codex chats that use TermBridge, until the copy is done. Running
+terminals keep writing their output logs while the daemon is stopped; for a
+fully consistent copy, stop them first, or accept that the newest output of a
+running terminal may be cut off.
+
+What matters in the copy:
+
+| Can't be recreated | Recreated or disposable |
+|---|---|
+| `state/terminals.db` (with its `-wal` and `-shm` files): the terminal registry, generations, command runs, activity events, task groups and the audit log | `bin/` and `libexec/`: written again by `install` |
+| `state/logs/`: terminal output, including each generation's `exit.json` | `state/workers/`: metadata about running worker processes, meaningless once they are gone (excluded from Time Machine) |
+| `state/commands/`: tracked command-run records | `run/`: the instance lock, crash-loop counter and fallback socket |
+| `state/screens/`: screen checkpoints | `daemon.pid`, `daemon.log`, `launch-agent.log`, `diagnostics.jsonl*` |
+| `config.json` and `state/trusted-tasks.json`: your settings and task-group trust decisions | `auth.token`: created again if missing |
+| `install-manifest.json` and `install-backups/`: what `uninstall` needs to restore your Codex and Grok config | `app/` (prebuilt releases): downloaded again by the installer |
+
+The copy contains `auth.token` and terminal output, so keep it private.
+
+To restore, stop the daemon, put the copy back in place of the state
+directory, and run `install` again if `bin/` or `libexec/` are missing. Shells
+and the processes in them cannot be restored: terminals whose workers no longer
+run are shown as EXITED or LOST after the daemon starts, and their recorded
+output stays readable.

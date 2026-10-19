@@ -1,7 +1,39 @@
-# Actions are pinned to commit SHAs; this keeps the pins current.
+# Weekly update PRs, grouped so each ecosystem opens at most a couple at a time.
+# Actions are pinned to commit SHAs; this keeps the pins current. Cargo.lock
+# and package-lock.json are what releases build from (--locked / npm ci).
 version: 2
 updates:
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
+    open-pull-requests-limit: 3
+    groups:
+      actions:
+        patterns: ["*"]
+
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 3
+    groups:
+      npm-production:
+        dependency-type: production
+        update-types: [minor, patch]
+      npm-development:
+        dependency-type: development
+        update-types: [minor, patch]
+
+  - package-ecosystem: cargo
+    directory: /native
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 3
+    # alacritty_terminal is pinned exactly in Cargo.toml (=0.26.0) and backs
+    # the worker's screen model; update it by hand.
+    ignore:
+      - dependency-name: alacritty_terminal
+    groups:
+      cargo:
+        update-types: [minor, patch]

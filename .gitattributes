@@ -1,4 +1,0 @@
-# Kept in the repository for history, left out of `git archive` (and so out of
-# release tarballs, which are built from it).
-attic/ export-ignore
-docs/archive/ export-ignore

@@ -2,8 +2,8 @@
 
 The per-terminal worker process, spawned by [termbridged](../daemon/README.md)
 (one per managed terminal; the MCP server and CLI stay in TypeScript). It
-started as a port of `apps/worker/main.ts`, removed in Phase 2 S2 (last present
-at tag `pre-s2`). It implements one contract,
+started as a port of an earlier TypeScript worker (`apps/worker/main.ts`, no
+longer in the repository). It implements one contract,
 [docs/WORKER_PROTOCOL.md](../../docs/WORKER_PROTOCOL.md): the boot file, the
 framed JSON-RPC methods and notifications, and the on-disk formats (`*.tblog`
 segments and `index.json`, screen checkpoints, `exit.json`, worker meta, saved
@@ -54,7 +54,7 @@ the daemon records LOST only when a worker dies without finalizing.
 
 ## What changed structurally against the TypeScript worker
 
-| Concern | TypeScript worker (`pre-s2`) | Native worker |
+| Concern | TypeScript worker | Native worker |
 |---|---|---|
 | Process identity, tree, foreground group | `ps` spawns, some synchronous | `proc_pidinfo` / `proc_listchildpids` syscalls |
 | Tree kill grace period | `Atomics.wait(1500)` blocks the event loop | a timer; the loop keeps serving |
@@ -70,8 +70,8 @@ the daemon records LOST only when a worker dies without finalizing.
 
 - **Regex search on a live worker** uses the Rust `regex` engine (linear time,
   no look-around or backreferences). Such patterns return `SEARCH_FAILED` from a
-  live worker. Disk search in the daemon still uses JavaScript regex. Pinned by
-  `tests/integration/worker-contract.test.ts`.
+  live worker. The daemon's disk search (history) uses the same engine. Pinned
+  by `tests/integration/worker-contract.test.ts`.
 - **Screen snapshots** come from alacritty instead of xterm. Rows are
   right-trimmed. On the cursor's row, text up to the cursor is kept, so a prompt's
   trailing space survives as it does in xterm. Blank cells the program actually
@@ -83,8 +83,7 @@ the daemon records LOST only when a worker dies without finalizing.
 - **Session cleanup** reaches every process in the shell's session, where the
   TypeScript worker reached the process tree plus what was still on the terminal
   (see below).
-- **Windows** is not supported. The Windows path left with the TypeScript
-  worker (see `attic/README.md`).
+- **Windows** is not supported.
 
 No longer different, and covered by the contract test: long lines in search are
 windowed by UTF-16 code units and snippets never split a surrogate pair (hits

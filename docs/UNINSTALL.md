@@ -1,15 +1,67 @@
-# 卸载
+[中文](zh-CN/UNINSTALL.md)
+
+# Uninstalling
 
 ```sh
 termbridge uninstall
-# 或从仓库运行
+# or, from the checkout
 node dist/apps/cli/main.js uninstall
 ```
 
-卸载会先恢复已经停止的 daemon、重新接管遗留 Worker，确认 Worker、PTY 和 daemon 都已退出后，再移除 `~/Library/LaunchAgents/io.termbridge.daemon.plist`、状态目录里的 bin 脚本，以及 Codex/Grok 自身的 TermBridge MCP 配置段和 skill。其它 MCP 配置保留。同时去掉 `state/workers/` 的 Time Machine 排除和日志树上的 Spotlight 不索引标记（安装时加的），并把旧版整棵 `state/` 排除一并清掉。
+`uninstall` first makes sure no managed terminal is left without a way to
+manage it. It starts the daemon if it is stopped (which reconnects any workers
+left running), asks it to shut down and end every worker, and waits up to 30
+seconds until the workers, their shells and the daemon have all exited.
 
-若无法确认进程清理完成，卸载会报错并保留配置和状态，不会执行 purge。
+Then it:
 
-默认保留状态与日志。需要删除它们时使用 `uninstall --purge`。若设置过 `TERMBRIDGE_HOME`，卸载时使用相同的目录。可以手工从 `~/.zshrc` 移除为 TermBridge 添加的 PATH 行。
+- unloads the LaunchAgent and removes its plist
+  (`~/Library/LaunchAgents/io.termbridge.daemon.plist`);
+- removes the launchers in `<state>/bin/` and the binaries in `<state>/libexec/`;
+- removes TermBridge's own `[mcp_servers.termbridge]` section and skill from
+  the Codex configuration (`~/.codex/`), and from the Grok configuration
+  (`~/.grok/`) if install wrote one. Other MCP servers and settings stay;
+- puts back the plugin files in the checkout and the other files `install`
+  recorded in `install-manifest.json`;
+- removes the Time Machine exclusion on `state/workers/` (and any on `state/`)
+  and the Spotlight marker in the log tree.
 
-Windows 当前不支持。历史卸载步骤见 [WINDOWS.md](WINDOWS.md)。
+A file you edited after installing is kept as it is, and listed under
+`retainedModifiedFiles` in the output. If that file is a Codex or Grok
+`config.toml`, the launchers are kept too, because the edited configuration may
+still point at them.
+
+If uninstall cannot confirm that the workers and the daemon have exited, it
+stops with an error and changes nothing: configuration and state stay, and no
+purge happens. `uninstall --force` continues anyway. Workers that were still
+running then keep their shells until no daemon has connected to them for 24
+hours (`TERMBRIDGE_WORKER_ORPHAN_MS`), after which they end on their own. To
+end them sooner, `pkill -f termbridge-worker` (this ends the workers of every
+TermBridge instance under your account).
+
+## State and logs
+
+By default, `uninstall` keeps the state directory, including terminal output
+logs. To delete it as well:
+
+```sh
+termbridge uninstall --purge
+```
+
+`--purge` deletes the whole state directory and this instance's socket. It
+refuses a state directory that is `/`, your home directory or one that contains
+it, the current directory, a symbolic link, or one that does not contain
+TermBridge's `state/` and `run/` directories. It is also deferred when a
+`config.toml` was kept because you edited it; reconcile the files listed in
+`install-manifest.json`, then run it again.
+
+A prebuilt release unpacked in the default `TERMBRIDGE_APP_DIR`
+(`<state>/app/`) is part of the state directory, so `--purge` removes it and
+plain `uninstall` keeps it. If you set `TERMBRIDGE_APP_DIR` somewhere else,
+delete that directory yourself.
+
+If you installed with a non-default `TERMBRIDGE_HOME`, set the same value when
+you uninstall. Its LaunchAgent plist is inside that state directory.
+
+Finally, remove the `PATH` line you added to `~/.zshrc` for TermBridge, if you
+want; `uninstall` does not edit shell startup files.

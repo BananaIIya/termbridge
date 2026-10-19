@@ -210,7 +210,7 @@ async function scenario(): Promise<Step[]> {
 /**
  * Fields the Rust daemon adds on purpose; they are not a parity failure.
  * `config_updates` / `retention` (worker diagnostics) and `attach_clients`
- * (terminal.diagnostics) were added in S2 so the black-box tests can observe
+ * (terminal.diagnostics) were added in the Rust daemon so black-box tests can observe
  * a config push and attach listener cleanup without daemon internals.
  * `cursor` (send) and `output_cursor` / `output` / `output_truncated`
  * (wait_run) let an agent read what its input or command produced without a

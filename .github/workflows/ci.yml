@@ -1,0 +1,66 @@
+# Checks every push and pull request: typecheck, clippy, the Rust and
+# TypeScript unit tests, and the integration suite (real zsh/bash sessions under
+# an isolated TERMBRIDGE_HOME). Actions are pinned to commit SHAs, as in
+# release.yml; Dependabot keeps the pins current.
+
+name: CI
+
+# Pull requests run here; pushes only for main, so a PR branch is not checked
+# twice. Tags go through release.yml, which runs its own checks.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  NODE_VERSION: "24"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: Lint and test (macOS)
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      # native/rust-toolchain.toml is read only below native/; the npm scripts
+      # run cargo from the repository root, so make that channel the default.
+      - name: Install Rust
+        run: |
+          set -euo pipefail
+          toolchain=$(sed -n 's/^channel = "\(.*\)"$/\1/p' native/rust-toolchain.toml)
+          rustup toolchain install "$toolchain" --profile minimal --component clippy
+          rustup default "$toolchain"
+      - run: npm ci --ignore-scripts
+      - run: npm run typecheck
+      - run: npm run lint:native
+      - run: npm run test:native
+      # Unit and integration tests start the release daemon and worker.
+      - run: npm run build:native
+      - run: node scripts/check-version.mjs
+      - run: npm test
+      # tests/helpers/persist-diagnostics.ts collects the isolated instances'
+      # diagnostics in review-artifacts/ (state only, no terminal output).
+      - run: npm run test:integration
+      - name: Upload integration diagnostics
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: integration-diagnostics
+          path: review-artifacts/
+          if-no-files-found: ignore
+          retention-days: 7

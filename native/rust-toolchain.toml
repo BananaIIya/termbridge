@@ -1,0 +1,8 @@
+# The Rust release CI builds, lints and tests with. rustup reads this file only
+# when cargo runs from native/ or below; the npm scripts run cargo from the repo
+# root, so the workflows install this channel and make it the default. Bump it
+# (and rust-version in Cargo.toml) in its own commit, then fix new clippy lints.
+[toolchain]
+channel = "1.98.1"
+components = ["clippy"]
+profile = "minimal"

@@ -4,8 +4,11 @@ Thanks for taking a look. TermBridge is a small, single-maintainer project, so
 please open an issue before starting a large change. That way we can agree on
 the approach before you spend time on it.
 
-Issues and pull requests in English or Chinese are both fine. Most of the
-design docs under `docs/` are currently in Chinese.
+Issues and pull requests in English or Chinese are both fine. The docs under
+`docs/` are in English; Chinese translations of the user guides and the worker
+protocol are in `docs/zh-CN/`. If you change a doc that has a translation,
+update the English one and either update the translation or say in the PR that
+it needs one.
 
 ## Layout
 
@@ -19,15 +22,20 @@ design docs under `docs/` are currently in Chinese.
 | `packages/` | TypeScript libraries shared by the CLI and MCP server |
 | `skills/termbridge` | the skill installed into Codex and Grok |
 | `tests/` | unit, integration, conformance and parity tests |
-| `attic/` | Windows-only code kept for reference. It isn't compiled or tested |
-| `docs/archive/` | historical review and fix reports |
+| `scripts/` | release tooling (`check-version`, `bump-version`, `third-party-licenses`, the release installer) and benchmarks |
+| `docs/` | user guides, [configuration](docs/CONFIGURATION.md), [releasing](docs/RELEASING.md), the worker protocol |
 
-Protocol details are in [docs/WORKER_PROTOCOL.md](docs/WORKER_PROTOCOL.md) and
-the design in [docs/TECHNICAL_DESIGN.md](docs/TECHNICAL_DESIGN.md).
+The architecture is described in the README's "How it works" section and in
+[native/daemon/README.md](native/daemon/README.md) and
+[native/worker/README.md](native/worker/README.md). The daemon-worker protocol
+is in [docs/WORKER_PROTOCOL.md](docs/WORKER_PROTOCOL.md).
 
 ## Setup
 
-You need macOS, Node.js 22.13+ (24 LTS recommended) and stable Rust.
+You need macOS, Node.js 22.13+ (24 LTS recommended) and Rust. CI uses the
+version in [native/rust-toolchain.toml](native/rust-toolchain.toml); rustup
+picks it up automatically for cargo commands run inside `native/`, and
+`rustup default <that version>` makes the npm scripts use it too.
 
 ```sh
 npm ci
@@ -67,9 +75,14 @@ npm run test:all           # everything above plus build and parity
 Integration tests start real zsh/bash sessions and clean up their workers when
 they finish. If a run is interrupted, `npm run test:cleanup` kills strays.
 
+`npm test` needs the release daemon, so run `npm run build:native` (or
+`npm run build`) first.
+
 Before opening a pull request, run at least `npm run typecheck`,
 `npm run lint:native`, `npm test` and `npm run test:native`. Run
 `npm run test:all` too if you touched the daemon, the worker or the protocol.
+CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs the same checks
+plus the integration tests on every pull request.
 
 ## Pull requests
 

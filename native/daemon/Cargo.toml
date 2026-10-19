@@ -1,8 +1,9 @@
 [package]
 name = "termbridge-daemon"
-description = "TermBridge daemon (drop-in replacement for apps/daemon/main.ts)"
+description = "TermBridge daemon (termbridged): terminal registry, leases, runs, task groups and events behind a local socket"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 build = "build.rs"

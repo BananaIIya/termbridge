@@ -5,10 +5,10 @@ registry (schema 3), the client socket and auth token, and speaks IPC protocol 1
 to every client: the CLI, the MCP server and the UI. It supervises
 `termbridge-worker` through [docs/WORKER_PROTOCOL.md](../../docs/WORKER_PROTOCOL.md).
 
-It started as a port of the TypeScript daemon (`apps/daemon`, removed in Phase 2
-S2; last present at tag `pre-s2`). Behaviour is pinned by tests that talk to the
-daemon only over its socket, plus a frozen API golden captured from the last
-TypeScript daemon:
+It started as a port of an earlier TypeScript daemon (`apps/daemon`, no longer
+in the repository). Behaviour is pinned by tests that talk to the daemon only
+over its socket, plus a frozen API golden captured from that TypeScript
+daemon:
 
 | Check | What it holds |
 |---|---|
@@ -47,7 +47,8 @@ prints the source hash; `health.runtime` and `diagnostics.runtime` carry
 
 One thread, one `tokio` `LocalSet`, one `Rc<Daemon>`: the original daemon's
 event-loop model without locks. Each TypeScript class became an `impl Daemon`
-block over that struct; the table below maps modules to their `pre-s2` sources.
+block over that struct; the table below maps modules to the TypeScript sources
+they were ported from.
 
 | Module | TypeScript source |
 |---|---|

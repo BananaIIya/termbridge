@@ -12,7 +12,7 @@ import { CodexAppServerClient, listCodexThreads, readCodexThread, type CodexChil
 import { processStartTime, processMatchesStartStrict } from "../../packages/process-control/index.js";
 
 // F26 (registry transactions, audit retry) now lives in native/daemon/src/registry.rs
-// tests; F09/F27 (native console) moved to attic/tests/unit with the Windows code.
+// tests. F09/F27 covered the Windows native console, which is no longer supported.
 const home = fs.mkdtempSync(path.join(os.tmpdir(), "tb-report-unit-"));
 process.env.TERMBRIDGE_HOME = home;
 after(() => fs.rmSync(home, { recursive: true, force: true }));

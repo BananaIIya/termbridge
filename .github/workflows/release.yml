@@ -8,9 +8,14 @@
 # Each tarball unpacks to termbridge-X.Y.Z-darwin-ARCH/ and contains the source
 # tree (the CLI locates its root via package.json + native/Cargo.toml), the
 # compiled JS in dist/, the prebuilt daemon and worker in dist/native/, and the
-# production node_modules (pure JS, no native addons). Users then run
+# production node_modules (pure JS, no native addons), and THIRD_PARTY_LICENSES
+# for the Rust crates and npm packages it contains. Users then run
 #   node dist/apps/cli/main.js install
 # See docs/RELEASING.md.
+#
+# Rust comes from native/rust-toolchain.toml. rustup reads that file only below
+# native/, and the npm scripts run cargo from the repository root, so each job
+# installs that channel explicitly and makes it the default.
 
 name: Release
 
@@ -43,13 +48,20 @@ jobs:
           node-version: ${{ env.NODE_VERSION }}
           cache: npm
       - name: Install Rust
-        run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
+        run: |
+          set -euo pipefail
+          toolchain=$(sed -n 's/^channel = "\(.*\)"$/\1/p' native/rust-toolchain.toml)
+          rustup toolchain install "$toolchain" --profile minimal --component clippy
+          rustup default "$toolchain"
       # No dependency install scripts: they would run in the job that builds
       # and checksums the release.
       - run: npm ci --ignore-scripts
       - run: npm run typecheck
       - run: npm run lint:native
       - run: npm run test:native
+      # Some unit tests start or install the release daemon
+      # (native/target/release/termbridged), so build it before npm test.
+      - run: npm run build:native
       - run: npm test
 
   native:
@@ -70,7 +82,13 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Install Rust
-        run: rustup toolchain install stable --profile minimal --target ${{ matrix.target }} && rustup default stable
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          toolchain=$(sed -n 's/^channel = "\(.*\)"$/\1/p' native/rust-toolchain.toml)
+          rustup toolchain install "$toolchain" --profile minimal --target "$TARGET"
+          rustup default "$toolchain"
       - name: Build
         run: cargo build --release --locked --manifest-path native/Cargo.toml --target ${{ matrix.target }}
       - name: Verify architecture
@@ -122,8 +140,21 @@ jobs:
           fi
       # No dependency install scripts: they would run in the job that builds
       # and checksums the release.
+      - name: Install Rust
+        run: |
+          set -euo pipefail
+          toolchain=$(sed -n 's/^channel = "\(.*\)"$/\1/p' native/rust-toolchain.toml)
+          rustup toolchain install "$toolchain" --profile minimal
+          rustup default "$toolchain"
       - run: npm ci --ignore-scripts
       - run: npm run build:js
+      # Notices for the crates linked into the binaries (cargo metadata plus the
+      # fetched crate sources) and the production npm packages.
+      - name: Third-party licenses
+        run: |
+          set -euo pipefail
+          cargo fetch --locked --manifest-path native/Cargo.toml
+          node scripts/third-party-licenses.mjs --out THIRD_PARTY_LICENSES
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: native-*
@@ -144,6 +175,7 @@ jobs:
             mkdir -p "$dir/dist/native"
             install -m 0755 "native-artifacts/native-${arch}/termbridged" "$dir/dist/native/termbridged"
             install -m 0755 "native-artifacts/native-${arch}/termbridge-worker" "$dir/dist/native/termbridge-worker"
+            install -m 0644 THIRD_PARTY_LICENSES "$dir/THIRD_PARTY_LICENSES"
             # Production deps are pure JS, so one install serves both arches.
             (cd "$dir" && npm ci --omit=dev --ignore-scripts --no-audit --no-fund)
             tar -C stage -czf "out/${name}.tar.gz" "$name"
@@ -166,10 +198,12 @@ jobs:
           tmp=$(mktemp -d)
           tar -C "$tmp" -xzf "out/termbridge-${VERSION}-darwin-arm64.tar.gz"
           app="$tmp/termbridge-${VERSION}-darwin-arm64"
+          test "$(lipo -archs "$app/dist/native/termbridged")" = arm64
+          test "$(lipo -archs "$app/dist/native/termbridge-worker")" = arm64
+          test -s "$app/THIRD_PARTY_LICENSES"
           "$app/dist/native/termbridged" --version
           node "$app/dist/apps/cli/main.js" --version
           node "$app/dist/apps/cli/main.js" --help > /dev/null
-          lipo -archs "$app/dist/native/termbridge-worker"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: release-${{ steps.version.outputs.version }}
@@ -177,10 +211,41 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  smoke-x64:
+    name: Smoke test (x64 package on Intel)
+    needs: package
+    # The x64 binaries are cross-compiled on Apple silicon; run them on a real
+    # Intel Mac before a release goes out.
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-${{ needs.package.outputs.version }}
+          path: out
+      - name: Unpack and run
+        env:
+          VERSION: ${{ needs.package.outputs.version }}
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          (cd out && shasum -a 256 -c SHA256SUMS)
+          tmp=$(mktemp -d)
+          tar -C "$tmp" -xzf "out/termbridge-${VERSION}-darwin-x64.tar.gz"
+          app="$tmp/termbridge-${VERSION}-darwin-x64"
+          test "$(lipo -archs "$app/dist/native/termbridged")" = x86_64
+          test "$(lipo -archs "$app/dist/native/termbridge-worker")" = x86_64
+          test -s "$app/THIRD_PARTY_LICENSES"
+          "$app/dist/native/termbridged" --version
+          node "$app/dist/apps/cli/main.js" --version
+          node "$app/dist/apps/cli/main.js" --help > /dev/null
+
   release:
     name: Draft GitHub Release
     if: github.ref_type == 'tag'
-    needs: package
+    needs: [package, smoke-x64]
     runs-on: ubuntu-latest
     permissions:
       contents: write

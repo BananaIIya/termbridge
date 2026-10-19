@@ -8,12 +8,15 @@ import { test } from "node:test";
 import { launchAgentPlist } from "../../apps/cli/launch-agent.js";
 import { writeBinWrappers } from "../../apps/cli/install.js";
 import { quotePosixArg } from "../../packages/platform/index.js";
+import { PRODUCT_VERSION } from "../../packages/protocol/constants.js";
 import { holdIdleSleepAssertion, killProcessTreeAsync, processMatchesStartAsync, processMatchesStartStrict, processMatchesStartStrictAsync, processStartTime, processStartTimeAsync, refreshStartTimes, refreshStartTimesAsync, releaseIdleSleepAssertion, processExists } from "../../packages/process-control/index.js";
 import { defaultStateRoot, launchAgentLabel, launchAgentPlistPath, pipeNameForUser, prepareSocketDirectory, workerPipeName } from "../../packages/state-paths/index.js";
 import { excludeVolatileStateFromBackups, includeVolatileStateInBackups } from "../../packages/fs-safe/index.js";
 import { isPathAllowed, normalizePath } from "../../packages/project-scope/index.js";
 
 const mac = { skip: process.platform !== "darwin" };
+// Not a literal, so a version bump (scripts/bump-version.mjs) leaves these tests passing.
+const VERSION = PRODUCT_VERSION.replace(/\./g, "\\.");
 
 // Shell selection (TERMBRIDGE_SHELL) is the worker's: native/common/src/shell.rs tests.
 
@@ -92,7 +95,7 @@ test("installed Unix wrapper runs from another directory with spaces in state pa
   process.env.TERMBRIDGE_HOME = path.join(root, "中文 space ' $literal");
   try {
     const bin = writeBinWrappers();
-    assert.match(execFileSync(path.join(bin, "termbridge"), ["--version"], { cwd: "/tmp", encoding: "utf8" }), /0\.1\.0/);
+    assert.match(execFileSync(path.join(bin, "termbridge"), ["--version"], { cwd: "/tmp", encoding: "utf8" }), new RegExp(VERSION));
     assert.equal(fs.statSync(path.join(bin, "termbridge")).mode & 0o777, 0o755);
   } finally {
     if (old === undefined) delete process.env.TERMBRIDGE_HOME; else process.env.TERMBRIDGE_HOME = old;
@@ -107,7 +110,7 @@ test("install copies the native daemon and worker into libexec", { skip: process
   delete process.env.TERMBRIDGE_DAEMON_BIN;
   try {
     const bin = writeBinWrappers();
-    assert.match(execFileSync(path.join(bin, "termbridged"), ["--version"], { cwd: "/tmp", encoding: "utf8" }), /termbridged 0\.1\.0 \(rust/);
+    assert.match(execFileSync(path.join(bin, "termbridged"), ["--version"], { cwd: "/tmp", encoding: "utf8" }), new RegExp(`termbridged ${VERSION} \\(rust`));
     const libexec = path.join(process.env.TERMBRIDGE_HOME, "libexec");
     assert.equal(fs.existsSync(path.join(libexec, "termbridged")), true);
     assert.equal(fs.existsSync(path.join(libexec, "termbridge-worker")), true, "the worker travels with the daemon");
@@ -125,29 +128,54 @@ test("install copies the native daemon and worker into libexec", { skip: process
   }
 });
 
+// The sticky exclusion `tmutil addexclusion` stores on the directory itself.
+const TIME_MACHINE_EXCLUDE_XATTR = "com.apple.metadata:com_apple_backup_excludeItem";
+function hasStickyExclusion(target: string): boolean {
+  try {
+    execFileSync("/usr/bin/xattr", ["-p", TIME_MACHINE_EXCLUDE_XATTR, target], { stdio: "ignore" });
+    return true;
+  } catch {
+    return false;
+  }
+}
+const tmutilStatus = (target: string) => execFileSync("/usr/bin/tmutil", ["isexcluded", target], { encoding: "utf8" });
+
 test("Mac keeps the volatile state tree out of Time Machine and Spotlight, reversibly", mac, () => {
-  const root = fs.mkdtempSync(path.join(os.homedir(), "Library", "Application Support", "tb-tmx-"));
+  const parent = path.join(os.homedir(), "Library", "Application Support");
+  fs.mkdirSync(parent, { recursive: true });
+  const root = fs.mkdtempSync(path.join(parent, "tb-tmx-"));
   const previous = process.env.TERMBRIDGE_HOME;
   process.env.TERMBRIDGE_HOME = root;
   try {
     const dir = path.join(root, "state");
     const workers = path.join(dir, "workers");
     const logs = path.join(dir, "logs");
-    assert.match(execFileSync("/usr/bin/tmutil", ["isexcluded", dir.replace(/\/state$/, "")], { encoding: "utf8" }), /Included/);
+    // Under a directory Time Machine already skips (a HOME in /private/tmp, a
+    // CI scratch dir), `tmutil isexcluded` says Excluded for every path below
+    // it and cannot show what this code changed. The per-directory exclusion
+    // attribute is checked either way; the effective status only when the
+    // state root itself is backed up.
+    const inherited = /Excluded/.test(tmutilStatus(root));
+    assert.equal(hasStickyExclusion(root), false);
 
     const result = excludeVolatileStateFromBackups();
     assert.equal(result.spotlight, true);
     assert.equal(fs.existsSync(path.join(dir, ".metadata_never_index")), false, "whole state/ must not be Spotlight-skipped");
     assert.ok(fs.existsSync(path.join(logs, ".metadata_never_index")));
     if (result.timeMachine) {
-      assert.match(execFileSync("/usr/bin/tmutil", ["isexcluded", workers], { encoding: "utf8" }), /Excluded/);
-      assert.match(execFileSync("/usr/bin/tmutil", ["isexcluded", dir], { encoding: "utf8" }), /Included/, "registry and tblogs must stay in Time Machine");
+      assert.equal(hasStickyExclusion(workers), true, "state/workers carries a Time Machine exclusion");
+      assert.equal(hasStickyExclusion(dir), false, "registry and tblogs must stay in Time Machine");
+      if (!inherited) {
+        assert.match(tmutilStatus(workers), /Excluded/);
+        assert.match(tmutilStatus(dir), /Included/, "registry and tblogs must stay in Time Machine");
+      }
     }
 
     includeVolatileStateInBackups();
     assert.equal(fs.existsSync(path.join(logs, ".metadata_never_index")), false);
     if (result.timeMachine) {
-      assert.match(execFileSync("/usr/bin/tmutil", ["isexcluded", workers], { encoding: "utf8" }), /Included/);
+      assert.equal(hasStickyExclusion(workers), false, "uninstall removes the exclusion");
+      if (!inherited) assert.match(tmutilStatus(workers), /Included/);
     }
   } finally {
     if (previous === undefined) delete process.env.TERMBRIDGE_HOME;

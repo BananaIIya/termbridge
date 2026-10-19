@@ -2,9 +2,12 @@
  * End-to-end daemon benchmark over the client socket. Self-contained (its own
  * frame client), so it measures any TermBridge build that speaks IPC protocol 1:
  *
- *   tsx scripts/bench-daemon.ts --label baseline --root <checkout with dist/>   # compiled TypeScript daemon + worker
  *   tsx scripts/bench-daemon.ts --label rust --bin native/target/release/termbridged
+ *   tsx scripts/bench-daemon.ts --label baseline --root <checkout with dist/apps/daemon/main.js>
  *   tsx scripts/bench-daemon.ts --report baseline.json rust.json
+ *
+ * --root runs a Node daemon from another checkout; only builds that still had
+ * the TypeScript daemon have one.
  *
  * Every run uses a fresh TERMBRIDGE_HOME and an empty ZDOTDIR. BENCH_SKIP takes
  * a comma-separated list of measurement names to leave out.

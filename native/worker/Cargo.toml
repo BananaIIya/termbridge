@@ -1,8 +1,9 @@
 [package]
 name = "termbridge-worker"
-description = "Per-terminal PTY worker for TermBridge (drop-in replacement for apps/worker/main.ts)"
+description = "Per-terminal PTY worker for TermBridge: owns the shell, its output log and screen model"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 build = "build.rs"

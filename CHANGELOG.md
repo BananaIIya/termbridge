@@ -29,3 +29,50 @@ First public release. macOS only, zsh and bash only.
   conversation through `codex app-server`.
 - `install` registers a LaunchAgent and the Codex and Grok MCP entries and
   skills; `uninstall` restores what it changed and keeps your later edits.
+
+### Security
+
+- A project's `.termbridge.json` task group starts only after you review that
+  exact file with `termbridge tasks trust`; any edit needs a new review, and a
+  model cannot approve it through MCP.
+- A claim that starts a command shows the command and its cwd, and asks before
+  running it.
+- The local status page (`termbridge ui`) needs the per-run key in the URL it
+  prints.
+- A daemon started on demand passes only a short allowlist of environment
+  variables to managed shells, the same as the LaunchAgent, so a key exported
+  in one shell does not reach every terminal.
+- The Codex binary for the thread tools is looked up only in absolute `PATH`
+  entries.
+- Deleting a terminal never follows symlinks out of the state directory.
+
+### Reliability
+
+- Workers wait up to 24 hours for a daemon to re-adopt them, so terminals
+  survive a daemon crash or crash loop until the next `daemon start`.
+- Background re-adoption backs off up to 5 minutes and stops retrying a
+  terminal whose worker is gone, instead of retrying every 3 seconds forever.
+- History reads, offline search and log readiness checks run off the daemon's
+  main loop.
+- A forced stop also ends jobs that left the shell's process tree.
+- Every IPC reply shares one backlog cap, and a client that stops reading is
+  cut off after 1 MiB of unread replies.
+- On an orderly shutdown, the shell's hangup exit is recorded as exit 0 (the
+  raw status stays in `raw_exit_code` / `raw_exit_signal`).
+- `diagnostics.jsonl` records failed and slow requests, rejected connections
+  and worker spawns, rotates at 4 MiB and keeps three older files;
+  `termbridge diagnostics verbose on` records every request.
+
+### Install and packaging
+
+- Prebuilt arm64 and x64 tarballs with `SHA256SUMS`, build provenance
+  attestations and a `THIRD_PARTY_LICENSES` file, plus
+  `scripts/install-release.sh` to install them without Rust.
+- `daemon.autostart: false` and `daemon.start_mode: "manual"` stop the CLI and
+  MCP server from starting a daemon on their own.
+- `install` keeps an explicit `security.allowed_shells: []`, backs up the
+  binaries as files instead of inlining them, and keeps the newest two
+  backups. `uninstall --purge` refuses `/`, a home directory, the current
+  directory and anything that is not a TermBridge state directory.
+- Documentation in English, with Chinese translations in `docs/zh-CN/`, and a
+  configuration reference in `docs/CONFIGURATION.md`.

@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Every place that states the product version must agree with package.json, and
-// CHANGELOG.md must have a section for it. The release workflow runs this before
+// CHANGELOG.md must have a section for it. scripts/bump-version.mjs changes them
+// all at once. The release workflow runs this before
 // packaging; tests/unit/release-hygiene.test.ts runs it on every `npm test`.
 //
 //   node scripts/check-version.mjs            check, print the version
@@ -12,6 +13,7 @@ import { fileURLToPath } from "node:url";
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const read = file => fs.readFileSync(path.join(root, file), "utf8");
 const match = (file, pattern) => read(file).match(pattern)?.[1] ?? null;
+const WORKSPACE_CRATES = ["termbridge-common", "termbridge-daemon", "termbridge-worker"];
 
 const expected = JSON.parse(read("package.json")).version;
 const lock = JSON.parse(read("package-lock.json"));
@@ -23,6 +25,11 @@ const sources = {
   ".codex-plugin/plugin.json": JSON.parse(read(".codex-plugin/plugin.json")).version,
   "docs/packaging/homebrew/termbridge.rb": match("docs/packaging/homebrew/termbridge.rb", /^\s*version "([^"]+)"/m)
 };
+// The workspace crates in Cargo.lock: a stale entry fails `cargo build --locked`
+// in the release workflow.
+for (const crate of WORKSPACE_CRATES) {
+  sources[`native/Cargo.lock ${crate}`] = match("native/Cargo.lock", new RegExp(`^\\[\\[package\\]\\]\\nname = "${crate}"\\nversion = "([^"]+)"`, "m"));
+}
 
 const errors = [];
 const wanted = process.argv[2]?.replace(/^v/, "");

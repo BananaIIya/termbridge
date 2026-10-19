@@ -48,10 +48,18 @@ node dist/apps/cli/main.js install
 - [`.github/workflows/release.yml`](../.github/workflows/release.yml): on a
   `vX.Y.Z` tag it runs typecheck, clippy, and the Rust and TS unit tests. It
   builds arm64 natively and x64 by cross-compiling on a `macos-15` runner,
-  assembles both tarballs plus `SHA256SUMS`, smoke-tests the arm64 package, and
-  creates a **draft** GitHub Release for you to review and publish.
+  assembles both tarballs plus `SHA256SUMS`, and smoke-tests the arm64 package
+  on that runner and the x64 package on an Intel runner (`macos-15-intel`).
+  Then it creates a **draft** GitHub Release for you to review and publish.
   `workflow_dispatch` builds the tarballs as workflow artifacts without
   releasing.
+- Each tarball has a `THIRD_PARTY_LICENSES` file, generated during the build by
+  [`scripts/third-party-licenses.mjs`](../scripts/third-party-licenses.mjs):
+  every Rust crate linked into the binaries and every production npm package,
+  with its license, repository and license text.
+- Rust comes from [`native/rust-toolchain.toml`](../native/rust-toolchain.toml).
+  [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) runs the same
+  checks plus the integration suite on every pull request and push to `main`.
 - [`scripts/install-release.sh`](../scripts/install-release.sh) checks for macOS
   and Node 22.13+, picks the architecture, downloads and verifies the tarball
   against `SHA256SUMS`, unpacks it to
@@ -122,13 +130,19 @@ uses.
 
 ## Release checklist
 
-1. Bump the version in `package.json`, `package-lock.json` and
-   `packages/protocol/constants.ts` (`PRODUCT_VERSION`; the Rust build reads it
-   from there). The workflow fails if `package.json` and `PRODUCT_VERSION`
-   disagree, or if the tag doesn't match.
-2. Run `npm run test:all` locally on macOS, including integration tests, which
-   CI doesn't run because they need real login shells.
-3. Tag and push: `git tag vX.Y.Z && git push origin vX.Y.Z`.
+1. Run `node scripts/bump-version.mjs X.Y.Z`. It sets the version in
+   `package.json`, `package-lock.json`, `packages/protocol/constants.ts`
+   (`PRODUCT_VERSION`; the Rust build reads it from there), `native/Cargo.toml`
+   and the workspace crates in `native/Cargo.lock`, `.codex-plugin/plugin.json`
+   and the Homebrew formula. It also adds a `## X.Y.Z - Unreleased` section to
+   `CHANGELOG.md` and moves installer one-liners pinned to the previous tag.
+   Write the changelog entries, then run `node scripts/check-version.mjs`.
+   The release workflow runs the same check and fails if any of these disagree
+   or the tag doesn't match.
+2. Run `npm run test:all` locally on macOS. CI runs the unit and integration
+   tests too, but not the conformance and parity suites.
+3. Commit, wait for CI, then tag and push:
+   `git tag vX.Y.Z && git push origin vX.Y.Z`.
 4. On a clean Mac (or a fresh user account), download the draft's tarball with
    `curl`, then run `install`, `doctor`, `create`, `inspect` and `uninstall`.
 5. Publish the draft release. Update the Homebrew tap's version and sha256 if
