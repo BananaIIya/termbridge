@@ -15,9 +15,9 @@ node dist/apps/cli/main.js install
 
 daemon（`termbridged`）和 worker（`termbridge-worker`）只有 Rust 实现；`termbridge doctor --project .` 的 `daemon_impl` / `worker_impl` 恒为 `rust`。`TERMBRIDGE_DAEMON_BIN=/path/to/termbridged` 可以让 install 和测试使用另一份二进制。
 
-3. 安装会生成可执行的 shell 启动脚本、Codex（以及 Grok）MCP 配置和 skill，并用 `launchctl bootstrap gui/UID` 注册用户 LaunchAgent。该服务登录时启动，异常退出后重启；主动 `daemon stop` 正常退出后 launchd 不再拉起它，但下一次 CLI 命令或 MCP 工具调用会按需启动 daemon。受管 Worker 独立运行。macOS 服务模型参见 [Apple 官方说明](https://developer.apple.com/library/archive/documentation/MacOSX/Conceptual/BPSystemStartup/Chapters/CreatingLaunchdJobs.html)。
+3. 安装会生成可执行的 shell 启动脚本、Codex MCP 配置和 skill（Grok 见下文），并用 `launchctl bootstrap gui/UID` 注册用户 LaunchAgent。该服务登录时启动，异常退出后重启；主动 `daemon stop` 正常退出后 launchd 不再拉起它，但下一次 CLI 命令或 MCP 工具调用会按需启动 daemon。受管 Worker 独立运行。macOS 服务模型参见 [Apple 官方说明](https://developer.apple.com/library/archive/documentation/MacOSX/Conceptual/BPSystemStartup/Chapters/CreatingLaunchdJobs.html)。
 
-<!-- TODO(lead): Grok 集成正改为可选（opt-in）。确认开关名称和默认值后更新这里；当前代码（apps/cli/install.ts runInstall）在写 Codex 配置时总会同时写 ~/.grok/config.toml 和 ~/.grok/skills/termbridge/SKILL.md。 -->
+Grok 的 CLI 只在 `~/.grok` 已存在或执行 `termbridge install --grok` 时才会写入配置（`~/.grok/config.toml` 和 `~/.grok/skills/termbridge/SKILL.md`），`uninstall` 会移除安装时添加的内容。
 
 4. 将下面一行加入 `~/.zshrc`，然后新开一个终端：
 

@@ -40,8 +40,7 @@ termbridge daemon start
 ## 输入、日志和游标
 
 - `INPUT_UNCONFIRMED` 表示输入可能已经交给 PTY，只是未收到确认。先 inspect/read 检查结果，再决定是否重试；TermBridge 不会自动重发。
-<!-- TODO(lead): 写租约的 TTL/续租正在调整；当前 apps/cli/attach.ts 为 15 秒 TTL、每 5 秒续租。确定后核对本条。 -->
-- 可写 attach 先获取 15 秒写租约，每 5 秒续租；冲突时提示持有人与到期时间。可用 `attach --read-only` 观察，它不会调整尺寸或发送按键，`Ctrl+]` / `Ctrl+C` 均可分离；可写 attach 中 `Ctrl+]` 分离，`Ctrl+C` 发给 shell。运行中失去控制权会明确报错并结束 attach，不会稍后重放被拒绝的输入。
+- 可写 attach 默认共享终端：agent 仍可输入，你自己的按键和调整尺寸始终能生效，即使有 agent 持有写租约。`attach --exclusive` 会获取 15 秒写租约并每 5 秒续租，期间其他客户端收到 `CONTROL_CONFLICT`；若已有他人持有租约，会提示持有人与到期时间。可用 `attach --read-only` 观察，它不会调整尺寸或发送按键，`Ctrl+]` / `Ctrl+C` 均可分离；可写 attach 中 `Ctrl+]` 分离，`Ctrl+C` 发给 shell。运行中失去控制权会明确报错并结束 attach，不会稍后重放被拒绝的输入。
 - 写租约随 detach 或 IPC 连接结束释放；单独运行 CLI `lease` 的租约会在该命令退出时结束。
 - CLI 操作失败返回非零退出码。inspect 的 `TERMINAL_EXITED` / `NO_OUTPUT_YET` / `WORKER_UNREACHABLE` 若包含终端信息，仍视为成功读取状态。
 - 托管日志读取可能返回带事件内字节偏移的新游标；将 `next_cursor` 原样传回，不要拆分或自行修改。旧四段游标仍可用。`READ_LIMIT_TOO_SMALL` 会给出容纳下一个完整 UTF-8 字符所需的 `required_bytes`。

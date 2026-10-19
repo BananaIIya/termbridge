@@ -16,7 +16,7 @@ have; see [Without a GUI session](#without-a-gui-session).
 
 ## Prebuilt release
 
-<!-- TODO(lead): scripts/install-release.sh still says "DRAFT: nothing has been released yet". Confirm this section once the first release has been installed end to end. -->
+No release has been published yet. Until the first one is, build from source as described below; the command here works once `v0.1.0` exists.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/BananaIIya/termbridge/v0.1.0/scripts/install-release.sh | sh
@@ -131,13 +131,13 @@ directory; `uninstall` uses that record to put things back. If any step fails,
 | `~/.codex/skills/termbridge/SKILL.md` | The TermBridge skill for Codex. |
 | `.codex-plugin/plugin.json`, `.mcp.json`, `.agents/plugins/marketplace.json` | Codex plugin files inside the checkout or unpacked release. |
 
-<!-- TODO(lead): confirm the Codex tool approval mode written by mcpConfigBlock (currently default_tools_approval_mode = "writes", with terminal_stop / terminal_delete / terminal_tasks set to "approve") before describing it in more detail here. -->
+The Codex section sets `default_tools_approval_mode = "writes"`, so Codex asks before tools that change something and not before read-only ones. `terminal_stop`, `terminal_delete` and `terminal_tasks` are set to `"prompt"`, so Codex asks before every call to them.
 
-Grok's CLI can be registered the same way: a `[mcp_servers.termbridge]`
-section in `~/.grok/config.toml` and a skill in
-`~/.grok/skills/termbridge/SKILL.md`.
-
-<!-- TODO(lead): the Grok integration is becoming opt-in. Document how to turn it on (flag or setting name) and whether it is off by default. Today's code (apps/cli/install.ts runInstall) writes it unconditionally whenever the Codex files are written, and also adds `[mcp] max_output_bytes = 200000` to ~/.grok/config.toml when that file has no [mcp] table or max_output_bytes yet. -->
+Grok's CLI is registered the same way, but only when `~/.grok` already
+exists or you pass `termbridge install --grok`: a `[mcp_servers.termbridge]`
+section in `~/.grok/config.toml` (plus `[mcp] max_output_bytes = 200000` when
+that file sets no limit yet) and a skill in `~/.grok/skills/termbridge/SKILL.md`.
+`uninstall` removes what install added.
 
 `install` also starts the daemon, and prints a snippet you can add to a
 project's `AGENTS.md` if you want project-local routing.

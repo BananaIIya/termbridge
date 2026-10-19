@@ -16,7 +16,8 @@ terminal yourself the whole time.
 
 > **Scope:** macOS only, zsh or bash only. Built for
 > [Codex](https://github.com/openai/codex) as the reading/driving side; the
-> installer also registers the MCP server with Grok's CLI. Any CLI that runs in
+> installer also registers the MCP server with Grok's CLI when `~/.grok` exists
+> (or with `install --grok`). Any CLI that runs in
 > a terminal can be on the other side. Linux, SSH hosts and Windows are not
 > supported in this release.
 
@@ -42,15 +43,20 @@ That terminal becomes the managed shell, and you start `claude` in it.
 
 Codex calls `terminal_inspect` (the rendered screen, which works for full-screen
 TUIs like Claude Code), `terminal_wait` to block until the review is done, and
-`terminal_read` with a cursor to fetch anything longer than one screen.
+`terminal_read` from inspect's `history_cursor` to page through anything longer
+than one screen.
 
 **3. Talk back.** Codex can answer the other agent directly:
 
 > Tell Claude Code which findings you fixed and ask it to re-check them.
 
 Codex calls `terminal_send`, and the text arrives at Claude Code's prompt as if
-you had typed it. `terminal_lease` gives one writer the terminal at a time, so
-Codex and you don't type over each other.
+you had typed it, even while you are attached: the terminal is shared, and your
+own keys always go through too. To wait for the answer, Codex asks for a marker
+it doesn't type itself (for example "reply with DONE followed by 42") and waits
+for `DONE42`, because the terminal echoes what was sent. Use
+`termbridge attach --exclusive` when you want to keep agents from typing while
+you work, or have an agent take `terminal_lease` to keep other agents out.
 
 Press `Ctrl+]` to detach from the managed terminal. Claude Code keeps running,
 and `termbridge attach --name review` brings you back. The session also
@@ -102,7 +108,9 @@ dependable, and they work for any long-running job:
   (`tb1:ID:GENERATION:SEQ`). The next read starts exactly there, so Codex never
   re-reads megabytes of scrollback or misses lines between polls. `wait` blocks
   on a pattern from a cursor, and `inspect` returns the rendered screen for TUIs.
-- **Write leases.** One writer at a time per terminal, with a TTL.
+- **Shared terminals, optional leases.** You and an agent can both type into
+  the same terminal. An explicit lease (with a TTL) keeps other agents and
+  clients out; a person attached at the keyboard is never locked out.
 - **Claim.** `claim-prepare` turns a terminal you already have open into a
   managed one with a single pasted command and a one-time, 5-minute token.
 - **Run records with real exit codes.** `terminal_run` executes a command in an
@@ -137,7 +145,7 @@ Other tools connect coding agents in other ways. Pick by how you work:
 | You see and steer the other agent live | yes, in tmux | no, it runs inside a tool call | yes, in tmux | yes, in any terminal app via `attach` |
 | Needs tmux | yes | no | yes | no |
 | Reading output | recent lines captured from the pane | the tool's return value | pane capture | cursor-based log reads plus a rendered screen |
-| Concurrent typing | tmux-bridge-mcp: must read a pane before typing into it | n/a | not covered here | write leases with TTL |
+| Concurrent typing | tmux-bridge-mcp: must read a pane before typing into it | n/a | not covered here | shared by default; optional leases with TTL |
 | Survives restarts | as long as the tmux server runs | no session | as long as tmux runs | workers survive chat, MCP server and daemon restarts |
 | Platforms | macOS, Linux (and remote hosts over SSH) | wherever the CLIs run | wherever tmux runs | macOS only |
 
@@ -157,8 +165,10 @@ Other tools connect coding agents in other ways. Pick by how you work:
   work when built from source but haven't been tested.
 - zsh (default, `/bin/zsh`) or bash
 - Node.js 22.13+ (24 LTS recommended) for the CLI and MCP server
-- Rust stable (`cargo`) to build the daemon and worker from source, for now.
-  Prebuilt binaries are planned; see [docs/RELEASING.md](docs/RELEASING.md).
+- Rust (`cargo`; the pinned version is in `native/rust-toolchain.toml`) to build
+  the daemon and worker from source, for now. Prebuilt release tarballs that
+  need no Rust come with the first GitHub release; see
+  [docs/RELEASING.md](docs/RELEASING.md).
 - Codex CLI or desktop app. `codex app-server` is only needed for the optional
   `codex_thread_list` / `codex_thread_read` tools.
 
@@ -198,11 +208,11 @@ What `install` writes (no `sudo`):
 | `~/Library/Application Support/TermBridge/` | state, logs, auth token, `bin/` launchers, `libexec/` binaries |
 | `~/Library/LaunchAgents/io.termbridge.daemon.plist` | starts the daemon at login and restarts it if it crashes |
 | `~/.codex/config.toml`, `~/.codex/skills/termbridge/` | Codex MCP entry and skill (only TermBridge's own section is edited) |
-| `~/.grok/config.toml`, `~/.grok/skills/termbridge/` | the same for Grok's CLI |
+| `~/.grok/config.toml`, `~/.grok/skills/termbridge/` | the same for Grok's CLI, only when `~/.grok` exists or with `install --grok` |
 
 To run without installing anything, use `node dist/apps/cli/main.js daemon start`
-and call the CLI from the clone. More detail is in [docs/INSTALL.md](docs/INSTALL.md)
-(Chinese).
+and call the CLI from the clone. More detail is in [docs/INSTALL.md](docs/INSTALL.md),
+and every setting is listed in [docs/CONFIGURATION.md](docs/CONFIGURATION.md).
 
 ## Quick tour (CLI)
 
@@ -216,7 +226,8 @@ termbridge create --name dev --project . --command 'npm run dev' --keep-awake
 # screen snapshot plus id, generation and next_cursor
 termbridge inspect --name dev --project .
 
-# block until a pattern shows up (max 30 s per call)
+# block until a pattern shows up in output printed from now on (max 30 s per call);
+# pass --cursor CURSOR to also match output since that cursor, e.g. inspect's
 termbridge wait --name dev --project . --pattern ready --timeout 8000
 
 # read only what's new since a cursor
@@ -238,7 +249,7 @@ termbridge delete --project . --id ID --generation 1 --keep-logs
 ```
 
 Replace `ID`, `GENERATION` and `SEQ` with values returned by `inspect`.
-See [docs/FEATURES.md](docs/FEATURES.md) (Chinese) for runs, task groups,
+See [docs/FEATURES.md](docs/FEATURES.md) for runs, task groups,
 events, history and diagnostics, and [.termbridge.example.json](.termbridge.example.json)
 for a task-group example.
 

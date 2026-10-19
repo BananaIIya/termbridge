@@ -13,8 +13,8 @@ Codex 可以通过 MCP 读取它、向它输入。Codex 直接从屏幕上读到
 等它跑完，还可以给它发后续提示。整个过程中你也可以一直在那个终端里看着、自己输入。
 
 > **适用范围：** 仅支持 macOS，仅支持 zsh 或 bash。读取和操作的一方面向
-> [Codex](https://github.com/openai/codex) 设计；安装器也会把 MCP server 注册到
-> Grok 的 CLI。另一方可以是任何在终端里运行的 CLI。本版本不支持 Linux、SSH
+> [Codex](https://github.com/openai/codex) 设计；`~/.grok` 存在时（或使用
+> `install --grok`），安装器也会把 MCP server 注册到 Grok 的 CLI。另一方可以是任何在终端里运行的 CLI。本版本不支持 Linux、SSH
 > 远程主机和 Windows。
 
 ## 示例：把 Claude Code 的审查交给 Codex
@@ -36,15 +36,18 @@ claude            # now inside the managed shell
 > 读取 `review` 终端里 Claude Code 的审查结果，修复它发现的问题。
 
 Codex 会调用 `terminal_inspect`（读取渲染后的屏幕，适用于 Claude Code 这类全屏
-TUI）、`terminal_wait`（阻塞到审查完成），以及带 cursor 的 `terminal_read`
-（读取超过一屏的内容）。
+TUI）、`terminal_wait`（阻塞到审查完成），以及从 inspect 返回的 `history_cursor`
+开始的 `terminal_read`（翻阅超过一屏的内容）。
 
 **3. 回复对方。** Codex 可以直接回复另一个 agent：
 
 > 告诉 Claude Code 你修复了哪些问题，并请它重新检查。
 
-Codex 调用 `terminal_send`，文本会出现在 Claude Code 的提示符处，就像你亲手输入的一样。
-`terminal_lease` 保证同一时间只有一个写入方，Codex 和你不会互相打断输入。
+Codex 调用 `terminal_send`，文本会出现在 Claude Code 的提示符处，就像你亲手输入的一样；
+即使你正 attach 着也可以，终端是共享的，你自己的按键也始终能输入。终端会回显发送的内容，
+所以 Codex 会让对方回复一个它自己没有原样输入过的标记（例如“回复 DONE 加上 42”），
+然后等待 `DONE42`。想在自己操作时不让 agent 输入，用 `termbridge attach --exclusive`；
+想让其他 agent 不能输入，可以让某个 agent 持有 `terminal_lease`。
 
 按 `Ctrl+]` 从受管终端分离。Claude Code 会继续运行，用
 `termbridge attach --name review` 可以重新接入。关闭 Codex 聊天后会话依然存在，
@@ -89,7 +92,8 @@ TermBridge 就是用来和其他 agent 对话的。下面这些功能让它用�
   （`tb1:ID:GENERATION:SEQ`）。下次读取正好从这里开始，Codex 不会重复读取几 MB
   的滚动缓冲，两次轮询之间也不会漏行。`wait` 从某个 cursor 开始阻塞等待匹配的模式，
   `inspect` 返回 TUI 渲染后的屏幕。
-- **写租约。** 每个终端同一时间只有一个写入方，租约带 TTL。
+- **共享终端，可选租约。** 你和 agent 可以同时向同一个终端输入。显式租约（带 TTL）
+  会挡住其他 agent 和客户端，但永远不会挡住正在键盘前 attach 的人。
 - **认领。** `claim-prepare` 把你已经打开的终端变成受管终端，只需粘贴一条命令，
   配合一个 5 分钟有效的一次性令牌。
 - **带真实退出码的运行记录。** `terminal_run` 在空闲的受管 shell 中执行命令，记录实际退出码、
@@ -116,7 +120,7 @@ TermBridge 就是用来和其他 agent 对话的。下面这些功能让它用�
 | 你能实时查看并引导另一个 agent | 能，在 tmux 里 | 不能，它在工具调用内部运行 | 能，在 tmux 里 | 能，通过 `attach` 在任意终端应用里 |
 | 需要 tmux | 是 | 否 | 是 | 否 |
 | 读取输出 | 从窗格抓取最近几行 | 工具的返回值 | 窗格抓取 | 基于 cursor 的日志读取，加上渲染后的屏幕 |
-| 并发输入 | tmux-bridge-mcp：输入前必须先读取窗格 | 不适用 | 本文未涉及 | 带 TTL 的写租约 |
+| 并发输入 | tmux-bridge-mcp：输入前必须先读取窗格 | 不适用 | 本文未涉及 | 默认共享；可选带 TTL 的租约 |
 | 重启后存活 | tmux server 运行期间 | 没有会话 | tmux 运行期间 | worker 在聊天、MCP server 和 daemon 重启后存活 |
 | 平台 | macOS、Linux（以及通过 SSH 的远程主机） | CLI 能运行的地方 | tmux 能运行的地方 | 仅 macOS |
 
@@ -133,8 +137,9 @@ TermBridge 就是用来和其他 agent 对话的。下面这些功能让它用�
   但未经测试。
 - zsh（默认，`/bin/zsh`）或 bash
 - Node.js 22.13+（推荐 24 LTS），用于 CLI 和 MCP server
-- Rust stable（`cargo`），目前需要用它从源码构建 daemon 和 worker。
-  预编译二进制在计划中，见 [docs/RELEASING.md](docs/RELEASING.md)。
+- Rust（`cargo`；固定版本见 `native/rust-toolchain.toml`），目前需要用它从源码构建
+  daemon 和 worker。不需要 Rust 的预编译发布包会随第一个 GitHub Release 提供，见
+  [docs/RELEASING.md](docs/RELEASING.md)。
 - Codex CLI 或桌面应用。只有可选的 `codex_thread_list` / `codex_thread_read`
   工具需要 `codex app-server`。
 
@@ -171,10 +176,11 @@ termbridge doctor --project .
 | `~/Library/Application Support/TermBridge/` | 状态、日志、认证令牌、`bin/` 启动器、`libexec/` 二进制 |
 | `~/Library/LaunchAgents/io.termbridge.daemon.plist` | 登录时启动 daemon，崩溃后自动重启 |
 | `~/.codex/config.toml`, `~/.codex/skills/termbridge/` | Codex 的 MCP 配置项和 skill（只修改 TermBridge 自己的配置段） |
-| `~/.grok/config.toml`, `~/.grok/skills/termbridge/` | Grok CLI 的相同配置 |
+| `~/.grok/config.toml`, `~/.grok/skills/termbridge/` | Grok CLI 的相同配置，仅在 `~/.grok` 存在或使用 `install --grok` 时写入 |
 
 不想安装任何东西的话，可以用 `node dist/apps/cli/main.js daemon start`，
-然后在克隆目录里直接调用 CLI。更多细节见 [docs/INSTALL.md](docs/INSTALL.md)。
+然后在克隆目录里直接调用 CLI。更多细节见 [docs/zh-CN/INSTALL.md](docs/zh-CN/INSTALL.md)，
+全部配置项见 [docs/CONFIGURATION.md](docs/CONFIGURATION.md)（英文）。
 
 ## 快速上手（CLI）
 
@@ -187,7 +193,8 @@ termbridge create --name dev --project . --command 'npm run dev' --keep-awake
 # screen snapshot plus id, generation and next_cursor
 termbridge inspect --name dev --project .
 
-# block until a pattern shows up (max 30 s per call)
+# block until a pattern shows up in output printed from now on (max 30 s per call);
+# pass --cursor CURSOR to also match output since that cursor, e.g. inspect's
 termbridge wait --name dev --project . --pattern ready --timeout 8000
 
 # read only what's new since a cursor
@@ -209,7 +216,7 @@ termbridge delete --project . --id ID --generation 1 --keep-logs
 ```
 
 把 `ID`、`GENERATION` 和 `SEQ` 替换成 `inspect` 返回的值。运行记录、任务组、事件、
-历史和诊断见 [docs/FEATURES.md](docs/FEATURES.md)，任务组示例见
+历史和诊断见 [docs/zh-CN/FEATURES.md](docs/zh-CN/FEATURES.md)，任务组示例见
 [.termbridge.example.json](.termbridge.example.json)。
 
 ## MCP 工具

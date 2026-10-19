@@ -22,8 +22,8 @@ export function mcpEntry(): string {
   return appEntry("mcp-server", "compiled");
 }
 
-/** The Windows daemon (Node + ConPTY) left with the TypeScript daemon; see attic/README.md. */
-export const WINDOWS_DAEMON_UNAVAILABLE = "the Windows daemon is not part of this build (see attic/README.md)";
+/** Windows is not supported: the Windows daemon (Node + ConPTY) left with the TypeScript daemon. */
+export const WINDOWS_DAEMON_UNAVAILABLE = "Windows is not supported; TermBridge runs on macOS";
 
 export function writeBinWrappers(): string {
   ensureStateDirs();
@@ -410,11 +410,13 @@ export function pluginManifest(): Record<string, unknown> {
     version: PRODUCT_VERSION,
     description: "Let Codex see and drive agent CLIs and other programs in managed local terminals via MCP",
     license: "MIT",
-    keywords: ["terminal", "mcp", "macos", "zsh", "bash"],
+    keywords: ["terminal", "mcp", "codex", "claude-code", "macos", "zsh", "bash"],
     skills: "./skills/",
     mcpServers: "./.mcp.json",
     interface: {
       displayName: "TermBridge",
+      developerName: "BananaIIya",
+      websiteURL: "https://github.com/BananaIIya/termbridge",
       shortDescription: "Read and drive other agents' terminals",
       longDescription:
         "Lets Codex read and type into managed zsh/bash terminals on macOS, such as one running Claude Code or Grok, and keeps them alive across chats. The plugin bundles the TermBridge skill and a local STDIO MCP server. Terminals run outside the Codex sandbox.",

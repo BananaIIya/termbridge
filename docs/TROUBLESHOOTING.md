@@ -73,9 +73,13 @@ in your current terminal does not change the registered service.
 - `INPUT_UNCONFIRMED` means the input may already have reached the terminal
   but no confirmation came back. Check with `inspect` or `read` before you
   retry. TermBridge never resends input on its own.
-- A writable `attach` takes a write lease, which it keeps renewing. If someone
-  else holds the lease, attach says who and when it expires. `attach
-  --read-only` watches without resizing the terminal or sending keys. In
+- A writable `attach` shares the terminal: an agent can still type into it,
+  and your own keys and resizes always go through, even while an agent holds a
+  write lease. `attach --exclusive` takes a 15-second write lease and renews it
+  every 5 seconds, so other clients get `CONTROL_CONFLICT` while you are
+  attached; if someone else already holds a lease, it says who and when it
+  expires. `attach --read-only` watches without resizing the terminal or
+  sending keys. In
   writable mode `Ctrl+]` detaches and `Ctrl+C` goes to the shell; in read-only
   mode both detach. If attach loses control while running, it says so and
   exits; input that was refused is not replayed later.
@@ -122,8 +126,6 @@ in your current terminal does not change the registered service.
   is searched in 64 KiB windows that overlap at the edges. A regular expression
   that exceeds its execution budget fails instead of tying up the daemon or
   the worker.
-
-<!-- TODO(lead): the write lease TTL and renewal are changing. Today apps/cli/attach.ts requests ttl_ms 15000 and renews every 5000 ms (lines 80, 229-236); add numbers here once they are settled. -->
 
 ## The diagnostics record
 

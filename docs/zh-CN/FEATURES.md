@@ -18,7 +18,7 @@ termbridge runs --project . --id ID
 
 记录包含 `run_id`、`operation_id`、终端 / generation、命令、状态、开始 / 结束时间、开始 / 结束时的实际 cwd，以及退出码。工作目录通过 shell 集成读取；`cd` 会影响后续命令。命令完成后 shell 可以继续存活。正常命令的 `COMPLETED` 要等到 PTY 中的结束标记落盘，`end_seq` 指向包含该标记的日志记录，因此覆盖此前的前台输出。`start_seq` / `end_seq` 仍可能包含提示符或同时写入的后台输出，不保证精确切出命令独占的文本。
 
-受管 shell 会在屏幕上用暗色显示 `$ 命令` 这一行，方便 attach 的人看到跑的是什么。这一行夹在两个 OSC 标记之间，plain 输出、`search`、`wait` 和任务的 `log` 就绪检查都会跳过它，所以只会匹配命令自己打印的内容。<!-- TODO(lead): terminal_wait 语义正在调整；确认其匹配是否仍跳过回显行。 -->`wait_run` 返回的 `output` 取自回显之后的开始标记和结束标记之间，是这次命令自己的输出（保留末尾 8 KiB）；`output_cursor` 指向 `start_seq`，可以从头分页读取。
+受管 shell 会在屏幕上用暗色显示 `$ 命令` 这一行，方便 attach 的人看到跑的是什么。这一行夹在两个 OSC 标记之间，plain 输出、`search`、`wait` 和任务的 `log` 就绪检查都会跳过它，所以只会匹配命令自己打印的内容。普通 `send` 输入的文本没有这类标记，所以如果 `wait` 的匹配模式也能匹配游标之后发送过的文本，`wait` 会直接拒绝：那段文本的回显会在任何命令运行之前就被匹配到。`wait_run` 返回的 `output` 取自回显之后的开始标记和结束标记之间，是这次命令自己的输出（保留末尾 8 KiB）；`output_cursor` 指向 `start_seq`，可以从头分页读取。
 
 `send` 回执区分已写入 PTY 和等待写入的队列；两者均不代表命令执行完成。请求已经发出却丢失回执时，返回 `INPUT_UNCONFIRMED`，应先检查输出或用原 `operation_id` 查询。累计待写输入上限为 1 MiB，超限请求在写入前返回 `RESOURCE_EXHAUSTED`；`diagnostics` 中的 `pending_input_bytes` 和 `input_error` 可查看后续交付情况。
 
@@ -63,7 +63,7 @@ termbridge tasks status --project . --group-id GROUP_ID
 termbridge tasks stop --project . --group-id GROUP_ID
 ```
 
-`.termbridge.json` 里的命令以你的身份在 Codex 沙箱外运行，Codex 的审批框只显示任务组名。<!-- TODO(lead): terminal_tasks 的 Codex 审批模式正在改为 "prompt"；确认此句与安装配置一致。 -->所以未审核或审核后被改过的文件，`tasks start` 一律返回 `AUTH_SCOPE_DENIED` 并给出 `trust_command`；审核只能在交互式终端里由你本人完成，MCP 无法代为记录。从自己的终端运行 `tasks start` 时，会直接弹出审核。
+`.termbridge.json` 里的命令以你的身份在 Codex 沙箱外运行。`install` 会把 `terminal_tasks` 设为每次调用都需要审批，而 Codex 的审批框只显示任务组名。所以未审核或审核后被改过的文件，`tasks start` 一律返回 `AUTH_SCOPE_DENIED` 并给出 `trust_command`；审核只能在交互式终端里由你本人完成，MCP 无法代为记录。从自己的终端运行 `tasks start` 时，会直接弹出审核。
 
 `plan` 只检查并返回执行顺序。启动前验证依赖、循环、目录和全部环境引用；依赖按拓扑顺序依次启动，共有依赖只执行一次。最多 30 个任务，配置文件最多 1 MiB，单条命令最多 64 KiB。任务名最多 24 个字符。`cwd` 必须是项目内部目录，符号链接逃逸也会拒绝。任务配置不能设置保留的 `TERMBRIDGE_*` 变量。
 
@@ -138,6 +138,6 @@ CLI 遍历该 generation 的保留日志，纯文本去掉 ANSI 样式，HTML �
 
 本页功能对应的 MCP 工具：`terminal_run`、`terminal_wait_run`、`terminal_runs`、`terminal_events`、`terminal_diagnostics`、`terminal_history`、`terminal_history_read`、`terminal_history_search`、`terminal_tasks`。后者通过 `action: plan/start/status/stop` 管理任务组。
 
-构建：`npm run typecheck && npm run build`。代码更新后需让 daemon 和 MCP 进程重新加载版本；旧 Worker 不会热替换，已有会话仍保留原版本功能。需要新构建的功能时创建新终端。诊断页可核对各进程是否已加载新构建。<!-- TODO(lead): 原文写 `install` 不会自动重启用户 daemon 或终止现有任务；但 macOS 上 `install` 会 launchctl bootout + bootstrap 重新加载 LaunchAgent（apps/cli/launch-agent.ts），可能重启由 launchd 启动的 daemon。请确认升级说明。 -->
+构建：`npm run typecheck && npm run build`。代码更新后需让 daemon 和 MCP 进程重新加载版本；旧 Worker 不会热替换，已有会话仍保留原版本功能。需要新构建的功能时创建新终端。诊断页可核对各进程是否已加载新构建。macOS 上 `install` 会重新加载 LaunchAgent，因此会重启 daemon；正在运行的终端和任务不会中断，新 daemon 会重新接管它们。
 
 系统通知需在本机验证。Shell hook 处理参考 [zsh hook 文档](https://zsh.sourceforge.io/Doc/Release/Functions.html)。
