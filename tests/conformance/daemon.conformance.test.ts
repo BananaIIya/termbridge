@@ -139,7 +139,7 @@ test("terminal lifecycle: output, cursors without duplicates, search and resize"
   fs.rmSync(outside, { recursive: true, force: true });
 });
 
-test("attach streams output until detach; quiet input under another lease is rejected by notification", async () => {
+test("attach streams output until detach; under another lease, attached keystrokes go through and other quiet input is rejected", async () => {
   const terminal = await create("attach");
   const session = new IpcSession();
   await session.connect();
@@ -151,14 +151,25 @@ test("attach streams output until detach; quiet input under another lease is rej
   const holder = client();
   const lease = await call("terminal.lease", { id: terminal.id, generation: 1, ttl_ms: 10000 }, holder);
   assert.equal(lease.ok, true, JSON.stringify(lease));
+  // A request-style send is an API write, held to the lease even from the attached connection.
   const blocked = await session.request<any>("terminal.send", { id: terminal.id, generation: 1, text: "true", project_root: project });
   assert.equal(blocked.code, "CONTROL_CONFLICT");
-  session.notify("terminal.send", { id: terminal.id, generation: 1, text: "true", project_root: project });
+  // Keystrokes from the person attached to this terminal are never refused by a lease.
+  session.notify("terminal.send", { id: terminal.id, generation: 1, text: "true\r", project_root: project });
+  // Quiet input from a connection that is not attached is refused and reported.
+  const other = new IpcSession();
+  await other.connect();
+  const otherNotes: any[] = [];
+  other.onNotification = (note) => otherNotes.push(note);
+  assert.equal((await other.request<any>("terminal.list", { project_root: project })).ok, true);
+  other.notify("terminal.send", { id: terminal.id, generation: 1, text: "true", project_root: project });
   const rejectedBy = Date.now() + 3000;
-  while (Date.now() < rejectedBy && !notes.some((note) => note.method === "terminal.input_rejected")) await sleep(25);
-  const rejected = notes.find((note) => note.method === "terminal.input_rejected");
+  while (Date.now() < rejectedBy && !otherNotes.some((note) => note.method === "terminal.input_rejected")) await sleep(25);
+  const rejected = otherNotes.find((note) => note.method === "terminal.input_rejected");
   assert.equal(rejected?.params.code, "CONTROL_CONFLICT");
   assert.equal(typeof rejected?.params.holder, "string");
+  other.close();
+  assert.ok(!notes.some((note) => note.method === "terminal.input_rejected"), "attached keystrokes must not be rejected");
   assert.equal((await call("terminal.lease", { id: terminal.id, release: true }, holder)).ok, true);
 
   await sendAndWait(terminal.id, 1, "ATTACH_", "LIVE");

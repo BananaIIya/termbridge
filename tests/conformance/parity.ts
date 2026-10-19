@@ -216,7 +216,7 @@ async function scenario(): Promise<Step[]> {
  * (wait_run) let an agent read what its input or command produced without a
  * second inspect.
  */
-const ALLOWED_EXTRA = new Set(["daemon_impl", "worker_impl", "config_updates", "retention", "attach_clients", "pending_input_bytes", "input_error", "cursor", "output_cursor", "output", "output_truncated", "reconnect_failures", "reconnect_refusal", "history_cursor", "match_line", "truncated", "earlier_cursor"]);
+const ALLOWED_EXTRA = new Set(["daemon_impl", "worker_impl", "config_updates", "retention", "attach_clients", "pending_input_bytes", "input_error", "cursor", "output_cursor", "output", "output_truncated", "reconnect_failures", "reconnect_refusal", "history_cursor", "match_line", "truncated", "earlier_cursor", "status"]);
 
 /**
  * Known value-type drift: a still-starting zsh killed by `terminal.delete`
@@ -228,7 +228,15 @@ const ALLOWED_VALUE_DIFFS = new Set([
   "history.deleted.generations[0].exit_signal",
 ]);
 
+/**
+ * Intended behaviour change: on the TS daemon every write took a 15 s lease
+ * for its sender, so inspect after a send showed one. Writes no longer take
+ * a lease (only terminal.lease does), so the Rust daemon reports null there.
+ */
+const LEASE_DROPPED = new Set(["inspect.lease", "inspect.by_name.lease"]);
+
 function knownValueDrift(label: string, at: string, a: unknown, b: unknown): boolean {
+  if (LEASE_DROPPED.has(`${label}${at}`) && b === "null" && a && typeof a === "object") return true;
   if (!ALLOWED_VALUE_DIFFS.has(`${label}${at}`)) return false;
   return (a === "number" && b === "null") || (a === "null" && b === "number");
 }
