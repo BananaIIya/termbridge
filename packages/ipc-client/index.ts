@@ -19,7 +19,7 @@ import {
 } from "../protocol/index.js";
 import { execFileHidden } from "../platform/index.js";
 import { daemonLaunch, repoRootFromHere } from "../entrypoints/index.js";
-import { launchAgentLabel, launchAgentPlistPath, pipeNameForUser, stateRoot } from "../state-paths/index.js";
+import { daemonLogPath, launchAgentLabel, launchAgentPlistPath, pipeNameForUser, stateRoot } from "../state-paths/index.js";
 import { processExists, startDetachedProcess } from "../process-control/index.js";
 import { recordThrottled } from "../diagnostics/index.js";
 import { readOrCreateToken } from "../auth/index.js";
@@ -45,14 +45,20 @@ export class DaemonClient {
     return this.session.request<T>(method, params, timeoutMs);
   }
 
-  async ensureReady(timeoutMs = 8000): Promise<void> {
+  /**
+   * Connect and ping until the daemon answers or `timeoutMs` passes. An
+   * AUTH_FAILED or protocol mismatch is final: retrying with the same token
+   * or client cannot change the answer. `giveUp` lets a caller stop early on a
+   * connection error it knows will not resolve (no daemon process at all).
+   */
+  async ensureReady(timeoutMs = 8000, options: { giveUp?: (error: unknown) => boolean } = {}): Promise<void> {
     const deadline = Date.now() + timeoutMs;
     let lastError: unknown;
     while (Date.now() < deadline) {
       try {
         await this.session.connect(Math.max(100, Math.min(1000, deadline - Date.now())));
         const ping = await this.session.request<{ protocol?: number }>("ping", {}, 1000);
-        if (!ping.ok) throw new Error(ping.message || "daemon ping failed");
+        if (!ping.ok) throw Object.assign(new Error(ping.message || "daemon ping failed"), { code: ping.code });
         const advertised = Number(ping.protocol);
         if (Number.isFinite(advertised) && advertised !== PROTOCOL_VERSION) {
           throw Object.assign(
@@ -64,6 +70,7 @@ export class DaemonClient {
       } catch (error) {
         lastError = error;
         this.session.close();
+        if (finalReadinessError(error) || options.giveUp?.(error)) throw error;
         await sleep(150);
       }
     }
@@ -82,26 +89,74 @@ export class DaemonClient {
 export async function ensureDaemonRunning(client?: DaemonClient, options: { explicitStart?: boolean } = {}): Promise<void> {
   const probe = client ?? new DaemonClient();
   try {
+    // A running daemon owns its configuration policy. Reach it even when a
+    // fresh CLI/MCP process cannot parse config.json, so recovery stays usable.
+    // With no socket to connect to and no daemon process, stop probing at once
+    // instead of spending the whole budget before starting one.
+    let unavailable: unknown;
+    try {
+      await probe.ensureReady(2000, { giveUp: (error) => nothingListening(error) && !daemonProcessAlive() });
+      return;
+    } catch (error) {
+      // A daemon that refuses this process (sandboxed, wrong token) is running:
+      // starting another one cannot help, and must not be attempted.
+      if (finalReadinessError(error)) throw error;
+      unavailable = error;
+    }
+    // Startup still fails closed: never replace invalid policy with defaults.
     const config = loadConfig();
     const automaticStart = config.daemon.autostart && config.daemon.start_mode !== "manual";
-    const pid = readPidFile();
-    if ((pid && processExists(pid.pid)) || (!automaticStart && !options.explicitStart)) {
-      try {
-        await probe.ensureReady(2000);
-        return;
-      } catch (error) {
-        if (!automaticStart && !options.explicitStart) {
-          throw Object.assign(new Error("Daemon is unavailable and automatic startup is disabled; run termbridge daemon start explicitly.", { cause: error }), { code: ReasonCode.DAEMON_UNAVAILABLE });
-        }
-        // fall through to restart
-      }
+    if (!automaticStart && !options.explicitStart) {
+      throw Object.assign(new Error("Daemon is unavailable and automatic startup is disabled; run termbridge daemon start explicitly.", { cause: unavailable }), { code: ReasonCode.DAEMON_UNAVAILABLE });
     }
-    startDaemonDetached();
-    await probe.ensureReady(10000);
+    await startDaemonAndWait(probe, 10000);
   } finally {
     // The caller keeps an explicitly supplied client. A readiness-only probe
     // must release its socket, including when startup fails.
     if (!client) probe.close();
+  }
+}
+
+/**
+ * Start a daemon and wait until it answers. A daemon that exits before it
+ * listens (it refuses to run sandboxed, or cannot take its state directory)
+ * is reported at once with the last line it logged, not after the timeout.
+ */
+export async function startDaemonAndWait(client: DaemonClient, timeoutMs = 10000): Promise<void> {
+  const started = startDaemonDetached();
+  try {
+    await client.ensureReady(timeoutMs, { giveUp: (error) => nothingListening(error) && started.exited() });
+  } catch (error) {
+    if (!started.exited() || finalReadinessError(error)) throw error;
+    const reason = lastDaemonLogLine();
+    throw Object.assign(new Error(`The daemon exited during startup${reason ? `: ${reason}` : ""}. See ${daemonLogPath()}.`, { cause: error }), { code: ReasonCode.DAEMON_UNAVAILABLE });
+  }
+}
+
+function finalReadinessError(error: unknown): boolean {
+  const code = (error as { code?: unknown } | null)?.code;
+  return code === ReasonCode.AUTH_FAILED || code === ReasonCode.PROTOCOL_MISMATCH;
+}
+
+/** No socket file, or a socket file nobody accepts on. */
+function nothingListening(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | null)?.code;
+  return code === "ENOENT" || code === "ECONNREFUSED";
+}
+
+function daemonProcessAlive(): boolean {
+  const pid = readPidFile();
+  return Boolean(pid?.pid && processExists(pid.pid));
+}
+
+function lastDaemonLogLine(): string | null {
+  try {
+    const text = fs.readFileSync(daemonLogPath(), "utf8");
+    const lines = text.trimEnd().split("\n");
+    // Lines start with an ISO timestamp; the reason is what follows it.
+    return lines.at(-1)?.replace(/^\S+\s+/, "").slice(0, 400) || null;
+  } catch {
+    return null;
   }
 }
 
@@ -307,7 +362,11 @@ export function mapRpcError(raw: JsonRpcFailure): ReturnType<typeof failResult> 
   return failResult(ReasonCode.INVALID_ARGUMENT, raw.error.message);
 }
 
-export function startDaemonDetached(): number | undefined {
+/**
+ * Start the daemon in the background. `exited()` turns true once a daemon this
+ * call spawned has exited; it stays false when launchd was asked to start it.
+ */
+export function startDaemonDetached(): { pid: number | undefined; exited: () => boolean } {
   const mode = loadConfig().daemon.start_mode;
   if (process.platform === "darwin" && mode === "launch_agent") {
     try {
@@ -321,7 +380,7 @@ export function startDaemonDetached(): number | undefined {
           const alive = Boolean(pid?.pid && processExists(pid.pid));
           if (alive) {
             execFileHidden("/bin/launchctl", ["kickstart", `gui/${process.getuid!()}/${launchAgentLabel()}`]);
-            return undefined;
+            return { pid: undefined, exited: () => false };
           }
           // A clean shutdown leaves the LaunchAgent loaded but not running
           // (KeepAlive SuccessfulExit=false). kickstart is then a no-op, so
@@ -333,12 +392,15 @@ export function startDaemonDetached(): number | undefined {
     }
   }
   const { executable, args } = daemonLaunch();
-  return startDetachedProcess({
+  let exited = false;
+  const pid = startDetachedProcess({
     executable,
     args,
     cwd: repoRootFromHere(),
-    env: daemonEnvironment(process.env)
+    env: daemonEnvironment(process.env),
+    onExit: () => { exited = true; }
   });
+  return { pid, exited: () => exited || pid === undefined };
 }
 
 const DAEMON_ENV_NAMES = new Set(["HOME", "USER", "LOGNAME", "PATH", "SHELL", "TMPDIR", "LANG", "SSH_AUTH_SOCK", "__CF_USER_TEXT_ENCODING", "XDG_RUNTIME_DIR"]);

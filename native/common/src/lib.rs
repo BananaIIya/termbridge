@@ -8,6 +8,7 @@ pub mod boot;
 pub mod contract;
 pub mod diag;
 pub mod paths;
+pub mod peer;
 pub mod procs;
 pub mod protocol;
 pub mod runs;

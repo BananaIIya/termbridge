@@ -90,6 +90,12 @@ where
 }
 
 pub fn register_client(shared: &Shared, stream: UnixStream) {
+    // Refuse before registration: a sandboxed token holder must not write,
+    // subscribe to output, or count as a daemon for the orphan watch.
+    if termbridge_common::peer::peer_refusal(std::os::fd::AsRawFd::as_raw_fd(&stream)).is_some() {
+        diag::record_throttled("worker_rejected:sandboxed", 5000, "ipc_rejected", json!({ "stage": "peer_sandboxed", "worker_impl": "rust" }));
+        return;
+    }
     // macOS gives a Unix socket 8 KB, less than one output batch: without room
     // in the kernel the notification queue crosses its high-water mark and
     // output frames for an attached daemon are skipped.

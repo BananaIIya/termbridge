@@ -3,7 +3,7 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 
-import { DaemonClient, startDaemonDetached } from "../../packages/ipc-client/index.js";
+import { DaemonClient, daemonEnvironment, startDaemonAndWait } from "../../packages/ipc-client/index.js";
 import { daemonLaunch } from "../../packages/entrypoints/index.js";
 import { PRODUCT_VERSION } from "../../packages/protocol/index.js";
 import { pidPath, stateRoot } from "../../packages/state-paths/index.js";
@@ -58,9 +58,8 @@ async function main(): Promise<void> {
   if (cmd === "install") {
     const result = runInstall({ grok: has("--grok") });
     const client = new DaemonClient();
-    startDaemonDetached();
     try {
-      await client.ensureReady(10000);
+      await startDaemonAndWait(client, 10000);
     } catch (error) {
       process.stderr.write(`daemon start warning: ${error instanceof Error ? error.message : String(error)}\n`);
     } finally {
@@ -117,14 +116,13 @@ async function main(): Promise<void> {
   if (cmd === "daemon" && sub === "start") {
     if (has("--foreground")) {
       const { executable, args } = daemonLaunch();
-      const child = spawn(executable, args, { stdio: "inherit" });
+      const child = spawn(executable, args, { stdio: "inherit", env: daemonEnvironment(process.env) });
       process.exitCode = await new Promise((resolve) => child.on("exit", (code) => resolve(code ?? 1)));
       return;
     }
-    startDaemonDetached();
     const client = new DaemonClient();
     try {
-      await client.ensureReady(10000);
+      await startDaemonAndWait(client, 10000);
       const health = await client.request("health");
       process.stdout.write(`${JSON.stringify(health, null, 2)}\n`);
     } finally {

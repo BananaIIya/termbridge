@@ -62,8 +62,8 @@ termbridge CLI / termbridge-mcp ──┐
   mode `0700`. If that directory is a symlink, owned by another user or not
   private, TermBridge doesn't use it and falls back to a socket directory inside
   the state directory. Sockets are `0600`.
-- **Sandboxed processes are refused.** The daemon reads each client's process
-  id from the socket and refuses every request from a sandboxed process, such
+- **Sandboxed processes are refused.** The daemon and every worker check each
+  connecting process's id from the socket and refuse sandboxed processes, such
   as a command Codex runs inside its sandbox. Such a command can often read
   `auth.token`, and with network access it could otherwise reach the socket and
   drive terminals without any MCP approval. The MCP server and the CLI that you
@@ -99,14 +99,15 @@ termbridge CLI / termbridge-mcp ──┐
   including another local user's, would receive it.
   It also checks the `Host` and `Origin` headers and the browser fetch context
   to resist DNS rebinding and cross-site requests.
-- **Daemon environment.** A daemon started on demand (no LaunchAgent) keeps
+- **Daemon environment.** A daemon started by the CLI, either on demand or
+  with `daemon start --foreground`, keeps
   only `HOME`, `USER`, `LOGNAME`, `PATH`, `SHELL`, `TMPDIR`, `LANG`, `LC_*`,
   `SSH_AUTH_SOCK`, `XDG_RUNTIME_DIR` and `TERMBRIDGE_*` from whoever started it,
   like the LaunchAgent does. API keys exported in the shell or the Codex
   process that happened to start it don't reach managed shells or tasks.
 
-In practice, any process running as your macOS user can read `auth.token` and
-drive TermBridge directly. That includes the agents you run inside managed
+In practice, any unsandboxed process running as your macOS user can read
+`auth.token` and drive TermBridge directly. That includes the agents you run inside managed
 terminals (Claude Code, Grok) and any script they start: with the token they
 can type into any managed terminal and read any project's history without
 going through Codex or its approval prompts, and they can talk to worker
