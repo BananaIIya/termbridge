@@ -71,8 +71,10 @@ test("H1: task trust is recorded per project and file digest, capped per project
   assert.equal(fs.statSync(taskTrustPath()).mode & 0o777, 0o600);
 });
 
-test("H1: the installed Codex config always asks before terminal_tasks", () => {
-  assert.match(mcpConfigBlock("node", ""), /\[mcp_servers\.termbridge\.tools\.terminal_tasks\]\napproval_mode = "prompt"/);
+test("H1: the installed Codex config always asks before terminal_tasks and every destructive tool", () => {
+  for (const tool of ["terminal_tasks", "terminal_stop", "terminal_delete", "terminal_prune"]) {
+    assert.match(mcpConfigBlock("node", ""), new RegExp(`\\[mcp_servers\\.termbridge\\.tools\\.${tool}\\]\\napproval_mode = "prompt"`), tool);
+  }
 });
 
 test("M2: a claim that starts a command is refused without a terminal and runs only on yes", async () => {

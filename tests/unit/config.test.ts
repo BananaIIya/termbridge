@@ -98,3 +98,15 @@ test("unknown config keys are warnings, but wrong types still fail the load", ()
   assert.equal(loadConfig().terminal.max_total, DEFAULT_CONFIG.terminal.max_total);
   assert.throws(() => saveConfig({ ...structuredClone(DEFAULT_CONFIG), security: { allowed_roots: "nope" } } as never), /Invalid config array/);
 });
+
+test("a config.json broken after a good read fails closed instead of serving the old policy", () => {
+  saveConfig({ ...structuredClone(DEFAULT_CONFIG), daemon: { ...DEFAULT_CONFIG.daemon, autostart: false } });
+  assert.equal(loadConfig().daemon.autostart, false);
+  const file = configPath();
+  fs.writeFileSync(file, "{ not json");
+  const stamped = fs.statSync(file).mtimeMs;
+  fs.utimesSync(file, new Date(stamped + 40), new Date(stamped + 40));
+  assert.throws(() => loadConfig(), /Invalid TermBridge configuration/);
+  saveConfig(structuredClone(DEFAULT_CONFIG));
+  assert.equal(loadConfig().daemon.autostart, DEFAULT_CONFIG.daemon.autostart);
+});

@@ -69,6 +69,9 @@ async function main(): Promise<void> {
     process.stdout.write("\nAdd this to AGENTS.md if you want project-local routing:\n\n");
     process.stdout.write(agentsSnippet());
     process.stdout.write(`\nAdd ${result.binDir} to PATH to use termbridge / termbridge-mcp / termbridged.\n`);
+    // Install finished, but something (such as launchd refusing the agent)
+    // needs the user's attention: say it last, where it is seen.
+    if (typeof result.warning === "string" && result.warning) process.stderr.write(`\nwarning: ${result.warning}\n`);
     return;
   }
   if (cmd === "uninstall") {
@@ -423,39 +426,63 @@ function printCommandHelp(cmd: string, sub?: string): void {
     doctor: `termbridge doctor [--project PATH] [--json]\n\nA LOST record fails the check. termbridge prune removes those records.`,
     wait: `termbridge wait [--id ID|--name NAME] [--cursor CURSOR] [--pattern TEXT] [--regex] [--timeout MS] [--exit]`,
     ui: `termbridge ui [--port 17890]\n\nRead-only status page. The default port is 17890.`,
-    create: `termbridge create --name NAME [--project PATH] [--command CMD] [--keep-awake|--no-keep-awake]`,
-    search: `termbridge search --query TEXT [--id ID|--name NAME] [--regex]`
+    create: `termbridge create --name NAME [--project PATH] [--cwd DIR] [--command CMD] [--keep-awake|--no-keep-awake]`,
+    search: `termbridge search --query TEXT [--id ID|--name NAME] [--regex] [--max N]`,
+    read: `termbridge read --cursor CURSOR [--format plain|ansi|screen|events]\n\nRead forward from a cursor (from inspect, send, wait or an earlier read).`,
+    "daemon stop": `termbridge daemon stop [--force]\n\nStop the daemon; managed terminals keep running and the next daemon re-adopts them. --force signals a daemon that no longer answers, after checking its pid still belongs to it.`,
+    "daemon start": `termbridge daemon start [--foreground]\n\nStart the daemon in the background, or in this terminal with --foreground.`,
+    attach: `termbridge attach [--name NAME|--id ID] [--generation N] [--project PATH] [--create] [--read-only|--exclusive]\n\nShare a managed terminal in this window. Ctrl+] detaches. --read-only neither types nor resizes; --exclusive keeps other clients from typing.`
   };
-  process.stdout.write(`${help[topic] ?? help[cmd] ?? `Unknown command: ${cmd}\n\n`}${help[topic] || help[cmd] ? "\n" : ""}`);
-  if (!help[topic] && !help[cmd]) printHelp();
+  const text = help[topic] ?? help[cmd];
+  if (text) {
+    process.stdout.write(`${text}\n`);
+    return;
+  }
+  // Every other command: its usage lines from the full help ("tasks" also
+  // matches "tasks plan|start"; "history read" matches "history read|search").
+  const usageFor = (prefix: string) => usageText().split("\n").filter((line) => {
+    const rest = line.startsWith(`  termbridge ${prefix}`) ? line.slice(`  termbridge ${prefix}`.length) : null;
+    return rest !== null && (rest === "" || rest.startsWith(" ") || rest.startsWith("|"));
+  });
+  const specific = usageFor(topic);
+  const lines = specific.length ? specific : usageFor(cmd);
+  if (lines.length) {
+    process.stdout.write(`${lines.map((line) => line.trim()).join("\n")}\n`);
+    return;
+  }
+  process.stdout.write(`Unknown command: ${cmd}\n\n`);
+  printHelp();
 }
 
 function printHelp(): void {
-  process.stdout.write(`termbridge ${PRODUCT_VERSION}
+  process.stdout.write(usageText());
+}
+function usageText(): string {
+  return `termbridge ${PRODUCT_VERSION}
 
 Usage:
   termbridge install [--grok]
   termbridge uninstall [--purge] [--force]
   termbridge plugin validate
   termbridge daemon start [--foreground]
-  termbridge daemon stop
+  termbridge daemon stop [--force]
   termbridge doctor [--project PATH] [--json]
   termbridge diagnostics log [--summary] [--kind KIND] [--limit N]
   termbridge diagnostics verbose [on|off]   record every request and MCP call (method, code, ms)
   termbridge list [--project PATH] [--all] [--json]
   termbridge prune [--project PATH] [--all] [--keep-logs]
-  termbridge create --name NAME [--project PATH] [--command CMD] [--keep-awake|--no-keep-awake]
+  termbridge create --name NAME [--project PATH] [--cwd DIR] [--command CMD] [--keep-awake|--no-keep-awake]
   termbridge inspect [--id ID|--name NAME] [--project PATH] [--json]
-  termbridge read --cursor CURSOR
-  termbridge send (--id ID|--name NAME) [--generation N] --text TEXT
+  termbridge read --cursor CURSOR [--format plain|ansi|screen|events]
+  termbridge send (--id ID|--name NAME) [--generation N] --text TEXT [--no-submit]
   termbridge stop (--id ID|--name NAME) [--generation N] [--force]
   termbridge delete (--id ID|--name NAME) [--generation N] [--keep-logs]
-  termbridge attach [--name NAME|--id ID] [--project PATH] [--create] [--read-only|--exclusive]
+  termbridge attach [--name NAME|--id ID] [--generation N] [--project PATH] [--create] [--read-only|--exclusive]
   termbridge attach-or-create [--name NAME] [--project PATH] [--exclusive]
-  termbridge claim-prepare --name NAME [--project PATH] [--command CMD]
+  termbridge claim-prepare --name NAME [--project PATH] [--cwd DIR] [--command CMD]
   termbridge claim --token TOKEN [--no-attach]
   termbridge wait [--id ID|--name NAME] [--cursor CURSOR] [--pattern TEXT] [--regex] [--timeout MS] [--exit]
-  termbridge search --query TEXT [--id ID|--name NAME] [--regex]
+  termbridge search --query TEXT [--id ID|--name NAME] [--regex] [--max N]
   termbridge lease --id ID --generation N [--ttl MS] [--release]
   termbridge ui [--port 17890]
   termbridge audit [--limit N]
@@ -472,7 +499,7 @@ Notes:
 Extended terminal workflows (use --project PATH to select a project):
 ${EXTENSIONS_HELP}
 Read local Codex chats (not TermBridge terminals):
-${CODEX_CLI_HELP.split("\n").slice(3).join("\n")}`);
+${CODEX_CLI_HELP.split("\n").slice(3).join("\n")}`;
 }
 
 main().catch((error: unknown) => {

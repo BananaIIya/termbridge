@@ -623,8 +623,8 @@ export function startDetachedProcess(input: {
   args: string[];
   cwd: string;
   env?: NodeJS.ProcessEnv;
-  /** Called when the child exits or could not be spawned at all. */
-  onExit?: () => void;
+  /** Called with the exit code when the child exits, or null if it could not be spawned. */
+  onExit?: (code: number | null) => void;
 }): number | undefined {
   const child = spawn(input.executable, input.args, {
     detached: true,
@@ -634,8 +634,8 @@ export function startDetachedProcess(input: {
   });
   // spawn() reports failures (ENOENT, EPERM) asynchronously; without a listener the
   // error event would crash the caller's process.
-  child.on("error", () => input.onExit?.());
-  child.on("exit", () => input.onExit?.());
+  child.on("error", () => input.onExit?.(null));
+  child.on("exit", (code) => input.onExit?.(code));
   child.unref();
   return child.pid;
 }

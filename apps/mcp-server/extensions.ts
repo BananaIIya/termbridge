@@ -10,7 +10,7 @@ export function registerExtensionTools(server: McpServer, call: Call): void {
   const project = z.string().optional().describe("Project root; defaults to the client's working directory.");
   const operation = z.string().min(1).max(128).describe("Stable unique operation ID. Reuse only when querying/retrying the exact same request; never generate another ID after an uncertain response.");
   server.registerTool("terminal_run", {
-    title: "Run a tracked shell command", description: "Execute at a confirmed idle shell prompt and return run_id. Records actual command exit status and cwd independently of shell lifetime. The same operation_id never replays input; ordinary terminal_send remains for raw interactive input.",
+    title: "Run a tracked shell command", description: "Execute at a confirmed idle shell prompt and return run_id. Records actual command exit status and cwd independently of shell lifetime. The same operation_id never replays input; ordinary terminal_send remains for raw interactive input. INPUT_UNCONFIRMED means the command may have started: query terminal_wait_run or retry with the same operation_id. RESOURCE_EXHAUSTED or WORKER_UNREACHABLE means the worker refused it and nothing ran.",
     inputSchema: z.object({ project_root: project, id: z.string(), generation: z.number().int().positive(), command: z.string().min(1).max(65536), operation_id: operation }),
     annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false }
   }, args => call("terminal.run", args, 15000));

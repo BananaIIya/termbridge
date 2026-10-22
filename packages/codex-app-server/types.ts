@@ -8,10 +8,10 @@ export const MAX_CODEX_LIST_LIMIT = 100;
 export const DEFAULT_CODEX_READ_MESSAGES = 80;
 export const MAX_CODEX_READ_MESSAGES = 200;
 
+/** clientInfo for codex app-server; client.ts adds `version: PRODUCT_VERSION`. */
 export const CODEX_CLIENT_INFO = {
   name: "termbridge",
-  title: "TermBridge",
-  version: "0.1.0"
+  title: "TermBridge"
 } as const;
 
 export const CODEX_OPT_OUT_NOTIFICATIONS = [

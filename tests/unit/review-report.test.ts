@@ -137,12 +137,18 @@ test("F23 destructive identity requires the exact recorded creation time", () =>
   assert.equal(processMatchesStartStrict(process.pid, start! + 1), false);
 });
 
-test("F24 malformed hot configuration retains the last valid restrictions", () => {
+// The daemon keeps its last valid configuration on its own (native config.rs).
+// The CLI and MCP server only read the file to decide how to start a daemon, so
+// a file broken after a good read fails closed there instead of starting one
+// under a policy the user has since replaced.
+test("F24 malformed hot configuration fails closed in the CLI and MCP server", () => {
   saveConfig({ ...structuredClone(DEFAULT_CONFIG), security: { ...DEFAULT_CONFIG.security, allowed_roots: [home] } });
   assert.deepEqual(loadConfig().security.allowed_roots, [home]);
   fs.writeFileSync(configPath(), '{"security":');
-  assert.deepEqual(loadConfig().security.allowed_roots, [home]); assert.match(configLoadError()!, /Invalid/);
+  assert.throws(() => loadConfig(), /Invalid/); assert.match(configLoadError()!, /Invalid/);
   fs.writeFileSync(configPath(), '{"security":{"allowed_roots":"wrong type"}}');
+  assert.throws(() => loadConfig(), /Invalid/);
+  saveConfig({ ...structuredClone(DEFAULT_CONFIG), security: { ...DEFAULT_CONFIG.security, allowed_roots: [home] } });
   assert.deepEqual(loadConfig().security.allowed_roots, [home]);
 });
 

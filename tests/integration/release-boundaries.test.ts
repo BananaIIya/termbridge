@@ -131,7 +131,9 @@ test("sandboxed peers cannot use worker RPCs or send notifications with a valid 
     { id: 4, method: "read", params: { from_seq: 1 } },
     { id: 5, method: "inspect", params: { scrollback_lines: 0 } }
   ], true);
-  assert.ok(boxed.replies.every((reply: any) => reply.error?.code === -32001), "a sandboxed peer received a successful worker result");
+  // The worker drops a sandboxed peer before registration, so it gets no
+  // result at all: at most an auth error, then a closed connection.
+  assert.deepEqual(boxed.replies.filter((reply: any) => reply.error?.code !== -32001), [], "a sandboxed peer received a worker result");
   assert.ok(boxed.error === null || ["ECONNRESET", "EPIPE"].includes(boxed.error), JSON.stringify(boxed));
   await run(h.call, id, "printf '%s%s\\n' normal control");
   assert.equal(fs.existsSync(requestMarker), false, "sandboxed send executed");

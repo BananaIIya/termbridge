@@ -100,7 +100,7 @@ function createServer(): McpServer {
     "terminal_create",
     {
       title: "Create TermBridge terminal",
-      description: "Create a persistent zsh or bash session that survives this chat. Use for servers, simulations, watches, or an agent CLI the user wants you to read and answer.",
+      description: "Create a persistent zsh or bash session that survives this chat. Use for servers, simulations, watches, or an agent CLI the user wants you to read and answer. Returns cursor, the start of the new shell's output: pass it to terminal_wait or terminal_read to see what the first command prints. When an existing terminal is reused (reused=true), cursor is its current end instead.",
       inputSchema: z.object({
         name: z.string().describe("Stable name inside the project, e.g. simulation"),
         project_root: projectRoot,
@@ -166,7 +166,7 @@ function createServer(): McpServer {
     {
       title: "Stop TermBridge terminal",
       description:
-        "Send Ctrl+C to the foreground job. The shell stays alive. Pass force=true to kill the worker and PTY. Destructive.",
+        "Send Ctrl+C to the foreground job. The shell stays alive. Pass force=true to kill the worker and PTY. Destructive. WORKER_UNREACHABLE with stop_confirmed=false means the interrupt may not have arrived: inspect, then retry or use force.",
       inputSchema: z.object({
         id: z.string(),
         generation: z.number().int(),
@@ -211,7 +211,7 @@ function createServer(): McpServer {
     {
       title: "Wait for TermBridge output",
       description:
-        "Block until new output after the current end (or after cursor), a pattern in that new output, or process exit (exit=true also returns when the terminal is LOST). Already-visible text is not rematched unless you pass a cursor from before it; terminal_send returns that cursor. A pattern that also matches text you sent after the cursor is refused, since the echo would match first. On a match, content is the whole output window containing it and match_line the matching line; truncated=true means earlier output was passed over, readable with terminal_read from earlier_cursor. Max 30s.",
+        "Block until new output after the current end (or after cursor), a pattern in that new output, or process exit (exit=true also returns when the terminal is LOST). Already-visible text is not rematched unless you pass a cursor from before it; terminal_send returns that cursor. A pattern that also matches text you sent after the cursor is refused, since the echo would match first. On a match, content is the whole output window containing it and match_line the matching line; truncated=true means earlier output was passed over, readable with terminal_read from earlier_cursor; gap=true (on a match, an exit or a timeout) means some of that output was removed by retention, and oldest_available_cursor, also given as earlier_cursor, is the earliest readable point. A timeout returns ok:false with code WAIT_TIMEOUT and a next_cursor: that is normal for a slow program, so call terminal_wait again from next_cursor rather than from an older cursor. Max 30s per call.",
       inputSchema: z.object({
         id: optionalId,
         name: z.string().optional(),
@@ -335,7 +335,7 @@ function createServer(): McpServer {
       description: "Reserve the terminal for your writes: other clients (other agents, the CLI) get CONTROL_CONFLICT until the lease expires or is released. Writing does not need a lease. A person attached to the terminal can always type, and an attach started with --exclusive holds the lease itself. TTL defaults to 15s, max 60s.",
       inputSchema: z.object({
         id: z.string(),
-        generation: z.number().int(),
+        generation: z.number().int().optional().describe("Current generation from inspect; required to take a lease, ignored with release"),
         release: z.boolean().optional(),
         ttl_ms: z.number().int().optional(),
         project_root: projectRoot

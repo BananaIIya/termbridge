@@ -98,10 +98,10 @@ export function loadConfig(): TermBridgeConfig {
       value = parseConfig(JSON.parse(fs.readFileSync(file, "utf8")), warnings);
     } catch (error) {
       configError = `Invalid TermBridge configuration in ${file}: ${error instanceof Error ? error.message : "cannot read config"}`;
-      if (configCache?.file === file) {
-        configCache = { ...configCache, at: now, mtimeMs };
-        return configCache.value;
-      }
+      // Fail closed even when an earlier read succeeded: a long-lived MCP
+      // server must not keep starting daemons under a policy the user has
+      // since replaced. (The daemon keeps its last good config on its own.)
+      configCache = null;
       throw new Error(configError);
     }
   }

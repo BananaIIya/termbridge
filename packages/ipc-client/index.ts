@@ -128,10 +128,16 @@ export async function startDaemonAndWait(client: DaemonClient, timeoutMs = 10000
     await client.ensureReady(timeoutMs, { giveUp: (error) => nothingListening(error) && started.exited() });
   } catch (error) {
     if (!started.exited() || finalReadinessError(error)) throw error;
+    if (started.exitCode() === DAEMON_EXIT_SANDBOXED) {
+      throw Object.assign(new Error("The daemon can't run inside a sandbox, and this command runs in one (for example Codex's or Claude Code's command sandbox). Start it once from an unsandboxed terminal with `termbridge daemon start`, or let the TermBridge MCP server start it.", { cause: error }), { code: ReasonCode.DAEMON_UNAVAILABLE });
+    }
     const reason = lastDaemonLogLine();
     throw Object.assign(new Error(`The daemon exited during startup${reason ? `: ${reason}` : ""}. See ${daemonLogPath()}.`, { cause: error }), { code: ReasonCode.DAEMON_UNAVAILABLE });
   }
 }
+
+/** termbridged's exit status when it finds itself sandboxed (EX_NOPERM). */
+export const DAEMON_EXIT_SANDBOXED = 77;
 
 function finalReadinessError(error: unknown): boolean {
   const code = (error as { code?: unknown } | null)?.code;
@@ -366,7 +372,7 @@ export function mapRpcError(raw: JsonRpcFailure): ReturnType<typeof failResult> 
  * Start the daemon in the background. `exited()` turns true once a daemon this
  * call spawned has exited; it stays false when launchd was asked to start it.
  */
-export function startDaemonDetached(): { pid: number | undefined; exited: () => boolean } {
+export function startDaemonDetached(): { pid: number | undefined; exited: () => boolean; exitCode: () => number | null } {
   const mode = loadConfig().daemon.start_mode;
   if (process.platform === "darwin" && mode === "launch_agent") {
     try {
@@ -380,7 +386,7 @@ export function startDaemonDetached(): { pid: number | undefined; exited: () => 
           const alive = Boolean(pid?.pid && processExists(pid.pid));
           if (alive) {
             execFileHidden("/bin/launchctl", ["kickstart", `gui/${process.getuid!()}/${launchAgentLabel()}`]);
-            return { pid: undefined, exited: () => false };
+            return { pid: undefined, exited: () => false, exitCode: () => null };
           }
           // A clean shutdown leaves the LaunchAgent loaded but not running
           // (KeepAlive SuccessfulExit=false). kickstart is then a no-op, so
@@ -393,14 +399,15 @@ export function startDaemonDetached(): { pid: number | undefined; exited: () => 
   }
   const { executable, args } = daemonLaunch();
   let exited = false;
+  let exitCode: number | null = null;
   const pid = startDetachedProcess({
     executable,
     args,
     cwd: repoRootFromHere(),
     env: daemonEnvironment(process.env),
-    onExit: () => { exited = true; }
+    onExit: (code) => { exited = true; exitCode = code; }
   });
-  return { pid, exited: () => exited || pid === undefined };
+  return { pid, exited: () => exited || pid === undefined, exitCode: () => exitCode };
 }
 
 const DAEMON_ENV_NAMES = new Set(["HOME", "USER", "LOGNAME", "PATH", "SHELL", "TMPDIR", "LANG", "SSH_AUTH_SOCK", "__CF_USER_TEXT_ENCODING", "XDG_RUNTIME_DIR"]);
