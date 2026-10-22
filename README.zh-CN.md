@@ -133,17 +133,24 @@ TermBridge 就是用来和其他 agent 对话的。下面这些功能让它用�
 
 ## 系统要求
 
-- Apple silicon 上的 macOS。在 macOS 26 上开发和测试；Intel Mac 从源码构建应该可以运行，
-  但未经测试。
+- macOS 13 或更高版本。在 Apple silicon 的 macOS 26 上开发并日常使用。Intel 版本是交叉编译的，
+  在 CI 的 Intel runner 上通过了冒烟测试，但实际使用还很少。
 - zsh（默认，`/bin/zsh`）或 bash
 - Node.js 22.13+（推荐 24 LTS），用于 CLI 和 MCP server
-- Rust（`cargo`；固定版本见 `native/rust-toolchain.toml`），目前需要用它从源码构建
-  daemon 和 worker。不需要 Rust 的预编译发布包会随第一个 GitHub Release 提供，见
-  [docs/RELEASING.md](docs/RELEASING.md)。
 - Codex CLI 或桌面应用。只有可选的 `codex_thread_list` / `codex_thread_read`
   工具需要 `codex app-server`。
+- 只有从源码构建时才需要 Rust（固定版本见 `native/rust-toolchain.toml`）。发布包自带预编译二进制。
 
 ## 安装
+
+安装预编译发布包（不需要 Rust）。脚本会用 `SHA256SUMS` 校验下载；如果 GitHub CLI（`gh`）已登录，
+还会验证它确实由发布流水线构建：
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/BananaIIya/termbridge/v0.1.0/scripts/install-release.sh | sh
+```
+
+它会解压到 `~/Library/Application Support/TermBridge/app/` 并运行 `install`。从源码构建：
 
 ```sh
 git clone https://github.com/BananaIIya/termbridge.git termbridge

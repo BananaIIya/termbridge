@@ -161,18 +161,28 @@ Other tools connect coding agents in other ways. Pick by how you work:
 
 ## Requirements
 
-- macOS on Apple silicon. Developed and tested on macOS 26; Intel Macs should
-  work when built from source but haven't been tested.
+- macOS 13 or later. Developed and used daily on macOS 26 on Apple silicon.
+  Intel builds are cross-compiled and pass a smoke test on an Intel runner in
+  CI, but have seen little real use.
 - zsh (default, `/bin/zsh`) or bash
 - Node.js 22.13+ (24 LTS recommended) for the CLI and MCP server
-- Rust (`cargo`; the pinned version is in `native/rust-toolchain.toml`) to build
-  the daemon and worker from source, for now. Prebuilt release tarballs that
-  need no Rust come with the first GitHub release; see
-  [docs/RELEASING.md](docs/RELEASING.md).
 - Codex CLI or desktop app. `codex app-server` is only needed for the optional
   `codex_thread_list` / `codex_thread_read` tools.
+- Rust only if you build from source (the pinned version is in
+  `native/rust-toolchain.toml`). Release packages ship prebuilt binaries.
 
 ## Install
+
+Install the prebuilt release (no Rust needed). The script checks the download
+against `SHA256SUMS`, and with a signed-in GitHub CLI (`gh`) also verifies that
+the release workflow built it:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/BananaIIya/termbridge/v0.1.0/scripts/install-release.sh | sh
+```
+
+It unpacks into `~/Library/Application Support/TermBridge/app/` and runs
+`install`. To build from source instead:
 
 ```sh
 git clone https://github.com/BananaIIya/termbridge.git termbridge

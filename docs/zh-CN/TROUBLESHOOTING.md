@@ -17,17 +17,24 @@
 | `TERMINAL_LIMIT` | 已达到 `terminal.max_total`（默认 24）。先 `stop --force` / `delete` 再 create。`daemon stop` 不杀 worker，重启仍占名额。 |
 | `RESOURCE_EXHAUSTED` | 单条 IPC 连接超过 32 个 in-flight，或 OS 返回 EMFILE/ENOSPC/ENOMEM。失败不排队；检查 `ulimit -n`、磁盘和 `daemon.log`。 |
 | `DAEMON_INTERNAL_ERROR`，或消息与参数无关的 `INVALID_ARGUMENT` | daemon 处理请求时内部出错，不是参数问题，不要改参数重试。`daemon.log` 中有 `ipc METHOD failed (rpc CODE): ...`，`termbridge diagnostics log --kind ipc_request` 中该请求的 code 为 `DAEMON_INTERNAL_ERROR`。 |
+| `AUTH_FAILED`（"Sandboxed processes can't drive TermBridge"） | 命令运行在沙箱里（Codex 的命令沙箱、Claude Code 的 Bash 沙箱）。daemon 和 worker 拒绝沙箱进程，即使 token 正确。改用 MCP 工具，或在普通终端里运行 CLI。其他 `AUTH_FAILED` 通常是两个 `TERMBRIDGE_HOME` 的 token 不一致。 |
+| "The daemon can't run inside a sandbox" | CLI 在沙箱里尝试启动 daemon；daemon 发现自己在沙箱中会以状态 77 退出。在普通终端运行一次 `termbridge daemon start`，或交给 LaunchAgent / MCP server 启动。 |
+| `WAIT_TIMEOUT` | 等待期内没有匹配，对慢程序是正常情况；从返回的 `next_cursor` 继续等。`OUTPUT_GAP` 或 wait 的 `gap: true` 表示那段输出已被清理，从 `oldest_available_cursor` 继续。 |
+| 安装或升级后最初几次请求约 2 秒，或弹出隐私授权 | daemon 是 ad-hoc 签名，每次构建在 macOS 看来都是新程序；它第一次访问 `~/Desktop`、`~/Documents`、`~/Downloads` 下的项目时可能等待授权弹窗，每个构建授权一次即可。 |
+| 状态目录被删除或移走后 daemon 自行退出 | 预期行为：状态目录不在了，daemon 会关闭，而不是写进已删除的文件或重建目录；worker 也会因此结束各自的 shell。重新运行 `install` 来重建状态目录。git 超时可用 `termbridge diagnostics log --kind git_timeout` 查看（记录的是目录哈希，目录本身写在 `daemon.log`）。 |
 | `CONFIG_INVALID` | `config.json` 存在但无法使用（JSON 无效、类型错误或取值越界）。修复前 daemon 拒绝创建终端、claim 和启动任务组，并跳过日志清理；读取、停止和删除仍可用。错误消息和 `termbridge doctor` 会给出文件与错误。未知字段只产生警告。 |
 | `DAEMON_INTERNAL_ERROR` | daemon 处理请求时内部出错，不是参数问题，改参数没用；查看 `daemon.log` 和 `termbridge diagnostics log --kind ipc_request`。 |
 | 错误消息 `Method not found: ...` 或 `FEATURE_UNAVAILABLE` | 通常是 CLI/MCP 与 daemon 版本不一致；重新 `install` 并重启 daemon。 |
 | 需要备份/恢复 | 见下方[备份与恢复](#备份与恢复)。 |
 | `Daemon instance is busy` | 另一个 daemon 仍持有实例锁，可能暂时无响应。等待其恢复后重试；不要删除 `run/daemon-lock.sqlite` 或 socket 强行启动第二个实例。 |
+| `install` 最后提示 "warning: The LaunchAgent is installed but launchd would not load it" | 安装已完成、daemon 在运行，但 launchd 不肯加载 LaunchAgent，所以登录时不会自动启动。运行警告里给出的 `launchctl enable ... && launchctl bootstrap ...` 命令即可。 |
 | 登录服务不运行 | 用下方 launchctl 命令检查；LaunchAgent 执行 `libexec/termbridged`，工作目录是状态目录（仓库放在 `~/Desktop`、`~/Documents` 等 TCC 保护目录下时，这一点避免了 launchd 起的 daemon 在 getcwd 上卡住）。SSH 无图形登录域时使用直接 daemon start。 |
 | launchd 启动的 daemon 一直不响应 | 多半是 TCC：daemon 在打开 socket 之前先读一次工作目录，被拦时卡在启动阶段（daemon 起不来），而不是卡在首个请求。确认 plist 的 `WorkingDirectory` 是状态目录（重新 `install` 会改写）。 |
 | 原生标签为空 | Mac 上属于明确的平台限制，doctor 的 `native_screen_capture` 为 false。 |
 | socket 路径过长 | 默认是 `/tmp/termbridge-UID/termbridge-v1-HASH.sock`；如设置 `XDG_RUNTIME_DIR`，确保完整 socket 路径短于 104 字节。 |
 | 后台任务在睡眠时暂停 | 正常系统行为。macOS 上用 `terminal_create` 的 `keep_awake`（CLI `--keep-awake`）可以挡住*空闲*睡眠；合盖睡眠和系统重启后的进程恢复仍然不在承诺范围内。 |
 
+其余错误码（`AUTH_SCOPE_DENIED`、`NOT_FOUND`、`INVALID_CURSOR`、`NAME_IN_USE`、`CLAIM_*`、`CONTROL_CONFLICT`、`RUN_BUSY`、`INPUT_UNCONFIRMED` 等）见[英文版](../TROUBLESHOOTING.md)的表格。
 
 ```sh
 launchctl print "gui/$(id -u)/io.termbridge.daemon"

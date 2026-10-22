@@ -3,8 +3,9 @@
 ## Reporting a vulnerability
 
 Please **don't** open a public issue for security problems. Use GitHub's
-private vulnerability reporting instead: the **Security** tab of this
-repository, then **Report a vulnerability**.
+private vulnerability reporting instead: the **Security** tab of
+[the repository](https://github.com/BananaIIya/termbridge/security), then
+**Report a vulnerability**.
 
 Include the TermBridge commit or version, your macOS version, and steps to
 reproduce. Please don't attach unredacted terminal logs, your `auth.token`, or
@@ -42,7 +43,8 @@ needs a new review. No MCP tool records that approval, but it is a file under
 the state directory: a command that runs as you, including one sent through
 `terminal_send` or `terminal_run`, can write it directly, so approve those
 calls like any shell command. The installer also sets `terminal_tasks` to
-always ask in Codex.
+always ask in Codex, as it does for the destructive `terminal_stop`,
+`terminal_delete` and `terminal_prune`.
 
 **Grok's CLI gets no per-tool approval settings from the installer.** Check
 how your Grok version approves MCP tool calls before you let it use the write
@@ -105,6 +107,19 @@ termbridge CLI / termbridge-mcp ──┐
   `SSH_AUTH_SOCK`, `XDG_RUNTIME_DIR` and `TERMBRIDGE_*` from whoever started it,
   like the LaunchAgent does. API keys exported in the shell or the Codex
   process that happened to start it don't reach managed shells or tasks.
+  The LaunchAgent sets only `PATH`, `TERMBRIDGE_HOME` and a few `TERMBRIDGE_*`
+  variables, but launchd also passes every variable set with
+  `launchctl setenv`, and those do reach managed shells and `from_env` task
+  values.
+- **A deleted state directory stays deleted.** After startup the daemon and
+  workers pin the state directory they started with. If it is deleted or
+  replaced, they stop accepting the old token, never recreate the directory or
+  mint a new token, and shut down.
+- **The daemon refuses to run sandboxed.** A daemon started from a sandboxed
+  command (Codex's command sandbox, Claude Code's Bash sandbox) would be
+  refused by its own workers, so it exits at once with status 77 and the CLI
+  says so. Start it from an unsandboxed terminal, or let the MCP server or the
+  LaunchAgent start it.
 
 In practice, any unsandboxed process running as your macOS user can read
 `auth.token` and drive TermBridge directly. That includes the agents you run inside managed
@@ -124,6 +139,14 @@ integrations too. No TermBridge code path turns output into input: every write
 happens only because a client called a write tool. Whether injected text can
 get there depends on the model and on your approval settings, so don't set
 `terminal_send`, `terminal_run` or `terminal_create` to "always allow".
+
+`termbridge attach` passes the terminal's output to your terminal emulator as
+it is, like `ssh` or `tmux` do. A program in a managed terminal can therefore
+use escape sequences your emulator supports, such as setting the window title
+or, where the emulator allows it, writing the clipboard (OSC 52). Use
+`attach --read-only` or `terminal_inspect` to look at output you don't trust,
+and turn off clipboard access from programs in your emulator if you don't
+need it.
 
 Project scope is not a boundary against the model. Each call names its
 `project_root`, so a model can read another project's terminals and history by

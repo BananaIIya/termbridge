@@ -5,10 +5,10 @@ please open an issue before starting a large change. That way we can agree on
 the approach before you spend time on it.
 
 Issues and pull requests in English or Chinese are both fine. The docs under
-`docs/` are in English; Chinese translations of the user guides and the worker
-protocol are in `docs/zh-CN/`. If you change a doc that has a translation,
-update the English one and either update the translation or say in the PR that
-it needs one.
+`docs/` are in English; shorter Chinese summaries of the user guides and the
+worker protocol are in `docs/zh-CN/` (README.zh-CN.md is a full translation).
+If you change a doc that has a summary, update the English one and either update
+the summary or say in the PR that it needs one.
 
 ## Layout
 

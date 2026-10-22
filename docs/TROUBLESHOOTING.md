@@ -4,7 +4,11 @@
 
 Start with `termbridge doctor --project .`. If the `termbridge` command is not
 installed yet, run `node dist/apps/cli/main.js doctor --project .` from the
-checkout.
+checkout. Its `ok` is true only when no check blocks you, and then `code` is
+`OK`; otherwise `code` names the first blocking finding.
+`capabilities.autostart` says how a daemon actually gets started here:
+`launch_agent` (the LaunchAgent is loaded), `detached` (clients start one on
+demand) or `manual`.
 
 | Symptom | What to check or do |
 |---|---|
@@ -17,13 +21,30 @@ checkout.
 | `WORKER_UNREACHABLE` | Read `state/workers/ID.log` in the state directory. Check that the shell starts and that `termbridge-worker` is in the same directory as `termbridged`. A restarted daemon tries to reconnect to workers that are still alive. |
 | A worker sent SIGTERM ends up EXITED, not LOST | That is intended. On SIGTERM a worker flushes its output, writes `exit.json` and exits as a shutdown. To simulate a crash, use SIGKILL. Inside TermBridge, `termbridge stop --force` is the forced stop. |
 | `TERMINAL_LIMIT` | `terminal.max_total` active terminals (default 24) already exist. `stop --force` or `delete` one before creating another. `daemon stop` does not end workers, so their terminals still count after the daemon restarts. |
+| The daemon stopped by itself after the state directory was deleted or moved | Intended: a daemon whose state directory is gone shuts down instead of writing into deleted files or recreating it, and workers end their shells for the same reason. `daemon.log` (if the directory came back) says `state_root_gone`. Run `install` again to recreate the state directory. |
 | `CONFIG_INVALID` | `config.json` exists but cannot be used (invalid JSON, a wrong type or an out-of-range value). Until it is fixed the daemon refuses to create terminals, start claims or task groups, and skips log cleanup; reading, stopping and deleting keep working. The message and `termbridge doctor` name the file and the error. Unknown keys are only warnings. See [CONFIGURATION.md](CONFIGURATION.md). |
 | `RESOURCE_EXHAUSTED` | One IPC connection had more than 32 requests in flight, or the OS reported EMFILE, ENFILE, ENOSPC or ENOMEM. Failed requests are not queued. Check `ulimit -n`, free disk space and `daemon.log`. |
 | Error message `Method not found: ...`, or `FEATURE_UNAVAILABLE` | The CLI or MCP server and the daemon are different versions. Run `install` again and restart the daemon (`termbridge daemon stop`, then `termbridge daemon start`). |
 | `DAEMON_INTERNAL_ERROR` | The daemon failed while handling the request. This is not a parameter problem, so changing the parameters will not help. `daemon.log` has a line `ipc METHOD failed (rpc CODE): ...`, and `termbridge diagnostics log --kind ipc_request` shows the request with code `DAEMON_INTERNAL_ERROR`. |
 | `Daemon instance is busy; its lock is still held` | Another daemon still holds the instance lock and may be unresponsive for a moment. Wait for it and retry. Do not delete `run/daemon-lock.sqlite` or the socket to force a second daemon to start. `termbridge daemon stop --force` kills the daemon recorded in `daemon.pid`, after checking that the pid still belongs to it. |
+| `install` ends with "warning: The LaunchAgent is installed but launchd would not load it" | Install finished and the daemon runs, but launchd wouldn't load the LaunchAgent, so it won't start at login. Run the `launchctl enable ... && launchctl bootstrap ...` command the warning prints, then check it with `launchctl print`. |
 | The login service is not running | Check it with the `launchctl` command below. The LaunchAgent runs `libexec/termbridged` with the state directory as its working directory. Over SSH there is no GUI login domain; start the daemon directly (see [INSTALL.md](INSTALL.md#without-a-gui-session)). |
 | The daemon started by launchd never answers | Usually macOS privacy controls (TCC). The daemon reads its working directory once at startup, before it opens its socket, so a blocked read shows up as a daemon that never comes up rather than as a hang on the first request. Check that the plist's `WorkingDirectory` is the state directory; running `install` again rewrites it. |
+| `AUTH_FAILED` with "Sandboxed processes can't drive TermBridge" | The command runs inside a sandbox (Codex's command sandbox, Claude Code's Bash sandbox). The daemon and workers refuse sandboxed processes even with a valid token, so a sandboxed command can't bypass MCP approvals. Use the TermBridge MCP tools, or run the CLI from an unsandboxed terminal. |
+| `AUTH_FAILED` with any other message | The client's `auth.token` doesn't match the daemon's: usually two state directories (`TERMBRIDGE_HOME`) or a token replaced by hand. Use the installed `termbridge` launcher, which sets `TERMBRIDGE_HOME`, or restart the daemon. |
+| "The daemon can't run inside a sandbox" | The CLI tried to start a daemon from a sandboxed command; the daemon exits with status 77 because its workers would refuse it. Run `termbridge daemon start` once from an ordinary terminal, or let the LaunchAgent or the MCP server start it. |
+| `DAEMON_UNAVAILABLE` | No daemon answered and none could be started: automatic startup is off (`daemon.autostart` / `daemon.start_mode`), `config.json` is invalid, or the daemon exited during startup (the message quotes its last `daemon.log` line). Run `termbridge daemon start` to see the error directly. |
+| `AUTH_SCOPE_DENIED` | The terminal or cursor belongs to another project than the `project_root` of the call (sibling git worktrees count as the same project), or, from `tasks start`, this exact `.termbridge.json` hasn't been reviewed with `termbridge tasks trust`. |
+| `NOT_FOUND` / `INVALID_CURSOR` | The terminal id, name, run id or cursor doesn't exist, or the cursor isn't `tb1:ID:GENERATION:SEQ`. Get a fresh one from `inspect` or `list`. |
+| `OUTPUT_GAP`, or `gap: true` from `wait` | The output at that cursor was removed by retention. The result carries `oldest_available_cursor`; continue from there. |
+| `WAIT_TIMEOUT` | Nothing matched within the wait budget (5 s by default, at most 30 s). That is normal for a slow program: wait again from the returned `next_cursor`. |
+| `NAME_IN_USE` | A running terminal in this project already has that name. Use `inspect` or `attach-or-create`, or pick another name. |
+| `CLAIM_INVALID`, `CLAIM_EXPIRED`, `CLAIM_CONSUMED` | A claim token is single-use and valid for 5 minutes, and the pasted line must match the prepared command exactly. Call `claim-prepare` again. |
+| `CONTROL_CONFLICT` | Another client holds the write lease on that terminal (`terminal_lease`, or `attach --exclusive`). Wait for it to expire or be released. |
+| `RUN_BUSY` / `RUN_NOT_READY` | A tracked command is still running in that terminal, or the shell isn't at an idle prompt yet. Use `wait-run` on the named run, or `stop` it. |
+| `INPUT_UNCONFIRMED` | The input was sent but the reply was lost (daemon restart, timeout). It may have run: `inspect` or `wait-run` with the same `operation_id` before retrying. A retried `terminal_send` without checking can type the text twice. |
+| `INVALID_ARGUMENT` for a regex | Patterns are limited to 200 characters and to what the Rust `regex` crate accepts (no look-around or backreferences). |
+| The first requests after an install or upgrade take about 2 s, or a macOS privacy prompt appears | The daemon binaries are ad-hoc signed, so macOS treats each build as a new app. Its first access to a project under `~/Desktop`, `~/Documents` or `~/Downloads` (to find the git root) can wait on a privacy prompt; answer it once per build. `diagnostics log --kind git_timeout` counts the timeouts (by a hash of the directory); `daemon.log` names the directory. |
 | Native tabs show nothing | A macOS platform limit: `doctor` reports `native_screen_capture: false`. |
 | Socket path too long | The socket is `/tmp/termbridge-<uid>/termbridge-v1-<hash>.sock` by default. If you set `XDG_RUNTIME_DIR`, keep the full socket path under 104 bytes. |
 | Background jobs pause while the Mac sleeps | Normal system behavior. `keep_awake` on `terminal_create` (CLI `--keep-awake`) prevents *idle* sleep while the terminal runs. Sleep when the lid closes, and bringing processes back after a reboot, are not covered. |

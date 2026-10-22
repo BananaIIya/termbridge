@@ -74,5 +74,21 @@ First public release. macOS only, zsh and bash only.
   binaries as files instead of inlining them, and keeps the newest two
   backups. `uninstall --purge` refuses `/`, a home directory, the current
   directory and anything that is not a TermBridge state directory.
-- Documentation in English, with Chinese translations in `docs/zh-CN/`, and a
-  configuration reference in `docs/CONFIGURATION.md`.
+- Documentation in English with a full Chinese README and shorter Chinese
+  summaries of the guides in `docs/zh-CN/`, a configuration reference in
+  `docs/CONFIGURATION.md`, and an error-code table in
+  `docs/TROUBLESHOOTING.md`.
+
+### Known issues
+
+- Retrying `terminal_send` after `INPUT_UNCONFIRMED` without checking first can
+  type the text twice; sends have no idempotency key yet (`terminal_run` does,
+  through `operation_id`).
+- The journal is written through the OS page cache and is not fsynced on a
+  timer, so output from the last moments before a power loss or kernel panic
+  can be missing. A worker or daemon crash loses nothing.
+- Release binaries are ad-hoc signed, not notarized. macOS treats each build as
+  a new app, so a privacy prompt for `~/Desktop`, `~/Documents` or
+  `~/Downloads` can come back after an upgrade.
+- Intel builds pass a smoke test in CI but have seen little real use.
+- Reboot or logout ends managed terminals; their logs stay on disk.
