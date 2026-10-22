@@ -12,3 +12,9 @@ review-artifacts/
 
 # Local Claude Code state (worktrees, local settings, agent memory)
 .claude/
+
+# iCloud Drive conflict copies ("index 2", "main 2.rs", "docs 2/") when the
+# checkout sits in a synced folder such as ~/Desktop or ~/Documents.
+* 2
+* 2.*
+* 2/

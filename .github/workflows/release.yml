@@ -41,8 +41,31 @@ jobs:
   check:
     name: Typecheck, lint, unit tests
     runs-on: macos-15
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      # A release comes from main: refuse a tag on any other branch.
+      - name: Tag is on main
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          status=$(gh api "repos/${GITHUB_REPOSITORY}/compare/main...${GITHUB_SHA}" --jq .status)
+          case "$status" in
+            identical|behind) ;;
+            *) echo "::error::${GITHUB_REF_NAME} (${GITHUB_SHA}) is not on main (compare status: $status)"; exit 1 ;;
+          esac
+      # Without a public repository there is no build provenance attestation,
+      # and install-release.sh refuses a release it cannot verify. Fail here
+      # rather than publish a release no signed-in user can install.
+      - name: Repository is public
+        if: github.ref_type == 'tag' && github.event.repository.private
+        run: |
+          echo "::error::Make the repository public before tagging a release (see docs/RELEASING.md)."
+          exit 1
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: ${{ env.NODE_VERSION }}
@@ -69,6 +92,7 @@ jobs:
     # Apple silicon; x64 is cross-compiled. rusqlite's `bundled` feature compiles
     # sqlite3.c with the cc crate, which Xcode's clang handles for both targets.
     runs-on: macos-15
+    timeout-minutes: 45
     strategy:
       fail-fast: true
       matrix:
@@ -81,6 +105,8 @@ jobs:
             lipo: x86_64
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - name: Install Rust
         env:
           TARGET: ${{ matrix.target }}
@@ -112,6 +138,7 @@ jobs:
     name: Package tarballs
     needs: [check, native]
     runs-on: macos-15
+    timeout-minutes: 30
     permissions:
       contents: read
       id-token: write
@@ -120,6 +147,8 @@ jobs:
       version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: ${{ env.NODE_VERSION }}
@@ -185,6 +214,8 @@ jobs:
       # SHA256SUMS sits next to the tarballs it covers, so it only proves an
       # intact download. The attestation proves this workflow built them:
       #   gh attestation verify termbridge-X.Y.Z-darwin-arm64.tar.gz -R OWNER/REPO
+      # Public repositories only (GitHub's rule); the check job already failed a
+      # tag on a private repository, so every release tarball is attested.
       - name: Attest build provenance
         if: ${{ !github.event.repository.private }}
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
@@ -217,6 +248,7 @@ jobs:
     # The x64 binaries are cross-compiled on Apple silicon; run them on a real
     # Intel Mac before a release goes out.
     runs-on: macos-15-intel
+    timeout-minutes: 20
     steps:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
@@ -247,6 +279,7 @@ jobs:
     if: github.ref_type == 'tag'
     needs: [package, smoke-x64]
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: write
     steps:
@@ -261,19 +294,24 @@ jobs:
         run: |
           set -euo pipefail
           cat > notes.md <<EOF
-          Prebuilt TermBridge for macOS. Requires Node.js 22.13+; Rust is not needed.
+          Prebuilt TermBridge for macOS (Apple silicon and Intel). Requires Node.js 22.13+; Rust is not needed.
 
-          Install (Apple silicon shown; use darwin-x64 on Intel):
+          Install with the script from this tag. It picks your architecture, checks SHA256SUMS
+          (and the build provenance when the GitHub CLI is signed in), unpacks into
+          ~/Library/Application Support/TermBridge/app and runs install:
 
-              curl -fsSLO https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/termbridge-${TAG#v}-darwin-arm64.tar.gz
+              curl -fsSL https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/${TAG}/scripts/install-release.sh | TERMBRIDGE_VERSION=${TAG#v} sh
+
+          To install by hand, unpack outside ~/Downloads, ~/Desktop and ~/Documents (macOS privacy
+          controls block the daemon from reading them), and keep the folder: the installed launchers
+          point into it.
+
               gh attestation verify termbridge-${TAG#v}-darwin-arm64.tar.gz -R ${GITHUB_REPOSITORY}
-              tar -xzf termbridge-${TAG#v}-darwin-arm64.tar.gz
-              cd termbridge-${TAG#v}-darwin-arm64
-              node dist/apps/cli/main.js install
+              mkdir -p ~/.local/share/termbridge && tar -xzf termbridge-${TAG#v}-darwin-arm64.tar.gz -C ~/.local/share/termbridge
+              node ~/.local/share/termbridge/termbridge-${TAG#v}-darwin-arm64/dist/apps/cli/main.js install
 
-          Keep the extracted folder where it is; the installed launchers point into it.
-          Check downloads against SHA256SUMS. Binaries are ad-hoc signed and not notarized;
-          if you downloaded with a browser, run: xattr -dr com.apple.quarantine <folder>
+          Binaries are ad-hoc signed and not notarized. A browser download is quarantined;
+          run xattr -dr com.apple.quarantine <folder> before install. See CHANGELOG.md for known issues.
           EOF
           gh release create "$TAG" out/* \
             --repo "$GITHUB_REPOSITORY" \

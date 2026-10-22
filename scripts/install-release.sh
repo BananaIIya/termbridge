@@ -1,7 +1,5 @@
 #!/bin/sh
-# Install a prebuilt TermBridge release (macOS only). DRAFT: nothing has been
-# released yet, so this script has not been run end to end against a real
-# release. See docs/RELEASING.md.
+# Install a prebuilt TermBridge release (macOS only). See docs/INSTALL.md.
 #
 #   curl -fsSL https://raw.githubusercontent.com/BananaIIya/termbridge/vX.Y.Z/scripts/install-release.sh | sh
 #
@@ -17,8 +15,13 @@
 # Needs Node.js 22.13+ and curl. Does not need Rust or sudo. curl does not set
 # the quarantine attribute, so Gatekeeper does not block the ad-hoc signed
 # binaries the way it would after a browser download.
+#
+# Everything runs inside main(), called on the last line, so a download cut off
+# halfway through `curl | sh` runs nothing at all.
 
 set -eu
+
+main() {
 
 REPO="${TERMBRIDGE_REPO:-BananaIIya/termbridge}"
 VERSION="${TERMBRIDGE_VERSION:-latest}"
@@ -27,11 +30,17 @@ APP_DIR="${TERMBRIDGE_APP_DIR:-$HOME/Library/Application Support/TermBridge/app}
 die() { printf 'termbridge install: %s\n' "$*" >&2; exit 1; }
 
 [ "$(uname -s)" = "Darwin" ] || die "TermBridge supports macOS only."
-case "$(uname -m)" in
-  arm64) ARCH=arm64 ;;
-  x86_64) ARCH=x64 ;;
-  *) die "unsupported architecture $(uname -m)" ;;
-esac
+# A shell running under Rosetta reports x86_64 from uname -m on Apple silicon;
+# the hardware flag tells the truth either way.
+if [ "$(sysctl -n hw.optional.arm64 2>/dev/null || echo 0)" = "1" ]; then
+  ARCH=arm64
+else
+  case "$(uname -m)" in
+    arm64) ARCH=arm64 ;;
+    x86_64) ARCH=x64 ;;
+    *) die "unsupported architecture $(uname -m)" ;;
+  esac
+fi
 
 command -v curl >/dev/null 2>&1 || die "curl is required."
 command -v node >/dev/null 2>&1 || die "Node.js 22.13+ is required (https://nodejs.org)."
@@ -101,16 +110,20 @@ fi
 mkdir -p "$APP_DIR"
 : > "$APP_DIR/$MARKER"
 DEST="$APP_DIR/$VERSION"
-rm -rf "$DEST.partial"
+rm -rf "$DEST.partial" "$DEST.old"
 mkdir "$DEST.partial"
 tar -xzf "$TMP/$NAME.tar.gz" -C "$DEST.partial" --strip-components 1
-rm -rf "$DEST"
+# Reinstalling the same version: existing launchers point at $DEST, so swap the
+# new copy in with two renames and delete the old one only afterwards.
+[ -e "$DEST" ] && mv "$DEST" "$DEST.old"
 mv "$DEST.partial" "$DEST"
+rm -rf "$DEST.old"
 
 # Registers the LaunchAgent, copies the daemon and worker into the state
 # directory, and writes the Codex (and Grok) MCP config. The launchers it writes
-# point at $DEST, so keep it until the next upgrade.
-node "$DEST/dist/apps/cli/main.js" install
+# point at $DEST, so keep it until the next upgrade. stdin is the piped script
+# under `curl | sh`, so the installer must not read from it.
+node "$DEST/dist/apps/cli/main.js" install </dev/null
 
 # Keep this version and the one before it (open Codex chats may still be running
 # an MCP server from the previous one); remove anything older.
@@ -137,3 +150,6 @@ Start a new Codex chat to load the MCP server, then check:
 
   termbridge doctor --project .
 EOF
+}
+
+main "$@"

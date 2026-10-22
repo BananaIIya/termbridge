@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -156,4 +156,26 @@ test("every stated version agrees and the committed plugin manifest is current",
   const out = execFileSync(process.execPath, [path.join(repo, "scripts", "check-version.mjs")], { encoding: "utf8" });
   assert.equal(out.trim(), JSON.parse(fs.readFileSync(path.join(repo, "package.json"), "utf8")).version);
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(repo, ".codex-plugin", "plugin.json"), "utf8")), install.pluginManifest());
+});
+
+test("a tag build refuses a changelog section still marked Unreleased", () => {
+  const copy = fs.mkdtempSync(path.join(os.tmpdir(), "tb-check-version-"));
+  try {
+    for (const file of ["scripts/check-version.mjs", "package.json", "package-lock.json", "packages/protocol/constants.ts", "native/Cargo.toml", "native/Cargo.lock", ".codex-plugin/plugin.json", "docs/packaging/homebrew/termbridge.rb", "CHANGELOG.md"]) {
+      fs.mkdirSync(path.dirname(path.join(copy, file)), { recursive: true });
+      fs.copyFileSync(path.join(repo, file), path.join(copy, file));
+    }
+    const version = JSON.parse(fs.readFileSync(path.join(repo, "package.json"), "utf8")).version as string;
+    const check = (...args: string[]) => spawnSync(process.execPath, [path.join(copy, "scripts", "check-version.mjs"), ...args], { encoding: "utf8" });
+    const changelog = (heading: string) => fs.writeFileSync(path.join(copy, "CHANGELOG.md"), `# Changelog\n\n## ${heading}\n\n- Something.\n`);
+    changelog(`${version} - Unreleased`);
+    assert.equal(check().status, 0, "an untagged check accepts a section in progress");
+    const tagged = check(`v${version}`);
+    assert.equal(tagged.status, 1);
+    assert.match(tagged.stderr, /Unreleased/);
+    changelog(`${version} - 2026-10-22`);
+    assert.equal(check(`v${version}`).status, 0, check(`v${version}`).stderr);
+  } finally {
+    fs.rmSync(copy, { recursive: true, force: true });
+  }
 });

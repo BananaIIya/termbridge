@@ -5,7 +5,8 @@
 // packaging; tests/unit/release-hygiene.test.ts runs it on every `npm test`.
 //
 //   node scripts/check-version.mjs            check, print the version
-//   node scripts/check-version.mjs 0.2.0      also require this version (a tag)
+//   node scripts/check-version.mjs 0.2.0      also require this version (a tag),
+//                                             and a dated CHANGELOG section
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -38,8 +39,12 @@ for (const [where, version] of Object.entries(sources)) {
   if (version !== expected) errors.push(`${where} is ${version ?? "missing"}, package.json is ${expected}`);
 }
 const escaped = expected.replace(/\./g, "\\.");
-if (!new RegExp(`^## \\[?${escaped}\\]?(\\s|$)`, "m").test(read("CHANGELOG.md"))) {
+const heading = read("CHANGELOG.md").match(new RegExp(`^## \\[?${escaped}\\]?(?:\\s.*)?$`, "m"))?.[0];
+if (!heading) {
   errors.push(`CHANGELOG.md has no "## ${expected}" section`);
+} else if (wanted && /unreleased/i.test(heading)) {
+  // A tag is the release: its changelog section needs a date, not "Unreleased".
+  errors.push(`CHANGELOG.md still says "${heading.slice(3)}"; give the ${expected} section its release date before tagging`);
 }
 
 if (errors.length) {

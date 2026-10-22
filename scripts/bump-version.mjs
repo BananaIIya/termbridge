@@ -84,7 +84,10 @@ try {
   for (const name of docs) {
     if (!fs.existsSync(file(name))) continue;
     const text = pending.get(name) ?? read(name);
-    const updated = text.replace(pinned, (_, a, b) => `${a}${next}${b}`);
+    const updated = text
+      .replace(pinned, (_, a, b) => `${a}${next}${b}`)
+      // The same one-liner may also name the version explicitly.
+      .replace(new RegExp(`(\\bTERMBRIDGE_VERSION=)${current.replace(/\./g, "\\.")}\\b`, "g"), (_, a) => `${a}${next}`);
     if (updated !== text) pending.set(name, updated);
   }
 } catch (error) {

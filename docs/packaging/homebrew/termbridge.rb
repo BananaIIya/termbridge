@@ -1,14 +1,14 @@
-# DRAFT Homebrew formula for a tap repository (e.g. BananaIIya/homebrew-termbridge
-# -> `brew install BananaIIya/termbridge/termbridge`). Not usable until a GitHub
-# Release exists. See docs/RELEASING.md for the caveats.
+# Template Homebrew formula for a tap repository (BananaIIya/homebrew-termbridge
+# -> `brew install BananaIIya/termbridge/termbridge`). Copy it into the tap and
+# fill in the sha256 values for each release. See docs/RELEASING.md.
 class Termbridge < Formula
   desc "Let Codex see and drive agent CLIs in managed local terminals over MCP"
   homepage "https://github.com/BananaIIya/termbridge"
   version "0.1.0"
   license "MIT"
 
-  # The sha256 values stay TODO until the release is built: copy them from the
-  # SHA256SUMS file attached to the GitHub Release for this version.
+  # Copy the sha256 values from the SHA256SUMS file attached to the GitHub
+  # Release for this version when updating the tap.
   on_arm do
     url "https://github.com/BananaIIya/termbridge/releases/download/v#{version}/termbridge-#{version}-darwin-arm64.tar.gz"
     sha256 "TODO"
