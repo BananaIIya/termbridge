@@ -136,7 +136,10 @@ export class CodexAppServerClient {
           )
         );
       }, timeout);
-      timer.unref?.();
+      // Kept referenced: a pending request is work in progress, and every way
+      // it settles (reply, write failure, close, child exit) clears the timer.
+      // An unref'd timer let a process with no other handles end before the
+      // timeout fired (Node 22's test runner cancelled the tests that wait).
       this.pending.set(id, { resolve, reject, timer });
       try {
         this.write({ method, id, params });
