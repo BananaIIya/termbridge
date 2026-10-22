@@ -12,4 +12,4 @@ node dist/apps/cli/main.js uninstall
 
 若无法确认进程清理完成，卸载会报错并保留配置和状态，不会执行 purge；`uninstall --force` 会继续执行。
 
-默认保留状态与日志。需要删除它们时使用 `uninstall --purge`；它拒绝删除 `/`、主目录（或包含主目录的目录）、当前目录、符号链接，以及不含 `state/` 和 `run/` 的目录。预编译版本默认解压在状态目录的 `app/` 下，会随 `--purge` 一并删除；若设置过别处的 `TERMBRIDGE_APP_DIR`，需要手动删除。若设置过 `TERMBRIDGE_HOME`，卸载时使用相同的目录。可以手工从 `~/.zshrc` 移除为 TermBridge 添加的 PATH 行。
+默认保留状态与日志。需要删除它们时使用 `uninstall --purge`。若你在安装后改过 Codex/Grok `config.toml` 中的 `[mcp_servers.termbridge]` 段，`--purge` 会暂缓、不删除任何东西，并列出文件和改动之处：把该段改回原样，或自己删掉 `[mcp_servers.termbridge]` 及其子表，然后再次运行 `termbridge uninstall --purge`。`--purge` 拒绝删除 `/`、主目录（或包含主目录的目录）、当前目录、符号链接，以及不含 `state/` 和 `run/` 的目录。预编译版本默认解压在状态目录的 `app/` 下，会随 `--purge` 一并删除；若设置过别处的 `TERMBRIDGE_APP_DIR`，需要手动删除。若设置过 `TERMBRIDGE_HOME`，卸载时使用相同的目录。可以手工从 `~/.zshrc` 移除为 TermBridge 添加的 PATH 行。

@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { parse as parseToml, stringify as stringifyToml } from "smol-toml";
+import { parse as parseTomlRaw, stringify as stringifyToml } from "smol-toml";
 import { installFiles, uninstallFiles } from "./install-files.js";
 
 import { quotePosixArg } from "../../packages/platform/index.js";
@@ -17,6 +17,13 @@ import { DEFAULT_CONFIG, loadConfig, saveConfig, type TermBridgeConfig } from ".
 import { shouldInstallUserIntegrations, pipeNameForUser, stateRoot } from "../../packages/state-paths/index.js";
 
 export const repoRoot = repoRootFromHere;
+
+/** smol-toml 1.9 returns null-prototype objects, which isDeepStrictEqual never
+ *  equates with a plain (structuredClone'd) object. Every parse here goes
+ *  through this, so parsed configs compare and clone as plain objects. */
+function parseToml(text: string): Record<string, any> {
+  return structuredClone(parseTomlRaw(text)) as Record<string, any>;
+}
 
 export function mcpEntry(): string {
   return appEntry("mcp-server", "compiled");
@@ -36,10 +43,7 @@ export function writeBinWrappers(): string {
   // TERMBRIDGE_DAEMON_BIN: daemonLaunch finds libexec/termbridged on its own.
   // nativeDaemonSource throws with a build hint when nothing is built.
   const installedNative = installLibexec(nativeDaemonSource());
-  const wrapper = (entry: string) => `#!/bin/sh
-export TERMBRIDGE_HOME=${quotePosixArg(stateRoot())}
-${unixNodeResolverPreamble()}exec "$NODE" ${launchArgs(entry).map(quotePosixArg).join(" ")} "$@"
-`;
+  const wrapper = (entry: string) => nodeLauncherScript(entry, stateRoot());
   const nativeWrapper = (binary: string) => `#!/bin/sh
 export TERMBRIDGE_HOME=${quotePosixArg(stateRoot())}
 exec ${quotePosixArg(binary)} "$@"
@@ -50,6 +54,23 @@ exec ${quotePosixArg(binary)} "$@"
     fs.chmodSync(file, 0o755);
   }
   return binDir;
+}
+
+/**
+ * A POSIX sh launcher for a Node entry point. When the checkout or unpacked
+ * release has moved, it prints one line saying how to reinstall instead of
+ * Node's "Cannot find module" stack.
+ */
+export function nodeLauncherScript(entry: string, state: string, installNode?: string): string {
+  const moved = `termbridge: cannot find ${entry}; the TermBridge folder was moved or deleted. If you moved it, run: node <new location>/dist/apps/cli/main.js install`;
+  return `#!/bin/sh
+export TERMBRIDGE_HOME=${quotePosixArg(state)}
+if [ ! -f ${quotePosixArg(entry)} ]; then
+  printf '%s\\n' ${quotePosixArg(moved)} >&2
+  exit 1
+fi
+${unixNodeResolverPreamble(installNode)}exec "$NODE" ${launchArgs(entry).map(quotePosixArg).join(" ")} "$@"
+`;
 }
 
 /** Copy termbridged + termbridge-worker into the state tree so LaunchAgent
@@ -83,22 +104,25 @@ function replaceExecutable(source: string, destination: string): void {
   }
 }
 
-export function installLogonTask(): string {
+/** `task` is the plist path or why autostart was skipped; `warning` is set
+ *  when the plist is installed but launchd would not load it. */
+export function installLogonTask(): { task: string; warning?: string } {
   if (process.platform === "darwin") {
     const { daemon } = loadConfig();
     if (!daemon.autostart || daemon.start_mode !== "launch_agent") {
       // Reinstall must not restore a login service the user's policy disables.
       // The instance-specific path/label keeps other HOMEs untouched.
       if (fs.existsSync(launchAgentPath())) uninstallLaunchAgent();
-      return "skipped (automatic LaunchAgent startup is disabled by configuration)";
+      return { task: "skipped (automatic LaunchAgent startup is disabled by configuration)" };
     }
     const wrapper = path.join(stateRoot(), "bin", "termbridged");
     // Not the repo: a checkout under ~/Desktop or ~/Documents is TCC-protected,
     // and a launchd job whose cwd sits there blocks in getcwd/dyld on a consent
     // prompt nobody sees. The daemon finds its worker next to its own binary.
-    return installLaunchAgent(wrapper, [], stateRoot());
+    const { file, warning } = installLaunchAgent(wrapper, [], stateRoot());
+    return warning ? { task: file, warning } : { task: file };
   }
-  return "skipped (autostart is implemented for macOS)";
+  return { task: "skipped (autostart is implemented for macOS)" };
 }
 
 export function uninstallLogonTask(): void {
@@ -172,8 +196,9 @@ export function removeCodexConfig(): string | null {
 export const MCP_TOOL_TIMEOUT_SEC = 130;
 
 /** In Codex, `approval_mode = "approve"` pre-approves a tool and `"prompt"`
- *  always asks. stop / delete / tasks always ask. Older installs wrote
- *  "approve"; a reinstall replaces the whole block, which migrates them. */
+ *  always asks. stop / delete / tasks / prune always ask. Older installs wrote
+ *  "approve" (and no prune entry); a reinstall replaces the whole block, which
+ *  migrates them. */
 export function mcpConfigBlock(node: string, args: string): string {
   return `
 [mcp_servers.termbridge]
@@ -191,6 +216,9 @@ approval_mode = "prompt"
 approval_mode = "prompt"
 
 [mcp_servers.termbridge.tools.terminal_tasks]
+approval_mode = "prompt"
+
+[mcp_servers.termbridge.tools.terminal_prune]
 approval_mode = "prompt"
 `.trim();
 }
@@ -248,9 +276,19 @@ function installedMcpWrapper(): string {
  *  check below already refuses to touch anything but TermBridge's tables. */
 function writeTomlAtomic(file: string, next: string, options: { backup?: boolean } = {}): void {
   const body = next.endsWith("\n") ? next : `${next}\n`;
-  const parsedNext = parseToml(body);
-  if (fs.existsSync(file)) {
-    const parsedBefore = parseToml(fs.readFileSync(file, "utf8"));
+  // smol-toml's message names a line and column but not the file. Parse the
+  // file as it is first: its own syntax error is the one to report.
+  const parse = (text: string): Record<string, any> => {
+    try {
+      return parseToml(text);
+    } catch (error) {
+      throw new Error(`Cannot update ${file}: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
+    }
+  };
+  const before = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : null;
+  const parsedBefore = before === null ? null : parse(before);
+  const parsedNext = parse(body);
+  if (parsedBefore) {
     const unrelated = (value: Record<string, any>, allowGrokDefault = false) => {
       const copy = structuredClone(value);
       if (copy.mcp_servers && typeof copy.mcp_servers === "object") {
@@ -268,7 +306,7 @@ function writeTomlAtomic(file: string, next: string, options: { backup?: boolean
     const hasLimit = (value: Record<string, any>) => value.mcp?.max_output_bytes !== undefined;
     if (!isDeepStrictEqual(unrelated(parsedBefore, grok && hasLimit(parsedBefore) && !hasLimit(parsedNext)),
       unrelated(parsedNext, grok && hasLimit(parsedNext) && !hasLimit(parsedBefore)))) {
-      throw new Error("TOML update would change unrelated settings; original configuration was preserved");
+      throw new Error(`Cannot update ${file}: TOML update would change unrelated settings; original configuration was preserved`);
     }
     // A backup failure aborts before the original is modified. The first
     // backup is the one worth keeping: a reinstall must not replace the
@@ -578,10 +616,11 @@ export function runInstall(options: { grok?: boolean } = {}): Record<string, str
   const marketplace = userIntegrations ? writeRepoMarketplace() : "";
   // Register autostart only after all config, skill and wrapper writes succeed.
   autostartAttempted = true;
-  const task = installLogonTask();
+  const { task, warning } = installLogonTask();
   return {
     binDir,
     task,
+    ...(warning ? { warning } : {}),
     config,
     grokConfig,
     skill,
@@ -651,9 +690,8 @@ export function runUninstall(options: { purge?: boolean } = {}): Record<string, 
   const retained = uninstallFiles(stateRoot(), reconcileMcpConfig);
   const { config, grokConfig } = shouldInstallUserIntegrations() ? removeClientIntegrations(retained) : { config: null, grokConfig: null };
   if (options.purge) {
-    if (retained?.some(file => path.basename(file) === "config.toml")) {
-      throw new Error("Purge deferred: retained edited MCP configuration may still require the launchers. Reconcile the files listed in install-manifest.json before purging state.");
-    }
+    const edited = (retained ?? []).filter(file => path.basename(file) === "config.toml");
+    if (edited.length) throw new Error(purgeDeferredMessage(edited));
     fs.rmSync(stateRoot(), { recursive: true, force: true });
     try {
       // Only this instance's socket. /tmp/termbridge-<uid> is shared by every
@@ -705,6 +743,57 @@ function registersInstalledWrapper(file: string): boolean {
   }
 }
 
+/**
+ * Why `--purge` stopped, per file, and how to go on. The launchers stay in
+ * `<state>/bin` while an edited `[mcp_servers.termbridge]` may still run them;
+ * purging would leave Codex (or Grok) pointing at a deleted file.
+ */
+export function purgeDeferredMessage(files: string[], root = stateRoot()): string {
+  let manifest: { files?: Array<{ file: string; installedData?: { data: string } | null }> } = {};
+  try { manifest = JSON.parse(fs.readFileSync(path.join(root, "install-manifest.json"), "utf8")); } catch { /* described as unknown */ }
+  const details = files.map(file => {
+    const installed = manifest.files?.find(entry => entry.file === file)?.installedData;
+    return `${file}: ${describeTermBridgeBlockEdits(installed ? Buffer.from(installed.data, "base64").toString("utf8") : null, file)}`;
+  });
+  return [
+    "Purge deferred: nothing was purged. You edited TermBridge's MCP settings after install, and they may still start the launchers in the state directory.",
+    ...details,
+    "To continue, either change [mcp_servers.termbridge] back to what TermBridge wrote, or delete the [mcp_servers.termbridge] table and its [mcp_servers.termbridge.*] tables from the file yourself. Then run `termbridge uninstall --purge` again."
+  ].join("\n");
+}
+
+/** A short account of how the file's `[mcp_servers.termbridge]` differs from what install wrote. */
+function describeTermBridgeBlockEdits(installedText: string | null, file: string): string {
+  let current: Record<string, any>;
+  try {
+    current = parseToml(fs.readFileSync(file, "utf8"));
+  } catch (error) {
+    return `it no longer parses as TOML (${error instanceof Error ? error.message : String(error)})`;
+  }
+  if (installedText === null) return "install-manifest.json has no record of what TermBridge wrote";
+  let ours: unknown;
+  try { ours = (parseToml(installedText) as Record<string, any>).mcp_servers?.termbridge; } catch { ours = undefined; }
+  const flat = (value: unknown, prefix: string, out: Map<string, string>) => {
+    if (value && typeof value === "object" && !Array.isArray(value) && !(value instanceof Date)) {
+      for (const [key, child] of Object.entries(value)) flat(child, `${prefix}.${key}`, out);
+    } else out.set(prefix, JSON.stringify(value));
+    return out;
+  };
+  const before = flat(ours, "mcp_servers.termbridge", new Map());
+  const after = flat(current.mcp_servers?.termbridge, "mcp_servers.termbridge", new Map());
+  const changes: string[] = [];
+  for (const key of new Set([...before.keys(), ...after.keys()])) {
+    const was = before.get(key), now = after.get(key);
+    if (was === now) continue;
+    if (was === undefined) changes.push(`${key} = ${now} was added`);
+    else if (now === undefined) changes.push(`${key} was removed (TermBridge wrote ${was})`);
+    else changes.push(`${key} is ${now} (TermBridge wrote ${was})`);
+  }
+  if (!changes.length) return "[mcp_servers.termbridge] matches what TermBridge wrote, but the rest of the file could not be restored around it automatically";
+  const shown = changes.slice(0, 5).join("; ");
+  return changes.length > 5 ? `${shown}; and ${changes.length - 5} more` : shown;
+}
+
 /** Undo our unchanged subtree while keeping edits elsewhere in the TOML. */
 export function reconcileMcpConfig(file: string, before: Buffer | null, installed: Buffer | null, current: Buffer | null): Buffer | undefined {
   if (path.basename(file) !== "config.toml" || !installed || !current) return undefined;
@@ -712,6 +801,9 @@ export function reconcileMcpConfig(file: string, before: Buffer | null, installe
     const original = parseToml(before?.toString("utf8") ?? "") as Record<string, any>;
     const ours = parseToml(installed.toString("utf8")) as Record<string, any>;
     const now = parseToml(current.toString("utf8")) as Record<string, any>;
+    // The user took the TermBridge block out themselves: nothing of ours is
+    // left to undo, and the rest of the file is theirs.
+    if (ours.mcp_servers?.termbridge && now.mcp_servers?.termbridge === undefined) return current;
     if (!ours.mcp_servers?.termbridge || !isDeepStrictEqual(now.mcp_servers?.termbridge, ours.mcp_servers.termbridge)) return undefined;
     const expected = structuredClone(now);
     delete expected.mcp_servers.termbridge;

@@ -40,9 +40,9 @@ function uninstallClients(state: string): void {
   install.removeClientIntegrations(uninstallFiles(state, install.reconcileMcpConfig));
 }
 
-test("Codex always asks before terminal_stop, terminal_delete and terminal_tasks", () => {
+test("Codex always asks before terminal_stop, terminal_delete, terminal_tasks and terminal_prune", () => {
   const block = install.mcpConfigBlock("node", "");
-  for (const tool of ["terminal_stop", "terminal_delete", "terminal_tasks"]) {
+  for (const tool of ["terminal_stop", "terminal_delete", "terminal_tasks", "terminal_prune"]) {
     assert.match(block, new RegExp(`\\[mcp_servers\\.termbridge\\.tools\\.${tool}\\]\\napproval_mode = "prompt"`));
   }
   assert.doesNotMatch(block, /"approve"/, "approve means pre-approved in Codex");
@@ -51,12 +51,17 @@ test("Codex always asks before terminal_stop, terminal_delete and terminal_tasks
 test("reinstall migrates the approve mode an older TermBridge wrote", () => withUser((user) => {
   const file = path.join(user, ".codex", "config.toml");
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  const old = install.mcpConfigBlock("/old/termbridge-mcp", "").replaceAll('"prompt"', '"approve"');
+  // Older blocks had no terminal_prune entry and pre-approved the rest.
+  const old = install.mcpConfigBlock("/old/termbridge-mcp", "")
+    .replace(/\n*\[mcp_servers\.termbridge\.tools\.terminal_prune\]\napproval_mode = "prompt"/, "")
+    .replaceAll('"prompt"', '"approve"');
+  assert.doesNotMatch(old, /terminal_prune/);
   fs.writeFileSync(file, `model = "gpt"\n\n${old}\n`);
   install.writeCodexConfig();
   const text = fs.readFileSync(file, "utf8");
   assert.doesNotMatch(text, /"approve"/);
-  assert.equal(text.match(/approval_mode = "prompt"/g)?.length, 3);
+  assert.equal(text.match(/approval_mode = "prompt"/g)?.length, 4);
+  assert.match(text, /\[mcp_servers\.termbridge\.tools\.terminal_prune\]\napproval_mode = "prompt"/, "an older block gains the prune prompt");
   assert.match(text, /model = "gpt"/);
 }));
 

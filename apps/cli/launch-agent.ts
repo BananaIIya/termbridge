@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 
-import { execFileCaptured } from "../../packages/platform/index.js";
+import { execFileCaptured, quotePosixArg } from "../../packages/platform/index.js";
 import { launchAgentLabel, launchAgentLogPath, launchAgentPlistPath, stateRoot } from "../../packages/state-paths/index.js";
 import { sanitizedLaunchPath } from "./node-path.js";
 
@@ -59,8 +59,21 @@ function sleepSync(ms: number): void {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
+/** Runs /bin/launchctl; replaceable so tests never touch the real launchd. */
+export type LaunchctlRunner = (args: readonly string[]) => { stdout: string; stderr: string; status: number | null };
+
+const defaultLaunchctlRunner: LaunchctlRunner = (args) => execFileCaptured("/bin/launchctl", args);
+let launchctlRunner: LaunchctlRunner = defaultLaunchctlRunner;
+let pause: (ms: number) => void = sleepSync;
+
+/** Tests only: swap the launchctl runner and the retry sleep (omit to restore). */
+export function setLaunchctlRunnerForTests(runner?: LaunchctlRunner, sleep?: (ms: number) => void): void {
+  launchctlRunner = runner ?? defaultLaunchctlRunner;
+  pause = sleep ?? sleepSync;
+}
+
 function launchctl(args: string[]): void {
-  const result = execFileCaptured("/bin/launchctl", args);
+  const result = launchctlRunner(args);
   if (result.status !== 0) {
     const detail = [result.stderr, result.stdout].filter(Boolean).join("\n").trim();
     throw new Error(`launchctl ${args.join(" ")} failed${detail ? `: ${detail}` : ""}`);
@@ -68,7 +81,7 @@ function launchctl(args: string[]): void {
 }
 
 function serviceLoaded(service: string): boolean {
-  return execFileCaptured("/bin/launchctl", ["print", service]).status === 0;
+  return launchctlRunner(["print", service]).status === 0;
 }
 
 /**
@@ -78,6 +91,9 @@ function serviceLoaded(service: string): boolean {
  * bootstrapping over a job that is still going away fails outright -- which made
  * every re-install over a loaded agent fail. Wait for the old job to actually
  * disappear, then bootstrap, retrying briefly for the residual race.
+ *
+ * `enable` comes first: launchd refuses to bootstrap a label the user once
+ * disabled (`launchctl disable`), with "Bootstrap failed: 5: Input/output error".
  */
 function reloadLaunchAgent(domain: string, service: string, file: string): void {
   try {
@@ -86,20 +102,26 @@ function reloadLaunchAgent(domain: string, service: string, file: string): void 
     // Not loaded, or already going away.
   }
   const deadline = Date.now() + 5000;
-  while (Date.now() < deadline && serviceLoaded(service)) sleepSync(100);
+  while (Date.now() < deadline && serviceLoaded(service)) pause(100);
+  try { launchctl(["enable", service]); } catch { /* bootstrap reports the real problem */ }
 
   let lastError: unknown;
   for (let attempt = 0; attempt < 10; attempt += 1) {
     try {
       launchctl(["bootstrap", domain, file]);
-      try { launchctl(["enable", service]); } catch { /* enable is best-effort */ }
       return;
     } catch (error) {
       lastError = error;
-      sleepSync(200);
+      pause(200);
     }
   }
   throw lastError;
+}
+
+/** The commands that load the installed LaunchAgent by hand. */
+export function launchAgentLoadCommand(): string {
+  const domain = `gui/${process.getuid!()}`;
+  return `launchctl enable ${domain}/${launchAgentLabel()} && launchctl bootstrap ${domain} ${quotePosixArg(launchAgentPath())}`;
 }
 
 /** Capture the loaded state before installation; call after restoring the plist. */
@@ -108,14 +130,22 @@ export function launchAgentRollback(): () => void {
   const label = launchAgentLabel();
   const service = `${domain}/${label}`;
   const loaded = serviceLoaded(service);
-  if (loaded && !fs.existsSync(launchAgentPath())) throw new Error("Loaded TermBridge job has no plist to restore");
+  if (loaded && !fs.existsSync(launchAgentPath())) {
+    throw new Error(`Loaded TermBridge job has no plist to restore (${launchAgentPath()} is missing). Unload it with \`launchctl bootout ${service}\`, then run install again.`);
+  }
   return () => {
     if (loaded) reloadLaunchAgent(domain, service, launchAgentPath());
     else if (serviceLoaded(service)) launchctl(["bootout", service]);
   };
 }
 
-export function installLaunchAgent(executable: string, args: string[], cwd: string): string {
+/**
+ * Write and load the LaunchAgent. A plist that fails `plutil -lint` is put back
+ * and throws. When launchd refuses to load a valid plist, the plist stays
+ * installed (uninstall removes it) and `warning` says how to load it: install
+ * finishes, and the CLI starts the daemon detached in the meantime.
+ */
+export function installLaunchAgent(executable: string, args: string[], cwd: string): { file: string; warning?: string } {
   const label = launchAgentLabel();
   const file = launchAgentPath();
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -131,11 +161,13 @@ export function installLaunchAgent(executable: string, args: string[], cwd: stri
   try {
     reloadLaunchAgent(domain, `${domain}/${label}`, file);
   } catch (error) {
-    if (previous) fs.writeFileSync(file, previous);
-    else fs.rmSync(file, { force: true });
-    throw error;
+    const reason = (error instanceof Error ? error.message : String(error)).replace(/\s+/g, " ").trim();
+    return {
+      file,
+      warning: `The LaunchAgent is installed but launchd would not load it (${reason}). The daemon runs detached until you load it with: ${launchAgentLoadCommand()}`
+    };
   }
-  return file;
+  return { file };
 }
 
 export function unloadLaunchAgent(): void {

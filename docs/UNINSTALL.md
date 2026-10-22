@@ -51,9 +51,16 @@ termbridge uninstall --purge
 `--purge` deletes the whole state directory and this instance's socket. It
 refuses a state directory that is `/`, your home directory or one that contains
 it, the current directory, a symbolic link, or one that does not contain
-TermBridge's `state/` and `run/` directories. It is also deferred when a
-`config.toml` was kept because you edited it; reconcile the files listed in
-`install-manifest.json`, then run it again.
+TermBridge's `state/` and `run/` directories.
+
+`--purge` is also deferred, and nothing is purged, when you edited the
+`[mcp_servers.termbridge]` section of a Codex or Grok `config.toml` after
+installing: that section may still run the launchers in the state directory.
+The error names each such file and what in the section differs from what
+TermBridge wrote. Either change the section back, or delete the
+`[mcp_servers.termbridge]` table and its `[mcp_servers.termbridge.*]` tables
+from the file yourself (the rest of the file is kept as you leave it), then run
+`termbridge uninstall --purge` again.
 
 A prebuilt release unpacked in the default `TERMBRIDGE_APP_DIR`
 (`<state>/app/`) is part of the state directory, so `--purge` removes it and

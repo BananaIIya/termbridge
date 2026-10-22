@@ -16,8 +16,6 @@ have; see [Without a GUI session](#without-a-gui-session).
 
 ## Prebuilt release
 
-No release has been published yet. Until the first one is, build from source as described below; the command here works once `v0.1.0` exists.
-
 ```sh
 curl -fsSL https://raw.githubusercontent.com/BananaIIya/termbridge/v0.1.0/scripts/install-release.sh | sh
 ```
@@ -28,8 +26,10 @@ is the one reviewed for that release.
 The script needs Node.js 22.13 or later and `curl`. It does not need Rust or
 `sudo`. It:
 
-1. Checks that it runs on macOS on `arm64` or `x86_64`, and that `curl` and
-   Node.js 22.13+ are available.
+1. Checks that it runs on macOS on `arm64` or `x86_64` (Apple silicon is
+   detected even from a shell running under Rosetta), and that `curl` and
+   Node.js 22.13+ are available. The whole script is one function called on
+   its last line, so a download cut off halfway runs nothing.
 2. Picks the release. By default that is the latest published release, even
    when the script itself came from an older tag; set `TERMBRIDGE_VERSION` to
    pin one.
@@ -126,12 +126,16 @@ directory; `uninstall` uses that record to put things back. If any step fails,
 | `~/Library/Application Support/TermBridge/` | The state directory (see below), including `config.json`. Existing settings in `config.json` are kept. |
 | `<state>/bin/termbridge`, `termbridge-mcp`, `termbridged` | Shell launchers. Each sets `TERMBRIDGE_HOME`. `termbridge` and `termbridge-mcp` run `dist/apps/` from the checkout or unpacked release; `termbridged` runs the copy in `libexec/`. |
 | `<state>/libexec/termbridged`, `termbridge-worker` | Copies of the daemon and worker binaries, so the background service does not depend on where the checkout lives. They sit in one directory because the daemon looks for the worker next to itself. |
-| `~/Library/LaunchAgents/io.termbridge.daemon.plist` | The LaunchAgent, registered with `launchctl bootstrap gui/<uid>`. |
+| `~/Library/LaunchAgents/io.termbridge.daemon.plist` | The LaunchAgent, registered with `launchctl enable` and `launchctl bootstrap gui/<uid>`. |
 | `~/.codex/config.toml` | A `[mcp_servers.termbridge]` section that runs `<state>/bin/termbridge-mcp`, with TermBridge's tool approval settings. Other sections are left alone; the previous file is saved as `config.toml.bak`. |
 | `~/.codex/skills/termbridge/SKILL.md` | The TermBridge skill for Codex. |
 | `.codex-plugin/plugin.json`, `.mcp.json`, `.agents/plugins/marketplace.json` | Codex plugin files inside the checkout or unpacked release. |
 
-The Codex section sets `default_tools_approval_mode = "writes"`, so Codex asks before tools that change something and not before read-only ones. `terminal_stop`, `terminal_delete` and `terminal_tasks` are set to `"prompt"`, so Codex asks before every call to them.
+The Codex section sets `default_tools_approval_mode = "writes"`, so Codex asks before tools that change something and not before read-only ones. `terminal_stop`, `terminal_delete`, `terminal_tasks` and `terminal_prune` are set to `"prompt"`, so Codex asks before every call to them. Running `install` again rewrites the whole section, so an older install's settings are brought up to date.
+
+If `~/.codex/config.toml` (or Grok's) has a TOML syntax error, `install` stops
+with `Cannot update <file>: <error>` and changes nothing; fix the line it names
+and run `install` again.
 
 Grok's CLI is registered the same way, but only when `~/.grok` already
 exists or you pass `termbridge install --grok`: a `[mcp_servers.termbridge]`
@@ -171,6 +175,23 @@ export TERMBRIDGE_SHELL=/bin/bash
 node dist/apps/cli/main.js install
 ```
 
+`install` runs `launchctl enable` before `launchctl bootstrap`, so a label you
+once turned off with `launchctl disable` is turned back on. If launchd still
+refuses to load the LaunchAgent, `install` does not roll back: it keeps the
+plist, starts the daemon without launchd, and its output has a `warning` with
+the command that loads the LaunchAgent once you have fixed the cause:
+
+```sh
+launchctl enable gui/$(id -u)/io.termbridge.daemon && launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/io.termbridge.daemon.plist
+```
+
+Until then the daemon does not start at login; the next CLI command or MCP tool
+call starts it on demand.
+
+If `install` stops with "Loaded TermBridge job has no plist to restore", the
+LaunchAgent is loaded but its plist was deleted. Run the `launchctl bootout`
+command the message names, then run `install` again.
+
 Setting `daemon.autostart` to `false`, or `daemon.start_mode` to anything other
 than `"launch_agent"`, in `config.json` makes `install` skip (and remove) the
 LaunchAgent. See [CONFIGURATION.md](CONFIGURATION.md#configjson).
@@ -178,7 +199,9 @@ LaunchAgent. See [CONFIGURATION.md](CONFIGURATION.md#configjson).
 ### Launchers and Node.js
 
 The `termbridge` and `termbridge-mcp` launchers point at `dist/apps/` in the
-checkout (or unpacked release). If you move the checkout, run `install` again.
+checkout (or unpacked release). If you move the checkout, run `install` again
+from the new location (`node <new location>/dist/apps/cli/main.js install`);
+until then the launchers stop with a one-line message saying so.
 The launchers look for Node.js each time they run: `$TERMBRIDGE_NODE` if it is
 set and executable, then Homebrew's `node`, then `node` on `PATH`.
 
@@ -201,7 +224,9 @@ does not index terminal output. The registry database, output logs, screen
 checkpoints and command-run records are still backed up: they stay on disk
 across a reboot and are what you need to recover after a disaster. Neither step
 needs administrator rights, and the Time Machine step is skipped when Time
-Machine is not set up. `uninstall` removes both settings.
+Machine has no backup destination (`tmutil destinationinfo` reports none); the
+`timeMachineExcluded` field in the output then says `false`. If you set up Time
+Machine later, run `install` again. `uninstall` removes both settings.
 
 ## Updating
 

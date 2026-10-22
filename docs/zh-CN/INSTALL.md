@@ -15,7 +15,7 @@ node dist/apps/cli/main.js install
 
 daemon（`termbridged`）和 worker（`termbridge-worker`）只有 Rust 实现；`termbridge doctor --project .` 的 `daemon_impl` / `worker_impl` 恒为 `rust`。`TERMBRIDGE_DAEMON_BIN=/path/to/termbridged` 可以让 install 和测试使用另一份二进制。
 
-3. 安装会生成可执行的 shell 启动脚本、Codex MCP 配置和 skill（Grok 见下文），并用 `launchctl bootstrap gui/UID` 注册用户 LaunchAgent。该服务登录时启动，异常退出后重启；主动 `daemon stop` 正常退出后 launchd 不再拉起它，但下一次 CLI 命令或 MCP 工具调用会按需启动 daemon。受管 Worker 独立运行。macOS 服务模型参见 [Apple 官方说明](https://developer.apple.com/library/archive/documentation/MacOSX/Conceptual/BPSystemStartup/Chapters/CreatingLaunchdJobs.html)。
+3. 安装会生成可执行的 shell 启动脚本、Codex MCP 配置和 skill（Grok 见下文），并用 `launchctl enable` + `launchctl bootstrap gui/UID` 注册用户 LaunchAgent（曾被 `launchctl disable` 的 label 会重新启用）。launchd 仍拒绝加载时，install 不回滚：保留 plist、以普通后台进程启动 daemon，并在输出的 `warning` 里给出加载命令。该服务登录时启动，异常退出后重启；主动 `daemon stop` 正常退出后 launchd 不再拉起它，但下一次 CLI 命令或 MCP 工具调用会按需启动 daemon。受管 Worker 独立运行。macOS 服务模型参见 [Apple 官方说明](https://developer.apple.com/library/archive/documentation/MacOSX/Conceptual/BPSystemStartup/Chapters/CreatingLaunchdJobs.html)。
 
 Grok 的 CLI 只在 `~/.grok` 已存在或执行 `termbridge install --grok` 时才会写入配置（`~/.grok/config.toml` 和 `~/.grok/skills/termbridge/SKILL.md`），`uninstall` 会移除安装时添加的内容。
 
@@ -27,7 +27,7 @@ export PATH="$HOME/Library/Application Support/TermBridge/bin:$PATH"
 
 5. 新开 Codex 聊天加载配置，用 `termbridge doctor --project .` 检查。
 
-默认状态目录是 `~/Library/Application Support/TermBridge`。安装会把 `state/workers/`（运行中的 worker 元数据）排除出 Time Machine，并把 `state/logs/` 标成 Spotlight 不索引。**registry sqlite、tblog、checkpoint、run 记录会进 Time Machine**——它们在重启后仍在磁盘上，是灾难恢复所需的数据。卸载时还原这些排除。两步都不需要管理员权限，Time Machine 未配置时会跳过。默认 zsh，想使用 bash，在 install 前设置 `export TERMBRIDGE_SHELL=/bin/bash`。登录服务直接执行状态目录里的 `libexec/termbridged`（安装时连同 `termbridge-worker` 一起从 `dist/native/` 复制），工作目录也是状态目录，不依赖仓库路径；`termbridge` / `termbridge-mcp` 启动脚本仍指向仓库的 `dist/apps/`，移动仓库后需要重新 `install`。启动脚本每次运行时查找 Node：先 `$TERMBRIDGE_NODE`，再 Homebrew 的 node，最后 PATH 上的 `node`。
+默认状态目录是 `~/Library/Application Support/TermBridge`。安装会把 `state/workers/`（运行中的 worker 元数据）排除出 Time Machine，并把 `state/logs/` 标成 Spotlight 不索引。**registry sqlite、tblog、checkpoint、run 记录会进 Time Machine**——它们在重启后仍在磁盘上，是灾难恢复所需的数据。卸载时还原这些排除。两步都不需要管理员权限，Time Machine 没有备份目的地（`tmutil destinationinfo` 显示无）时跳过该步，之后设置了 Time Machine 再重新 `install` 即可。默认 zsh，想使用 bash，在 install 前设置 `export TERMBRIDGE_SHELL=/bin/bash`。登录服务直接执行状态目录里的 `libexec/termbridged`（安装时连同 `termbridge-worker` 一起从 `dist/native/` 复制），工作目录也是状态目录，不依赖仓库路径；`termbridge` / `termbridge-mcp` 启动脚本仍指向仓库的 `dist/apps/`，移动仓库后需要在新位置重新 `install`（`node <新位置>/dist/apps/cli/main.js install`），在此之前启动脚本只打印一行提示。`config.toml` 有 TOML 语法错误时，install 报 `Cannot update <文件>: <错误>` 并不做修改。启动脚本每次运行时查找 Node：先 `$TERMBRIDGE_NODE`，再 Homebrew 的 node，最后 PATH 上的 `node`。
 
 不安装用户配置也可以运行：`node dist/apps/cli/main.js daemon start`，之后使用 `node dist/apps/cli/main.js create/inspect/...`。`TERMBRIDGE_HOME=/tmp/my-termbridge` 可隔离开发实例；变量应在每次 CLI 调用前一致设置，或在当前 shell 中 export。
 

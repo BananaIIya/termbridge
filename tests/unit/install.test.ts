@@ -30,7 +30,7 @@ test("installation respects disabled autostart and non-LaunchAgent modes", { ski
     process.env.TERMBRIDGE_HOME = home;
     try {
       fs.writeFileSync(path.join(home, "config.json"), JSON.stringify({ daemon }));
-      assert.match(installLogonTask(), /disabled by configuration/);
+      assert.match(installLogonTask().task, /disabled by configuration/);
       assert.equal(fs.existsSync(launchAgentPlistPath()), false);
     } finally {
       if (previous === undefined) delete process.env.TERMBRIDGE_HOME; else process.env.TERMBRIDGE_HOME = previous;

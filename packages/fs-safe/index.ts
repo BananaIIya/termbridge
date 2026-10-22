@@ -214,10 +214,53 @@ function volatileStateDir(): string {
   return path.join(stateRoot(), "state");
 }
 
+/** Runs a backup-settings tool (tmutil, xattr) and returns its stdout; throws
+ *  on a non-zero exit or when `timeoutMs` passes. Replaceable for tests. */
+export type BackupToolRunner = (file: string, args: readonly string[], timeoutMs: number) => string;
+
+const defaultBackupToolRunner: BackupToolRunner = (file, args, timeoutMs) =>
+  execFileHidden(file, args, { timeout: timeoutMs, killSignal: "SIGKILL", stdio: ["ignore", "pipe", "ignore"] });
+
+let backupToolRunner: BackupToolRunner = defaultBackupToolRunner;
+let timeMachineDestinationCache: boolean | undefined;
+
+/** Every tmutil/xattr call is bounded: without a destination, `tmutil
+ *  addexclusion` can take about 11 s per call, and install must not stall. */
+export const BACKUP_TOOL_TIMEOUT_MS = 3000;
+
+/** Tests only: swap the tmutil/xattr runner (omit to restore) and forget the
+ *  cached Time Machine answer. */
+export function setBackupToolRunnerForTests(runner?: BackupToolRunner): void {
+  backupToolRunner = runner ?? defaultBackupToolRunner;
+  timeMachineDestinationCache = undefined;
+}
+
+/**
+ * Whether Time Machine has a backup destination. `tmutil destinationinfo`
+ * answers in milliseconds; "No destinations configured", an empty answer, a
+ * failure or a timeout all count as no destination. Cached for the process.
+ */
+export function timeMachineHasDestination(): boolean {
+  if (timeMachineDestinationCache === undefined) {
+    try {
+      const out = backupToolRunner("/usr/bin/tmutil", ["destinationinfo"], BACKUP_TOOL_TIMEOUT_MS);
+      timeMachineDestinationCache = /\S/.test(out) && !/No destinations configured/i.test(out);
+    } catch {
+      timeMachineDestinationCache = false;
+    }
+  }
+  return timeMachineDestinationCache;
+}
+
+/** The sticky exclusion `tmutil addexclusion` (no -p) stores on the item itself. */
+const TIME_MACHINE_EXCLUDE_XATTR = "com.apple.metadata:com_apple_backup_excludeItem";
+
 function tmutilExclude(dir: string): boolean {
+  // Nothing is backed up without a destination; skip the slow tmutil call.
+  if (!timeMachineHasDestination()) return false;
   try {
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-    execFileHidden("/usr/bin/tmutil", ["addexclusion", dir], { stdio: "ignore" });
+    backupToolRunner("/usr/bin/tmutil", ["addexclusion", dir], BACKUP_TOOL_TIMEOUT_MS);
     return true;
   } catch {
     return false;
@@ -226,9 +269,15 @@ function tmutilExclude(dir: string): boolean {
 
 function tmutilInclude(dir: string): void {
   try {
-    execFileHidden("/usr/bin/tmutil", ["removeexclusion", dir], { stdio: "ignore" });
+    if (timeMachineHasDestination()) {
+      backupToolRunner("/usr/bin/tmutil", ["removeexclusion", dir], BACKUP_TOOL_TIMEOUT_MS);
+    } else if (fs.existsSync(dir)) {
+      // An exclusion added while a destination existed is an extended
+      // attribute; xattr removes it in milliseconds without tmutil.
+      backupToolRunner("/usr/bin/xattr", ["-d", TIME_MACHINE_EXCLUDE_XATTR, dir], BACKUP_TOOL_TIMEOUT_MS);
+    }
   } catch {
-    // ignore
+    // ignore: not excluded, or the tool timed out
   }
 }
 
@@ -248,7 +297,9 @@ function writeNeverIndex(dir: string): boolean {
  * PTY does not). Only worker runtime metadata is excluded from TM.
  *
  * Spotlight still skips the large append-only log tree. tmutil uses the
- * sticky-xattr form (no admin). Time Machine may be unconfigured.
+ * sticky-xattr form (no admin). Without a Time Machine destination the
+ * exclusion is skipped (timeMachine: false); run install again after setting
+ * one up.
  *
  * Calling this also clears a previous whole-`state/` TM exclusion so an
  * upgraded install starts backing up the recovery set.
