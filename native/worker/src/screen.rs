@@ -135,23 +135,37 @@ impl Screen {
         let grid = self.term.grid();
         let cursor = grid.cursor.point;
         let columns = grid.columns();
-        let mut visible = Vec::with_capacity(self.rows);
-        for i in 0..grid.screen_lines() {
-            let keep_to = if cursor.line.0 == i as i32 { cursor.column.0 } else { 0 };
-            visible.push(row_text(&grid[Line(i as i32)], columns, keep_to));
+        let alt_screen = self.term.mode().contains(TermMode::ALT_SCREEN);
+        let wraps = |line: Line| columns > 0 && grid[line][Column(columns - 1)].flags.contains(Flags::WRAPLINE);
+        // Scrollback then visible rows, oldest first, each with whether it
+        // wraps into the next one, so a wrapped echo is seen as one line.
+        let history = grid.history_size().min(SNAPSHOT_SCROLLBACK_LINES);
+        let mut rows: Vec<(String, bool)> = Vec::with_capacity(history + self.rows);
+        // A row that wraps is full to the margin: its trailing spaces belong
+        // to the line that continues on the next row.
+        for i in (1..=history).rev() {
+            let line = Line(-(i as i32));
+            let wrapped = wraps(line);
+            rows.push((row_text(&grid[line], columns, if wrapped { columns } else { 0 }), wrapped));
         }
+        for i in 0..grid.screen_lines() {
+            let line = Line(i as i32);
+            let wrapped = wraps(line);
+            let keep_to = if wrapped { columns } else if cursor.line.0 == i as i32 { cursor.column.0 } else { 0 };
+            rows.push((row_text(&grid[line], columns, keep_to), wrapped));
+        }
+        if !alt_screen {
+            hide_integration_echoes(&mut rows);
+        }
+        let mut visible: Vec<String> = rows.split_off(history).into_iter().map(|(text, _)| text).collect();
+        let scrollback: Vec<String> = rows.into_iter().map(|(text, _)| text).collect();
         let cursor_y = cursor.line.0.max(0) as usize;
         trim_trailing_blank_rows(&mut visible, cursor_y);
-        let history = grid.history_size().min(SNAPSHOT_SCROLLBACK_LINES);
-        let mut scrollback = Vec::with_capacity(history);
-        for i in (1..=history).rev() {
-            scrollback.push(row_text(&grid[Line(-(i as i32))], columns, 0));
-        }
         let mut value = Snapshot {
             cols: self.cols,
             rows: self.rows,
             cursor: Cursor { x: cursor.column.0, y: cursor.line.0.max(0) as usize },
-            alt_screen: self.term.mode().contains(TermMode::ALT_SCREEN),
+            alt_screen,
             visible,
             scrollback,
             version: self.version,
@@ -226,6 +240,68 @@ fn trim_trailing_blank_rows(visible: &mut Vec<String>, cursor_y: usize) {
     visible.truncate(keep);
 }
 
+/// The lines the worker types into the shell to load its integration and to
+/// start a tracked run (`runs::BOOTSTRAP_LINE`, `runs::run_line`). The shell's
+/// line editor echoes them after the prompt. They mean nothing to a reader of
+/// the screen, so a snapshot shows the prompt without them.
+const BOOTSTRAP_ECHO: &str = " . \"$TERMBRIDGE_INTEGRATION\"";
+const RUN_ECHO_HEAD: &str = " . \"$__tb_root\"/'";
+const RUN_ECHO_TAIL: &str = ".run.sh'";
+
+/// Chars at the end of `line` that are an integration echo, trailing spaces
+/// included; 0 when it does not end with one.
+fn integration_echo_len(line: &str) -> usize {
+    let body = line.trim_end_matches(' ');
+    let trailing = line.len() - body.len();
+    if body.ends_with(BOOTSTRAP_ECHO) {
+        return BOOTSTRAP_ECHO.chars().count() + trailing;
+    }
+    if let Some(head) = body.strip_suffix(RUN_ECHO_TAIL).and_then(|rest| rest.rfind(RUN_ECHO_HEAD).map(|at| (at, rest))) {
+        let (at, rest) = head;
+        let run_id = &rest[at + RUN_ECHO_HEAD.len()..];
+        if crate::runs::valid_run_id(run_id) {
+            return body[at..].chars().count() + trailing;
+        }
+    }
+    0
+}
+
+/// Blank the integration echo at the end of each logical line. Rows are only
+/// shortened, never removed, so row indexes and the cursor stay valid.
+fn hide_integration_echoes(rows: &mut [(String, bool)]) {
+    let mut start = 0;
+    while start < rows.len() {
+        let mut end = start;
+        while end + 1 < rows.len() && rows[end].1 {
+            end += 1;
+        }
+        let joined: String = rows[start..=end].iter().map(|(text, _)| text.as_str()).collect();
+        let mut remove = integration_echo_len(&joined);
+        for (text, _) in rows[start..=end].iter_mut().rev() {
+            if remove == 0 {
+                break;
+            }
+            let count = text.chars().count();
+            let keep = count.saturating_sub(remove);
+            remove -= count - keep;
+            let cut = text.char_indices().nth(keep).map_or(text.len(), |(at, _)| at);
+            text.truncate(cut);
+        }
+        if integration_echo_len(&joined) > 0 {
+            // The prompt the echo followed keeps no dangling separator space.
+            for (text, _) in rows[start..=end].iter_mut().rev() {
+                let trimmed = text.trim_end_matches(' ').len();
+                let was_empty = trimmed == 0;
+                text.truncate(trimmed);
+                if !was_empty {
+                    break;
+                }
+            }
+        }
+        start = end + 1;
+    }
+}
+
 fn blank(cell: &Cell) -> bool {
     cell.c == ' '
         && cell.extra.is_none()
@@ -272,6 +348,43 @@ mod tests {
         assert_eq!(snap.scrollback[0], "one");
         assert_eq!(snap.scrollback[1], "two");
         assert_eq!(snap.version, 5);
+    }
+
+    #[test]
+    fn integration_echoes_are_hidden_and_other_text_is_kept() {
+        let mut screen = Screen::new(60, 6, 100);
+        screen.write(b"me@host proj %  . \"$TERMBRIDGE_INTEGRATION\"\r\nme@host proj % ", 1);
+        let snap = screen.snapshot();
+        assert_eq!(snap.visible[0], "me@host proj %");
+        assert_eq!(snap.visible[1], "me@host proj % ");
+
+        let mut screen = Screen::new(40, 6, 100);
+        screen.write(b"p %  . \"$__tb_root\"/'3f2a-77.run.sh'\r\n\x1b[2m$ make test\x1b[0m\r\nok\r\np % ", 1);
+        let snap = screen.snapshot();
+        assert_eq!(snap.visible[..3], ["p %", "$ make test", "ok"]);
+
+        // A run id with characters a run id cannot have is somebody's text.
+        let mut screen = Screen::new(60, 4, 100);
+        screen.write(b"echo  . \"$__tb_root\"/'../x.run.sh'\r\n", 1);
+        assert_eq!(screen.snapshot().visible[0], "echo  . \"$__tb_root\"/'../x.run.sh'");
+    }
+
+    #[test]
+    fn a_wrapped_integration_echo_is_hidden_across_rows() {
+        // 20 columns: the prompt and the echo wrap onto a second row.
+        let mut screen = Screen::new(20, 6, 100);
+        screen.write(b"long-prompt-here %  . \"$TERMBRIDGE_INTEGRATION\"\r\nnext", 1);
+        let snap = screen.snapshot();
+        assert_eq!(snap.visible[0], "long-prompt-here %");
+        assert!(snap.visible[1].is_empty() && snap.visible[2].is_empty(), "{:?}", snap.visible);
+        assert_eq!(snap.visible[3], "next");
+    }
+
+    #[test]
+    fn the_alternate_screen_is_shown_as_drawn() {
+        let mut screen = Screen::new(40, 4, 100);
+        screen.write(b"\x1b[?1049hp %  . \"$TERMBRIDGE_INTEGRATION\"", 1);
+        assert_eq!(screen.snapshot().visible[0], "p %  . \"$TERMBRIDGE_INTEGRATION\"");
     }
 
     #[test]
