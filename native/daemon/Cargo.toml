@@ -22,7 +22,7 @@ serde.workspace = true
 serde_json.workspace = true
 tokio = { version = "1.53", features = ["rt", "net", "time", "signal", "macros", "io-util", "sync", "process"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
-sha2 = "0.10"
+sha2 = "0.11"
 
 [lints]
 workspace = true
