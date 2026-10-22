@@ -222,6 +222,20 @@ impl<'a> ActivityStore<'a> {
         self.db.query_row("SELECT COUNT(*) FROM command_runs r LEFT JOIN terminals t ON t.id = r.terminal_id WHERE t.id IS NULL", [], |row| row.get::<_, i64>(0)).unwrap_or(0) as usize
     }
 
+    /// Forget task groups that finished (STOPPED, COMPLETED or FAILED) before
+    /// `cutoff_ms` and have no task terminal still running. NEEDS_ATTENTION
+    /// groups are kept: a stop that failed may have left terminals behind.
+    pub fn prune_finished_groups(&self, cutoff_ms: i64) -> usize {
+        self.db
+            .execute(
+                "DELETE FROM task_groups WHERE json_extract(record, '$.status') IN ('STOPPED','COMPLETED','FAILED') \
+                 AND COALESCE(json_extract(record, '$.updated_at'), created_at) < ? \
+                 AND NOT EXISTS (SELECT 1 FROM json_each(task_groups.record, '$.tasks') task JOIN terminals t ON t.id = json_extract(task.value, '$.terminal_id') WHERE t.status IN ('RUNNING','DETACHED'))",
+                [cutoff_ms],
+            )
+            .unwrap_or(0)
+    }
+
     pub fn active_groups(&self) -> Vec<Value> {
         self.texts("SELECT record FROM task_groups WHERE json_extract(record, '$.status') IN ('STARTING','STOPPING','READY')", []).into_iter().filter_map(|t| serde_json::from_str(&t).ok()).collect()
     }

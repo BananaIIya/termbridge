@@ -110,21 +110,28 @@ pub fn record(kind: &str, data: Value) {
 
 static THROTTLE: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
 
+/// True at most once per `min_interval_ms` for `key`: a fault that repeats
+/// every few milliseconds must not spend the whole budget (of diagnostics or
+/// of a log file).
+pub fn throttle(key: &str, min_interval_ms: u64) -> bool {
+    let now = mono_ms();
+    let mut guard = THROTTLE.lock().unwrap_or_else(|p| p.into_inner());
+    let map = guard.get_or_insert_with(HashMap::new);
+    if let Some(previous) = map.get(key) {
+        if now.saturating_sub(*previous) < min_interval_ms {
+            return false;
+        }
+    }
+    if map.len() > 256 {
+        map.clear();
+    }
+    map.insert(key.to_string(), now);
+    true
+}
+
 /// A fault that repeats every few milliseconds must not spend the whole budget.
 pub fn record_throttled(key: &str, min_interval_ms: u64, kind: &str, data: Value) {
-    let now = mono_ms();
-    {
-        let mut guard = THROTTLE.lock().unwrap_or_else(|p| p.into_inner());
-        let map = guard.get_or_insert_with(HashMap::new);
-        if let Some(previous) = map.get(key) {
-            if now.saturating_sub(*previous) < min_interval_ms {
-                return;
-            }
-        }
-        if map.len() > 256 {
-            map.clear();
-        }
-        map.insert(key.to_string(), now);
+    if throttle(key, min_interval_ms) {
+        record(kind, data);
     }
-    record(kind, data);
 }

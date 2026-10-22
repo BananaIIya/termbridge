@@ -38,6 +38,7 @@ worker 读取的环境变量：`TERMBRIDGE_WORKER_BOOT`、`TERMBRIDGE_WORKER_ID`
 ## 2. 传输
 
 - 使用 Unix socket `paths.socket`，socket 文件 0600，目录 0700。帧格式为 4 字节大端长度加 UTF-8 JSON，单帧上限 16 MiB。
+- 运行在沙箱配置下的对端（macOS 上对 socket 对端 pid 做 `sandbox_check`），或读不到 pid 的对端，在注册前就被拒绝：worker 不读任何帧、不发 JSON-RPC 回复，直接关闭连接，不论它持有什么 token。调用方只会看到连接被关闭。worker 会在自己的 stderr 日志（`workers/<id>.log`）写一行说明原因（每 5 秒最多一行），并记录 `ipc_rejected`（stage `peer_sandboxed`，带 worker id 和 generation）。自身处于沙箱的 daemon 会被所有 worker 拒绝，所以 `termbridged` 在沙箱里拒绝启动（退出码 77）。
 - 消息是 JSON-RPC 2.0，每条都带 `auth`（`auth.token` 的内容，常量时间比较）。替换 token 文件即可轮换密钥。
 - 没有 `id` 的消息是通知。worker 只处理 `send` 和 `unsubscribe` 两种通知，不合规的通知直接丢弃。`subscribe` 必须是请求：作为通知发来时同样丢弃，不会开始推送 `terminal.output`。
 

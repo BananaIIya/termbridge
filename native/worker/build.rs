@@ -14,10 +14,20 @@ fn fnv1a(hash: &mut u64, bytes: &[u8]) {
     }
 }
 
+/// Only names rustc could load as a module: an identifier, so stray copies
+/// such as iCloud's "lib 2.rs" or a "src 2/" directory never change the id.
+fn module_name(path: &Path) -> bool {
+    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else { return false };
+    !stem.is_empty() && stem.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
 fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
         let path = entry.path();
+        if !module_name(&path) {
+            continue;
+        }
         if path.is_dir() {
             sources(&path, out);
         } else if path.extension().is_some_and(|ext| ext == "rs") {

@@ -18,7 +18,35 @@ use tokio::task::JoinHandle;
 
 use crate::daemon::auth_token;
 
-type Pending = Rc<RefCell<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
+type Pending = Rc<RefCell<HashMap<u64, oneshot::Sender<Result<Value, WorkerError>>>>>;
+
+/// Why a worker request failed.
+#[derive(Clone, Debug, PartialEq)]
+pub enum WorkerError {
+    /// The worker answered with a JSON-RPC error: it refused the request or
+    /// reports why it could not do it. `code` is the reply's `error.data.code`
+    /// (a WORKER_RESULT_CODES value), absent for an auth failure.
+    Refused { message: String, code: Option<String> },
+    /// No answer: not connected, closed or timed out. Whether the worker
+    /// acted on the request is unknown.
+    Transport(String),
+}
+
+impl WorkerError {
+    pub fn message(&self) -> &str {
+        match self {
+            WorkerError::Refused { message, .. } | WorkerError::Transport(message) => message,
+        }
+    }
+}
+
+impl From<WorkerError> for String {
+    fn from(error: WorkerError) -> String {
+        match error {
+            WorkerError::Refused { message, .. } | WorkerError::Transport(message) => message,
+        }
+    }
+}
 pub type NotificationHandler = Rc<dyn Fn(&str, Value)>;
 pub type CloseHandler = Rc<dyn Fn()>;
 
@@ -100,7 +128,10 @@ impl WorkerClient {
                     if let Some(id) = id {
                         if let Some(sender) = reader_pending.borrow_mut().remove(&id) {
                             let outcome = match message.get("error") {
-                                Some(error) => Err(error.get("message").and_then(Value::as_str).unwrap_or("worker error").to_string()),
+                                Some(error) => Err(WorkerError::Refused {
+                                    message: error.get("message").and_then(Value::as_str).unwrap_or("worker error").to_string(),
+                                    code: error.get("data").and_then(|data| data.get("code")).and_then(Value::as_str).map(str::to_string),
+                                }),
                                 None => Ok(message.get("result").cloned().unwrap_or(Value::Null)),
                             };
                             let _ = sender.send(outcome);
@@ -113,7 +144,7 @@ impl WorkerClient {
                 }
             }
             for (_, sender) in reader_pending.borrow_mut().drain() {
-                let _ = sender.send(Err("worker closed".into()));
+                let _ = sender.send(Err(WorkerError::Transport("worker closed".into())));
             }
             if let Some(client) = weak.upgrade() {
                 let current = client.connection.borrow().as_ref().is_some_and(|c| c.serial == serial);
@@ -152,26 +183,32 @@ impl WorkerClient {
 
     /// A raw request: the result value, or the worker's error message.
     pub async fn request(self: &Rc<Self>, method: &str, params: Value, timeout_ms: u64) -> Result<Value, String> {
+        self.request_detailed(method, params, timeout_ms).await.map_err(String::from)
+    }
+
+    /// A raw request whose failure says whether the worker answered (and
+    /// with which `error.data.code`) or never did.
+    pub async fn request_detailed(self: &Rc<Self>, method: &str, params: Value, timeout_ms: u64) -> Result<Value, WorkerError> {
         if !self.is_connected() {
-            self.connect(4000).await?;
+            self.connect(4000).await.map_err(WorkerError::Transport)?;
         }
         let id = self.next_id.get();
         self.next_id.set(id + 1);
         let (sender, receiver) = oneshot::channel();
         let _request = {
             let connection = self.connection.borrow();
-            let Some(connection) = connection.as_ref() else { return Err("worker is not connected".into()) };
+            let Some(connection) = connection.as_ref() else { return Err(WorkerError::Transport("worker is not connected".into())) };
             connection.pending.borrow_mut().insert(id, sender);
             let request = PendingRequest { id, pending: connection.pending.clone() };
             let frame = encode_frame(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params, "auth": auth_token() }));
             if connection.writer.send(frame).is_err() {
-                return Err("worker is not connected".into());
+                return Err(WorkerError::Transport("worker is not connected".into()));
             }
             request
         };
         match tokio::time::timeout(Duration::from_millis(timeout_ms), receiver).await {
-            Err(_) => Err("worker RPC timeout".into()),
-            Ok(Err(_)) => Err("worker closed".into()),
+            Err(_) => Err(WorkerError::Transport("worker RPC timeout".into())),
+            Ok(Err(_)) => Err(WorkerError::Transport("worker closed".into())),
             Ok(Ok(outcome)) => outcome,
         }
     }
@@ -198,7 +235,7 @@ impl WorkerClient {
         *self.on_notification.borrow_mut() = None;
         if let Some(connection) = self.connection.borrow_mut().take() {
             for (_, sender) in connection.pending.borrow_mut().drain() {
-                let _ = sender.send(Err("worker closed".into()));
+                let _ = sender.send(Err(WorkerError::Transport("worker closed".into())));
             }
             for task in connection.tasks {
                 task.abort();
@@ -371,6 +408,33 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
             let delivered: Vec<String> = seen.borrow().iter().map(|(m, p)| format!("{m}:{}", p["seq"].as_u64().map(|s| s.to_string()).unwrap_or_default())).collect();
             assert_eq!(delivered, ["terminal.exit:", "terminal.output:2"], "only well-formed, known notifications reach the handler");
+            client.close();
+        });
+    }
+
+    #[test]
+    fn a_worker_error_keeps_its_data_code_and_a_lost_connection_is_transport() {
+        let home = crate::layout::init_test_home();
+        block_on(async move {
+            let pipe = home.join("e.sock");
+            let listener = UnixListener::bind(&pipe).unwrap();
+            tokio::task::spawn_local(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut parser = FrameParser::default();
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap();
+                for message in parser.push(&buf[..n]).unwrap() {
+                    let error = json!({ "code": -32603, "message": "Stop was not delivered: input queue full", "data": { "code": "RESOURCE_EXHAUSTED" } });
+                    stream.write_all(&encode_frame(&json!({ "jsonrpc": "2.0", "id": message["id"], "error": error }))).await.unwrap();
+                }
+                // Read the next request, then hang up without answering it.
+                let _ = stream.read(&mut buf).await;
+            });
+            let client = WorkerClient::new(&pipe);
+            let refused = client.request_detailed("stop", json!({ "force": false }), 2000).await.unwrap_err();
+            assert_eq!(refused, WorkerError::Refused { message: "Stop was not delivered: input queue full".into(), code: Some("RESOURCE_EXHAUSTED".into()) });
+            let lost = client.request_detailed("stop", json!({ "force": false }), 2000).await.unwrap_err();
+            assert_eq!(lost, WorkerError::Transport("worker closed".into()));
             client.close();
         });
     }

@@ -42,6 +42,7 @@ use crate::registry::Registry;
 
 const MAX_DAEMON_LOG_BYTES: u64 = 2 * 1024 * 1024;
 const RETENTION_SWEEP_MS: u64 = 60 * 1000;
+const STATE_ROOT_WATCH_MS: u64 = 1000;
 
 pub fn log(message: &str) {
     let line = format!("{} {message}\n", leases::iso(util::now_ms()));
@@ -179,6 +180,35 @@ fn maybe_stop_crash_loop() {
     }
 }
 
+/// termbridged's exit status when it is sandboxed (EX_NOPERM). The CLI's
+/// startDaemonAndWait (packages/ipc-client DAEMON_EXIT_SANDBOXED) maps it to
+/// a message telling the user to start the daemon from an unsandboxed shell.
+const EXIT_SANDBOXED: i32 = 77;
+
+/// A sandbox profile is inherited across exec, so a daemon autostarted from a
+/// sandboxed command (Codex exec, Claude Code's Bash sandbox) is sandboxed
+/// too, and every worker refuses it as a peer: each create would fail after
+/// the handshake timeout with nothing but "worker closed". Refuse to start
+/// instead, before taking the instance lock or creating anything. The log
+/// line is best effort: it is appended only to an existing state tree, and
+/// the sandbox may deny even that.
+fn refuse_to_run_sandboxed() {
+    if !termbridge_common::peer::current_process_sandboxed() {
+        return;
+    }
+    let message = "termbridged refuses to run inside a sandbox (it was started from a sandboxed process, such as a command Codex or Claude Code runs in its sandbox): workers would refuse it. Start it from an unsandboxed terminal with `termbridge daemon start`, or let the TermBridge MCP server start it.";
+    let line = format!("{} {message}\n", leases::iso(util::now_ms()));
+    let file = layout::daemon_log_path();
+    if file.parent().is_some_and(Path::is_dir) {
+        use std::os::unix::fs::OpenOptionsExt;
+        if let Ok(mut handle) = std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(&file) {
+            let _ = handle.write_all(line.as_bytes());
+        }
+    }
+    let _ = std::io::stderr().write_all(line.as_bytes());
+    std::process::exit(EXIT_SANDBOXED);
+}
+
 fn install_panic_hook() {
     std::panic::set_hook(Box::new(|info| {
         let location = info.location().map(|l| format!(" at {}:{}", l.file(), l.line())).unwrap_or_default();
@@ -242,6 +272,10 @@ async fn run() -> Result<(), String> {
     let registry = Rc::new(Registry::open(&layout::db_path())?);
     let daemon = Daemon::new(registry.clone());
     termbridge_common::paths::read_or_create_token(&layout::token_path()).map_err(|e| e.to_string())?;
+    // Startup created everything; from here a deleted or replaced state root
+    // is never recreated (no token, diagnostics or directories), the token
+    // check fails closed, and the watch below ends this daemon.
+    termbridge_common::paths::lock_state_root();
     daemon.start_heartbeat();
     daemon.start_features();
 
@@ -302,6 +336,7 @@ async fn run() -> Result<(), String> {
             let _ = tx.send(("rpc".into(), kill_workers));
         }));
     }
+    let root_watch = tokio::task::spawn_local(watch_state_root(request_tx.clone()));
     let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).map_err(|e| e.to_string())?;
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).map_err(|e| e.to_string())?;
     let (reason, kill_workers) = tokio::select! {
@@ -312,6 +347,7 @@ async fn run() -> Result<(), String> {
     log(&format!("shutdown {reason}{}", if kill_workers { " kill_workers" } else { "" }));
     diag::record("daemon_stop", json!({ "reason": reason, "kill_workers": kill_workers }));
     sweeper.abort();
+    root_watch.abort();
     daemon.disposing.set(true);
     daemon.flush_seq_updates();
     // In-flight creates never reached their caller; nothing they started may
@@ -332,6 +368,35 @@ async fn run() -> Result<(), String> {
     std::process::exit(0);
 }
 
+/// The state root was deleted (`rm -rf`, `uninstall --purge` racing a
+/// running daemon) or replaced: shut down instead of writing into unlinked
+/// files. Only "not found" or a different directory counts, twice in a row,
+/// so a transient stat error (EIO, EACCES) cannot end the daemon. Workers are
+/// left alone: each one watches the same root and exits on its own when it is
+/// really gone (home_gone), while a false alarm must never end the user's
+/// shells. Exit status 0, so launchd's KeepAlive (SuccessfulExit false) does
+/// not restart a daemon into the deleted tree.
+async fn watch_state_root(shutdown: tokio::sync::mpsc::UnboundedSender<(String, bool)>) {
+    let mut misses = 0;
+    loop {
+        tokio::time::sleep(Duration::from_millis(STATE_ROOT_WATCH_MS)).await;
+        let definitely_gone = match std::fs::metadata(layout::state_root()) {
+            Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+            Ok(_) => !termbridge_common::paths::state_root_intact(),
+        };
+        if !definitely_gone {
+            misses = 0;
+            continue;
+        }
+        misses += 1;
+        if misses >= 2 {
+            let _ = std::io::stderr().write_all(format!("{} state root {} is gone or was replaced; shutting down\n", leases::iso(util::now_ms()), layout::state_root().display()).as_bytes());
+            let _ = shutdown.send(("state_root_gone".into(), false));
+            return;
+        }
+    }
+}
+
 thread_local! {
     static EXIT_CODE: RefCell<i32> = const { RefCell::new(0) };
 }
@@ -350,6 +415,7 @@ fn main() {
         libc::umask(0o077);
     }
     termbridge_common::paths::init_state_root(&layout::resolve_state_root());
+    refuse_to_run_sandboxed();
     install_panic_hook();
     let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
         Ok(runtime) => runtime,

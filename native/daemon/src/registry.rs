@@ -383,6 +383,30 @@ impl Registry {
         statement.query_map([], |row| row.get::<_, String>(0)).map(|rows| rows.filter_map(Result::ok).collect()).unwrap_or_default()
     }
 
+    /// DELETED terminals with no activity since `cutoff_ms`: created, last
+    /// output and every generation's start and end are all older.
+    pub fn deleted_terminals_idle_since(&self, cutoff_ms: i64) -> Vec<(String, u64)> {
+        let sql = "SELECT t.id, t.generation FROM terminals t WHERE t.status = 'DELETED' AND MAX(t.created_at, COALESCE(t.last_output_at, 0), \
+                   COALESCE((SELECT MAX(MAX(g.started_at, COALESCE(g.ended_at, 0))) FROM terminal_generations g WHERE g.terminal_id = t.id), 0)) < ?";
+        let Ok(mut statement) = self.db.prepare_cached(sql) else { return Vec::new() };
+        statement.query_map([cutoff_ms], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?.max(0) as u64))).map(|rows| rows.filter_map(Result::ok).collect()).unwrap_or_default()
+    }
+
+    /// Remove a DELETED terminal's row with its generation and run rows, so
+    /// none of them dangle. A row in any other status is left alone.
+    pub fn forget_deleted_terminal(&self, id: &str) -> rusqlite::Result<bool> {
+        self.transaction(|| {
+            let deleted: bool = self.db.query_row("SELECT status = 'DELETED' FROM terminals WHERE id = ?", [id], |row| row.get(0)).optional()?.unwrap_or(false);
+            if !deleted {
+                return Ok(false);
+            }
+            self.db.execute("DELETE FROM command_runs WHERE terminal_id = ?", [id])?;
+            self.db.execute("DELETE FROM terminal_generations WHERE terminal_id = ?", [id])?;
+            self.db.execute("DELETE FROM terminals WHERE id = ? AND status = 'DELETED'", [id])?;
+            Ok(true)
+        })
+    }
+
     pub fn orphan_generations(&self) -> usize {
         self.db
             .query_row("SELECT COUNT(*) FROM terminal_generations g LEFT JOIN terminals t ON t.id = g.terminal_id WHERE t.id IS NULL", [], |row| row.get::<_, i64>(0))
@@ -558,6 +582,7 @@ impl Registry {
 mod tests {
     use super::*;
     use rusqlite::Connection;
+    use serde_json::json;
 
     #[test]
     fn command_erasure_rolls_back_both_representations_on_database_failure() {
@@ -683,6 +708,48 @@ mod tests {
             latest_seq: 0,
             oldest_seq: 1,
         }
+    }
+
+    #[test]
+    fn retention_forgets_idle_deleted_terminals_and_finished_groups_only() {
+        let home = crate::layout::init_test_home();
+        let registry = Registry::open(&home.join("forget.db")).unwrap();
+        let now = termbridge_common::util::now_ms() as i64;
+        for id in ["old-deleted", "busy-deleted", "old-running"] {
+            registry.insert(&fresh_row(id), Some("echo")).unwrap();
+        }
+        registry.db.execute_batch("UPDATE terminals SET status = 'DELETED' WHERE id IN ('old-deleted', 'busy-deleted')").unwrap();
+        // A second generation that ran recently keeps busy-deleted.
+        registry.db.execute("INSERT INTO terminal_generations (terminal_id, generation, command, started_at) VALUES ('busy-deleted', 2, NULL, ?)", [now]).unwrap();
+        registry.db.execute_batch("INSERT INTO command_runs VALUES ('r1','/p','op1','old-deleted',1,'COMPLETED',1,'{}'), ('r2','/p','op2','old-running',1,'COMPLETED',1,'{}');").unwrap();
+        let cutoff = now - 60_000;
+        let idle = registry.deleted_terminals_idle_since(cutoff);
+        assert_eq!(idle, vec![("old-deleted".to_string(), 1)]);
+        assert!(registry.forget_deleted_terminal("old-deleted").unwrap());
+        assert!(registry.get("old-deleted").is_none());
+        let left = |sql: &str| registry.db.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap();
+        assert_eq!(left("SELECT count(*) FROM terminal_generations WHERE terminal_id = 'old-deleted'"), 0);
+        assert_eq!(left("SELECT count(*) FROM command_runs WHERE terminal_id = 'old-deleted'"), 0);
+        assert!(!registry.forget_deleted_terminal("old-running").unwrap(), "only DELETED rows are forgotten");
+        assert_eq!(left("SELECT count(*) FROM command_runs WHERE terminal_id = 'old-running'"), 1);
+        assert_eq!(registry.orphan_generations(), 0);
+
+        let group = |id: &str, status: &str, updated: i64, terminal: &str| {
+            let record = json!({ "group_id": id, "status": status, "created_at": 1, "updated_at": updated, "tasks": [{ "terminal_id": terminal }] });
+            registry.db.execute("INSERT INTO task_groups VALUES (?,?,?,?,?)", params![id, "/p", id, 1, record.to_string()]).unwrap();
+        };
+        group("old-failed", "FAILED", 1, "gone");
+        group("old-stopped-but-running", "STOPPED", 1, "old-running");
+        group("old-ready", "READY", 1, "gone");
+        group("old-attention", "NEEDS_ATTENTION", 1, "gone");
+        group("recent-completed", "COMPLETED", now, "gone");
+        assert_eq!(registry.activity().prune_finished_groups(cutoff), 1);
+        let kept: Vec<String> = registry.activity().groups(None).iter().filter_map(|g| g["group_id"].as_str().map(str::to_string)).collect();
+        assert!(!kept.contains(&"old-failed".to_string()));
+        for id in ["old-stopped-but-running", "old-ready", "old-attention", "recent-completed"] {
+            assert!(kept.contains(&id.to_string()), "{id} must be kept: {kept:?}");
+        }
+        registry.close();
     }
 
     /// F26: a failure in the second table of a write rolls the first back.

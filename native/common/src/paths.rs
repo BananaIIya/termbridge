@@ -132,6 +132,12 @@ fn assert_state_root_intact() -> io::Result<()> {
     }
 }
 
+/// False once the root locked by `lock_state_root` is gone or was replaced;
+/// always true before the lock.
+pub fn state_root_intact() -> bool {
+    assert_state_root_intact().is_ok()
+}
+
 /// mkdir 0700 and chmod every ancestor up to the state root, ignoring umask.
 pub fn ensure_private_dir(dir: &Path) -> io::Result<()> {
     assert_state_root_intact()?;
@@ -293,7 +299,16 @@ impl TokenCache {
         Self { file, mtime: None, value: String::new() }
     }
 
+    /// The token, or an empty string (which authorizes nobody) when it cannot
+    /// be read or created. Fails closed once the state root locked at startup
+    /// is gone or replaced: the token is never re-minted into a deleted tree,
+    /// and a token in a replacement tree is not ours.
     pub fn current(&mut self) -> String {
+        if !state_root_intact() {
+            self.value.clear();
+            self.mtime = None;
+            return String::new();
+        }
         let stamp = fs::metadata(&self.file).ok().map(|meta| (meta.mtime(), meta.mtime_nsec(), meta.ino()));
         if stamp.is_some() && stamp == self.mtime && !self.value.is_empty() {
             return self.value.clone();

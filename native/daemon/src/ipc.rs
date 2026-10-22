@@ -650,8 +650,8 @@ impl Daemon {
             "terminal.resize" => {
                 let number = |key: &str| p.get(key).map(params::js_number_of).unwrap_or(f64::NAN);
                 let id = text(p.get("id"));
-                let attached_here = conn.attached.borrow().as_ref().is_some_and(|(attached, _)| *attached == id);
-                self.resize(&id, generation(), number("cols"), number("rows"), client, Some(project), attached_here).await
+                let attach_key = conn.attached.borrow().as_ref().filter(|(attached, _)| *attached == id).map(|(_, key)| *key);
+                self.resize(&id, generation(), number("cols"), number("rows"), client, Some(project), attach_key).await
             }
             "terminal.detach" => {
                 let attached = conn.attached.borrow_mut().take();

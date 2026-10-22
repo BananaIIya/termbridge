@@ -11,7 +11,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use termbridge_common::store::{load_or_rebuild_index_with, SegmentMeta, StoreIndex};
 
-use crate::layout::{checkpoint_path, exit_file_path, log_dir_for, logs_root, run_directory, screens_root, worker_boot_dir, worker_boot_path, worker_meta_path, workers_dir};
+use crate::layout::{checkpoint_path, exit_file_path, log_dir_for, logs_root, run_directory, screens_root, worker_boot_dir, worker_boot_path, worker_log_path, worker_meta_path, workers_dir};
 
 fn positive<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
     let value = u64::deserialize(d)?;
@@ -319,7 +319,9 @@ fn remove_owned_file(target: &Path) -> bool {
     target.strip_prefix(crate::layout::state_root()).is_ok_and(|relative| crate::owned_files::remove_file(&crate::layout::state_root(), relative).is_ok())
 }
 
-/// True when logs, screens and command dirs for this id are gone.
+/// True when logs, screens and command dirs for this id are gone. The
+/// worker's stderr log goes too (best effort: it is not history, and its
+/// terminal's worker has already been shut down).
 pub fn remove_terminal_files(id: &str, generation: u64) -> bool {
     let commands = run_directory(id, generation).parent().map(Path::to_path_buf).unwrap_or_default();
     let targets = [logs_root().join(id), screens_root().join(id), commands];
@@ -328,6 +330,38 @@ pub fn remove_terminal_files(id: &str, generation: u64) -> bool {
     let mut removed = true;
     for target in targets {
         removed &= remove_owned(&target);
+    }
+    remove_owned_file(&worker_log_path(id));
+    removed
+}
+
+/// Any generation's output for this terminal is still on disk (what
+/// terminal_history reads).
+pub fn has_retained_logs(id: &str) -> bool {
+    fs::read_dir(logs_root().join(id)).is_ok_and(|mut entries| entries.next().is_some())
+}
+
+/// Worker stderr logs (`workers/<id>.log`) nobody needs any more: not one of
+/// `keep`, no retained output under logs/<id>, and not written for longer
+/// than `max_age_ms`. Age matters for a create that failed before it had a
+/// terminal row: its worker log is the only record of why.
+pub fn sweep_worker_logs(max_age_ms: f64, keep: &HashSet<String>) -> usize {
+    let now = termbridge_common::util::now_ms() as f64;
+    let Ok(entries) = fs::read_dir(workers_dir()) else { return 0 };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        let Some(id) = name.strip_suffix(".log").filter(|id| !id.is_empty() && !id.starts_with('.')) else { continue };
+        if keep.contains(id) || has_retained_logs(id) {
+            continue;
+        }
+        let Some(mtime) = mtime_ms(&entry.path()) else { continue };
+        if now - mtime <= max_age_ms {
+            continue;
+        }
+        if remove_owned_file(&entry.path()) {
+            removed += 1;
+        }
     }
     removed
 }
@@ -363,4 +397,41 @@ pub fn sweep_stale_worker_boots(max_age_ms: u64) -> usize {
 
 pub fn logs_available(id: &str, generation: u64) -> bool {
     log_dir_for(id, generation).exists()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn age(path: &Path, seconds: i64) {
+        let c_path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        let then = libc::timeval { tv_sec: (termbridge_common::util::now_ms() / 1000) as libc::time_t - seconds as libc::time_t, tv_usec: 0 };
+        assert_eq!(unsafe { libc::utimes(c_path.as_ptr(), [then, then].as_ptr()) }, 0);
+    }
+
+    #[test]
+    fn worker_logs_go_with_their_terminal_or_once_nothing_needs_them() {
+        crate::layout::init_test_home();
+        crate::layout::ensure_state_dirs().unwrap();
+        let id = |name: &str| format!("{name}-{}", termbridge_common::paths::random_hex(4));
+        let (deleted, stale, kept, with_logs, fresh) = (id("deleted"), id("stale"), id("kept"), id("with-logs"), id("fresh"));
+        for name in [&deleted, &stale, &kept, &with_logs, &fresh] {
+            fs::write(worker_log_path(name), "worker log\n").unwrap();
+        }
+        fs::create_dir_all(log_dir_for(&deleted, 1)).unwrap();
+        assert!(remove_terminal_files(&deleted, 1));
+        assert!(!worker_log_path(&deleted).exists(), "deleting a terminal's files takes its worker log too");
+
+        fs::create_dir_all(log_dir_for(&with_logs, 1)).unwrap();
+        for name in [&stale, &kept, &with_logs] {
+            age(&worker_log_path(name), 3600);
+        }
+        let keep: HashSet<String> = [kept.clone()].into_iter().collect();
+        assert_eq!(sweep_worker_logs(60_000.0, &keep), 1);
+        assert!(!worker_log_path(&stale).exists());
+        assert!(worker_log_path(&kept).exists(), "a running terminal's worker log stays");
+        assert!(worker_log_path(&with_logs).exists(), "a terminal with retained output keeps its worker log");
+        assert!(worker_log_path(&fresh).exists(), "a recent log (a create that just failed) stays");
+        assert!(has_retained_logs(&with_logs) && !has_retained_logs(&stale));
+    }
 }

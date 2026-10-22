@@ -167,6 +167,16 @@ pub enum AttachEvent {
 
 pub type AttachListener = Rc<dyn Fn(AttachEvent)>;
 
+/// A terminal that attached clients have resized: the size to put back when
+/// the last of them detaches, so one attach does not leave the shared PTY
+/// at a person's window size for every later reader.
+pub struct AttachResize {
+    pub generation: u64,
+    pub restore: (u64, u64),
+    /// Listener keys of the attached clients that resized it.
+    pub resizers: HashSet<u64>,
+}
+
 pub struct Daemon {
     pub registry: Rc<Registry>,
     pub states: TerminalStateMachine,
@@ -184,6 +194,9 @@ pub struct Daemon {
     // sessions
     pub attach_listeners: RefCell<HashMap<String, Vec<(u64, AttachListener)>>>,
     pub listener_ids: Cell<u64>,
+    /// The terminal size each attached client found (by listener key).
+    pub attach_baselines: RefCell<HashMap<u64, (u64, u64)>>,
+    pub attach_resizes: RefCell<HashMap<String, AttachResize>>,
     pub output_waiters: RefCell<HashMap<String, Rc<Notify>>>,
     pub run_waiters: RefCell<HashMap<String, Rc<Notify>>>,
     pub leases: RefCell<LeaseTable>,
@@ -229,6 +242,8 @@ impl Daemon {
             disposing: Cell::new(false),
             attach_listeners: RefCell::new(HashMap::new()),
             listener_ids: Cell::new(0),
+            attach_baselines: RefCell::new(HashMap::new()),
+            attach_resizes: RefCell::new(HashMap::new()),
             output_waiters: RefCell::new(HashMap::new()),
             run_waiters: RefCell::new(HashMap::new()),
             leases: RefCell::new(LeaseTable::default()),

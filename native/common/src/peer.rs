@@ -23,6 +23,21 @@ fn process_sandboxed(pid: libc::pid_t) -> bool {
     unsafe { sandbox_check(pid, std::ptr::null(), 0) != 0 }
 }
 
+/// True when this process itself runs under a sandbox profile. Seatbelt is
+/// inherited across fork and exec, so a daemon started from a sandboxed shell
+/// (Codex's command sandbox, Claude Code's Bash sandbox) is sandboxed too, and
+/// every worker it starts refuses it as a peer.
+pub fn current_process_sandboxed() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        process_sandboxed(unsafe { libc::getpid() })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
 /// Codex runs model-issued commands under a seatbelt sandbox that can still
 /// read auth.token and, with network access, connect to this socket; such a
 /// command would drive terminals without the MCP approval prompts. So a
@@ -71,6 +86,7 @@ mod tests {
         let _ = child.wait();
         assert!(sandboxed, "sandbox_check did not report the sandbox-exec child as sandboxed");
         assert!(!process_sandboxed(std::process::id() as libc::pid_t));
+        assert!(!current_process_sandboxed());
     }
 
     #[cfg(target_os = "macos")]

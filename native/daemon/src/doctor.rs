@@ -94,7 +94,10 @@ impl Daemon {
         let label = crate::layout::launch_agent_label();
         let now = now_ms();
         let cached = LAUNCHD.with(|cache| cache.get().filter(|(at, _)| now.saturating_sub(*at) <= 10_000).map(|(_, loaded)| loaded));
+        // launchd started this daemon (the plist sets TERMBRIDGE_LAUNCHD=1): loaded.
+        let under_launchd = std::env::var("TERMBRIDGE_LAUNCHD").is_ok_and(|v| v == "1");
         let loaded = match cached {
+            _ if under_launchd => Some(true),
             Some(loaded) => Some(loaded),
             None => {
                 let service = format!("gui/{}/{label}", unsafe { libc::getuid() });
@@ -105,12 +108,18 @@ impl Daemon {
                 loaded
             }
         };
+        let autostart = effective_autostart(config.daemon.autostart, &config.daemon.start_mode, loaded);
+        // Informational: a daemon that clients start on demand works without
+        // the LaunchAgent, so its absence is not a failed check.
         findings.push(Finding {
             id: "launchd",
             ok: true,
             code: code::OK,
             message: match loaded {
                 Some(true) => format!("LaunchAgent {label} is loaded"),
+                Some(false) if autostart == "detached" && config.daemon.start_mode == "launch_agent" => {
+                    format!("LaunchAgent {label} is not loaded; TermBridge clients start the daemon on demand instead (termbridge install registers the LaunchAgent)")
+                }
                 Some(false) => format!("LaunchAgent {label} is not loaded"),
                 None => format!("launchctl did not answer within {LAUNCHCTL_TIMEOUT_MS} ms; LaunchAgent {label} state is unknown"),
             },
@@ -133,8 +142,14 @@ impl Daemon {
             message: if umask == 0o077 { "Process umask is 077 (inherited from a locked-down LaunchAgent)".into() } else { format!("Process umask {umask:03o}") },
         });
         let home = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_default();
-        let tcc_ok = std::fs::read_dir(home.join("Library").join("Application Support")).is_ok();
-        findings.push(Finding { id: "tcc", ok: tcc_ok, code: if tcc_ok { code::OK } else { code::PATH_NOT_ALLOWED }, message: if tcc_ok { "Application Support is readable".into() } else { "Cannot read Application Support; check Full Disk Access".into() } });
+        // A HOME without Application Support (a test or scratch HOME) is not
+        // a privacy denial; only a directory that exists and cannot be read is.
+        let (tcc_ok, tcc_message) = match std::fs::read_dir(home.join("Library").join("Application Support")) {
+            Ok(_) => (true, "Application Support is readable"),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (true, "This HOME has no Library/Application Support; nothing to check"),
+            Err(_) => (false, "Cannot read Application Support; check Full Disk Access"),
+        };
+        findings.push(Finding { id: "tcc", ok: tcc_ok, code: if tcc_ok { code::OK } else { code::PATH_NOT_ALLOWED }, message: tcc_message.into() });
         let listening = self.listening.get();
         let pipe = crate::layout::pipe_name_for_user().map(|p| p.display().to_string()).unwrap_or_default();
         findings.push(Finding { id: "ipc", ok: listening, code: if listening { code::OK } else { code::DAEMON_UNAVAILABLE }, message: if listening { format!("Listening on {pipe}") } else { "IPC server is not listening".into() } });
@@ -204,7 +219,10 @@ impl Daemon {
         if !lost.is_empty() && !recoveries.iter().any(|r| r["action"].as_str() == Some("prune")) {
             recoveries.push(Value::Object(obj! { "action" => "prune", "tool" => "terminal_prune", "history_recoverable" => false }));
         }
-        let healthy = config_issue.is_none() && is_independent && listening && db_ok && registry_writable && dead == 0 && lost.is_empty();
+        // ok and code agree: ok:true always comes with code OK, and any failed
+        // check other than leftover files (orphan_*: reported, but not a fault
+        // in what the daemon can do) makes it ok:false with that check's code.
+        let healthy = blocking.is_none();
         let transitions: Vec<Value> = self.states.recent_transitions(200).into_iter().filter(|t| t["id"].as_str().is_some_and(|id| scoped_ids.contains(id))).collect();
         let transitions = transitions[transitions.len().saturating_sub(20)..].to_vec();
         let findings_json: Vec<Value> = findings.iter().map(|f| json!({ "id": f.id, "ok": f.ok, "code": f.code, "message": f.message })).collect();
@@ -227,7 +245,7 @@ impl Daemon {
             "ipc" => json!({ "listening": listening, "pipe": pipe, "token_present": crate::layout::token_path().exists() }),
             "registry" => listed,
             "encoding" => json!({ "startup_protocol": "utf-8", "shell": shell }),
-            "capabilities" => json!({ "platform": "darwin", "managed_terminals": true, "native_screen_capture": false, "claim": true, "autostart": "launch_agent" }),
+            "capabilities" => json!({ "platform": "darwin", "managed_terminals": true, "native_screen_capture": false, "claim": true, "autostart": autostart }),
             "paths" => json!({ "state_root": crate::layout::state_root().display().to_string(), "project": { "display": project.display, "key": project.key, "exists": project.exists }, "worktree_root": git.worktree_root, "git_common_dir": git.git_common_dir }),
             "logs" => json!({ "bytes": bytes, "segments": segments }),
             "screens" => json!({ "state_root": crate::layout::state_root().display().to_string() }),
@@ -239,9 +257,34 @@ impl Daemon {
     }
 }
 
+/// How this daemon gets started without a manual `daemon start`:
+/// "launch_agent" when the LaunchAgent is loaded (or launchctl did not say),
+/// "detached" when clients start it on demand (start_mode detached, or
+/// launch_agent with the agent not loaded), "manual" when automatic start is
+/// off (packages/ipc-client starts nothing then).
+fn effective_autostart(enabled: bool, start_mode: &str, loaded: Option<bool>) -> &'static str {
+    if !enabled || start_mode == "manual" {
+        return "manual";
+    }
+    match (start_mode, loaded) {
+        ("launch_agent", Some(true) | None) => "launch_agent",
+        _ => "detached",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn autostart_reports_how_the_daemon_really_starts() {
+        assert_eq!(effective_autostart(true, "launch_agent", Some(true)), "launch_agent");
+        assert_eq!(effective_autostart(true, "launch_agent", Some(false)), "detached");
+        assert_eq!(effective_autostart(true, "launch_agent", None), "launch_agent");
+        assert_eq!(effective_autostart(true, "detached", Some(true)), "detached");
+        assert_eq!(effective_autostart(true, "manual", Some(true)), "manual");
+        assert_eq!(effective_autostart(false, "launch_agent", Some(true)), "manual");
+    }
 
     fn block_on<F: std::future::Future>(future: F) -> F::Output {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();

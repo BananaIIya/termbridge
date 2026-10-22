@@ -323,7 +323,8 @@ impl Daemon {
         }
         match self.adopt(row.id.clone(), row.generation, &meta).await {
             Ok(()) => {
-                self.states.mark_readopted(&row.id, &[Col::Int("worker_pid", Some(meta.pid as i64)), Col::Int("worker_started_at", meta.started_at.map(|s| s as i64)), Col::Int("pid", meta.pty_pid.map(|p| p as i64))]);
+                let worker_started_at = self.live(&row.id).and_then(|live| live.worker_started_at).or(meta.started_at.map(|s| s as i64));
+                self.states.mark_readopted(&row.id, &[Col::Int("worker_pid", Some(meta.pid as i64)), Col::Int("worker_started_at", worker_started_at), Col::Int("pid", meta.pty_pid.map(|p| p as i64))]);
                 if let Some(stats) = self.reconnect_stats.borrow_mut().get_mut(&row.id) {
                     stats.last_connected_at = Some(termbridge_common::util::now_ms());
                     stats.consecutive_failures = 0;
@@ -404,6 +405,10 @@ impl Daemon {
         let identity: PingReply = client.call("ping", json!({}), 2500).await?;
         check_identity(&identity, generation, meta.pid)?;
         let protocol = check_protocol(&identity)?;
+        // The worker just answered on its own socket with this pid, so the
+        // live process is the worker: when its metadata has no start time,
+        // take it from the process, or later kills could never confirm it.
+        let worker_started_at = meta.started_at.map(|s| s as i64).or_else(|| procs::start_time(meta.pid as i64));
         if let Some(previous) = self.live(id) {
             // A reconnect of an older generation that finishes after a respawn
             // must not replace the new worker's connection.
@@ -419,7 +424,7 @@ impl Daemon {
                 generation,
                 client: client.clone(),
                 worker_pid: meta.pid as i64,
-                worker_started_at: meta.started_at.map(|s| s as i64),
+                worker_started_at,
                 encoding: meta.encoding.clone(),
                 shell_kind: meta.shell_kind.clone(),
                 heartbeat_misses: std::cell::Cell::new(0),
@@ -584,16 +589,11 @@ impl Daemon {
         } else {
             (row.as_ref().and_then(|r| r.worker_pid), row.as_ref().and_then(|r| r.worker_started_at))
         };
-        let still_owned = |candidate: Option<i64>, identity: Option<i64>| -> bool {
-            let Some(candidate) = candidate else { return false };
-            if !procs::exists(candidate) {
-                return false;
-            }
-            match (identity, procs::start_time(candidate)) {
-                (Some(expected), Some(actual)) => expected == actual,
-                _ => true,
-            }
-        };
+        // The same fail-closed identity kill_terminal signals by: a pid whose
+        // start time is unknown cannot be confirmed as ours, so it is neither
+        // killed nor waited for (waiting would only end in "could not confirm
+        // process exit" and leave the terminal undeletable).
+        let still_owned = |candidate: Option<i64>, identity: Option<i64>| -> bool { candidate.is_some_and(|pid| procs::matches_start_strict(pid, identity)) };
         if let (Some(_), Some(pid)) = (&live, pid) {
             let deadline = std::time::Instant::now() + Duration::from_millis(3500);
             while procs::exists(pid) && std::time::Instant::now() < deadline {
@@ -1342,6 +1342,33 @@ mod tests {
             });
             registry.close();
         }
+    }
+
+    #[test]
+    fn a_pid_without_a_known_start_time_is_neither_signalled_nor_waited_for() {
+        // The same rule kill_terminal signals by: an identity that cannot be
+        // confirmed is not ours. It used to count as owned, so shutdown waited
+        // for a process it would never kill and failed "could not confirm".
+        let (mut stranger, pid, started) = sleeper();
+        assert!(!procs::matches_start_strict(pid, None));
+        assert!(procs::matches_start_strict(pid, Some(started)));
+        let (daemon, registry, id) = seed_terminal((pid, None), (Some(pid), None), |id| {
+            json!({
+                "id": id, "generation": 1, "pid": pid, "startedAt": null,
+                "pipe": crate::layout::worker_pipe_name(id, 1).unwrap().display().to_string(),
+                "ptyPid": pid, "ptyStartedAt": null, "encoding": "utf-8", "shellKind": "zsh"
+            })
+        });
+        block_on(async {
+            let started_at = std::time::Instant::now();
+            let reply = daemon.shutdown_worker(&id, Some(1)).await;
+            assert!(reply.is_ok(), "an unconfirmable pid must not block shutdown: {reply:?}");
+            assert!(started_at.elapsed() < Duration::from_millis(1400), "it must not wait for a process it will not kill");
+        });
+        assert!(procs::exists(pid), "a pid whose identity is unknown must never be signalled");
+        let _ = stranger.kill();
+        let _ = stranger.wait();
+        registry.close();
     }
 
     fn write_meta(id: &str, worker: (i64, i64)) {

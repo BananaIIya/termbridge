@@ -8,6 +8,7 @@ use std::time::Duration;
 use base64::Engine;
 use serde::Serialize;
 use serde_json::{json, Value};
+use termbridge_common::log_line;
 use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::UnixStream;
 use tokio::sync::{mpsc, watch};
@@ -92,8 +93,14 @@ where
 pub fn register_client(shared: &Shared, stream: UnixStream) {
     // Refuse before registration: a sandboxed token holder must not write,
     // subscribe to output, or count as a daemon for the orphan watch.
-    if termbridge_common::peer::peer_refusal(std::os::fd::AsRawFd::as_raw_fd(&stream)).is_some() {
-        diag::record_throttled("worker_rejected:sandboxed", 5000, "ipc_rejected", json!({ "stage": "peer_sandboxed", "worker_impl": "rust" }));
+    if let Some(reason) = termbridge_common::peer::peer_refusal(std::os::fd::AsRawFd::as_raw_fd(&stream)) {
+        // The log line is what a daemon that is itself sandboxed gets to see:
+        // it appends this log's tail to the create error ("worker closed").
+        if diag::throttle("worker_rejected:sandboxed", 5000) {
+            let w = shared.borrow();
+            log_line!("worker {} generation {} refused a connection before registration: {reason}", w.id, w.generation);
+            diag::record("ipc_rejected", json!({ "stage": "peer_sandboxed", "worker_id": w.id, "generation": w.generation, "worker_impl": "rust" }));
+        }
         return;
     }
     // macOS gives a Unix socket 8 KB, less than one output batch: without room

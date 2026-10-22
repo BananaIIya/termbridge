@@ -22,6 +22,7 @@ use crate::spawn::SpawnInput;
 use crate::state::{self, DETACHED, EXITED, LOST, RUNNING};
 use crate::supervisor::StartOutcome;
 use crate::util::{clamp_number, now_ms, strip_ansi, utf16_len, utf16_prefix};
+use crate::worker_client::WorkerError;
 
 pub const INSPECT_SCROLLBACK_LINES: usize = 50;
 const NO_TERMINAL_NAMED: &str = "This project has no TermBridge terminal with that name, and macOS has no readable Codex terminal tab. For short tasks keep using the built-in exec/shell.";
@@ -151,6 +152,46 @@ pub struct WaitInput {
     pub regex: bool,
     pub timeout_ms: Option<f64>,
     pub exit: bool,
+}
+
+/// A soft stop the worker did not confirm. A refusal carries the worker's
+/// reason (RESOURCE_EXHAUSTED: input queue full; WORKER_UNREACHABLE: the PTY
+/// write failed); no answer at all means the Ctrl+C may or may not have
+/// reached the shell.
+fn stop_failure(error: &WorkerError) -> Value {
+    match error {
+        WorkerError::Refused { message, code: reason } => fail(&code::or(reason.as_deref(), code::WORKER_UNREACHABLE), message),
+        WorkerError::Transport(message) => fail_full(
+            code::WORKER_UNREACHABLE,
+            &format!("The worker did not answer ({message}); the stop could not be confirmed. Inspect the terminal, then retry stop."),
+            obj! { "stop_confirmed" => false },
+            Some(json!([{ "action": "retry_stop", "tool": "terminal_stop", "history_recoverable": true }])),
+            None,
+        ),
+    }
+}
+
+/// The ReasonCode for a `run` request the worker did not accept. A refusal
+/// is definite (nothing was typed): its own code, FEATURE_UNAVAILABLE for a
+/// worker without `run`. Only a request with no answer, or a handler that
+/// panicked partway, leaves delivery uncertain: INPUT_UNCONFIRMED.
+fn run_failure_code(error: &WorkerError) -> String {
+    match error {
+        WorkerError::Refused { message, .. } if message.starts_with("unknown method") => code::FEATURE_UNAVAILABLE.to_string(),
+        WorkerError::Refused { message, .. } if message.contains("handler panicked") => code::INPUT_UNCONFIRMED.to_string(),
+        WorkerError::Refused { code: reason, .. } => code::or(reason.as_deref(), code::WORKER_UNREACHABLE),
+        WorkerError::Transport(_) => code::INPUT_UNCONFIRMED.to_string(),
+    }
+}
+
+/// terminal.wait's report of an OUTPUT_GAP it read through: `gap` and the
+/// earliest readable cursor, the same field terminal.read returns.
+fn with_gap(gap_cursor: &Option<Value>, mut fields: serde_json::Map<String, Value>) -> serde_json::Map<String, Value> {
+    if let Some(oldest) = gap_cursor {
+        fields.insert("gap".into(), Value::Bool(true));
+        fields.insert("oldest_available_cursor".into(), oldest.clone());
+    }
+    fields
 }
 
 fn clamp_dim(value: Option<f64>, fallback: f64, max: u64, min: u64) -> u64 {
@@ -688,6 +729,11 @@ impl Daemon {
         row.latest_seq.max(pending)
     }
 
+    /// A cursor after everything this generation has printed so far.
+    fn end_cursor(&self, row: &TerminalRow) -> String {
+        encode_cursor(&row.id, row.generation, (self.current_latest_seq(row) + 1).max(1) as u64, 0)
+    }
+
     fn remember_send(&self, id: &str, generation: u64, seq: u64, text: &str) {
         let mut all = self.recent_sends.borrow_mut();
         let sends = all.entry(id.to_string()).or_default();
@@ -758,11 +804,14 @@ impl Daemon {
         ok_with(Obj::new(), "Input forwarded")
     }
 
-    pub async fn resize(self: &Rc<Self>, id: &str, generation: u64, cols: f64, rows: f64, client_id: Option<&str>, project_root: Option<&str>, attached_here: bool) -> Value {
+    /// `attach_key`: the resizing connection is attached to this terminal
+    /// (its listener key). Its size is undone when it detaches, see
+    /// `release_attach_size`.
+    pub async fn resize(self: &Rc<Self>, id: &str, generation: u64, cols: f64, rows: f64, client_id: Option<&str>, project_root: Option<&str>, attach_key: Option<u64>) -> Value {
         if let Some(denied) = self.reject_if_out_of_scope(id, project_root) {
             return denied;
         }
-        let gate = self.assert_write(id, generation, client_id, attached_here);
+        let gate = self.assert_write(id, generation, client_id, attach_key.is_some());
         if !is_ok(&gate) {
             return gate;
         }
@@ -773,6 +822,7 @@ impl Daemon {
             return fail(code::WORKER_UNREACHABLE, &error);
         }
         let (cols, rows) = (cols as i64, rows as i64);
+        self.note_resize(id, live.generation, attach_key, (cols.max(0) as u64, rows.max(0) as u64));
         self.audit(client_id, Some(id), "resize", Some(format!("{cols}x{rows}")), Some(code::OK));
         ok_with(obj! { "cols" => cols, "rows" => rows }, "Resized")
     }
@@ -811,6 +861,12 @@ impl Daemon {
                     return (fail(code::WORKER_UNREACHABLE, "Attach cancelled"), None);
                 }
                 let next = remote.screen_seq.unwrap_or(remote.latest_seq).max(0) as u64 + 1;
+                let config = self.config();
+                let found = (
+                    remote.screen["cols"].as_u64().unwrap_or(config.terminal.default_cols as u64),
+                    remote.screen["rows"].as_u64().unwrap_or(config.terminal.default_rows as u64),
+                );
+                self.attach_baselines.borrow_mut().insert(key, found);
                 let result = ok_with(obj! { "cursor" => encode_cursor(&row.id, row.generation, next, 0), "screen" => cap_screen(remote.screen, 0), "attach_count" => self.attach_count(id) }, "Attached");
                 (result, Some(key))
             }
@@ -832,8 +888,66 @@ impl Daemon {
         if had && self.has_live(id) && self.attach_count(id) == 0 {
             self.states.mark_detached(id);
         }
+        self.attach_baselines.borrow_mut().remove(&key);
+        self.release_attach_size(id, key);
         self.audit(client_id, Some(id), "detach", None, Some(code::OK));
         ok_with(obj! { "attach_count" => self.attach_count(id) }, "Detached")
+    }
+
+    /// Remember who changed a terminal's size. An attached client's resize
+    /// is temporary: the first one records the size that client found on
+    /// attaching (none of the others had resized it then), to restore once
+    /// the last resizing client leaves. A resize from a client that is not
+    /// attached is deliberate and becomes the size to restore.
+    fn note_resize(self: &Rc<Self>, id: &str, generation: u64, attach_key: Option<u64>, size: (u64, u64)) {
+        let Some(key) = attach_key else {
+            if let Some(entry) = self.attach_resizes.borrow_mut().get_mut(id).filter(|e| e.generation == generation) {
+                entry.restore = size;
+            }
+            return;
+        };
+        {
+            let mut resizes = self.attach_resizes.borrow_mut();
+            if resizes.get(id).is_some_and(|e| e.generation != generation) {
+                resizes.remove(id);
+            }
+            match resizes.get_mut(id) {
+                Some(entry) => {
+                    entry.resizers.insert(key);
+                }
+                None => {
+                    let config = self.config();
+                    let baseline = self.attach_baselines.borrow().get(&key).copied().unwrap_or((config.terminal.default_cols as u64, config.terminal.default_rows as u64));
+                    resizes.insert(id.to_string(), crate::daemon::AttachResize { generation, restore: baseline, resizers: [key].into_iter().collect() });
+                }
+            }
+        }
+        // Detached while the resize was in flight: nobody is left to undo it.
+        let attached = self.attach_listeners.borrow().get(id).is_some_and(|l| l.iter().any(|(k, _)| *k == key));
+        if !attached {
+            self.release_attach_size(id, key);
+        }
+    }
+
+    /// The attached client `key` left. When it was the last one that resized
+    /// the terminal, put back the size from before the first such resize.
+    fn release_attach_size(self: &Rc<Self>, id: &str, key: u64) {
+        let (generation, (cols, rows)) = {
+            let mut resizes = self.attach_resizes.borrow_mut();
+            let Some(entry) = resizes.get_mut(id) else { return };
+            if !entry.resizers.remove(&key) || !entry.resizers.is_empty() {
+                return;
+            }
+            let Some(entry) = resizes.remove(id) else { return };
+            (entry.generation, entry.restore)
+        };
+        let Some(live) = self.live(id).filter(|live| live.generation == generation) else { return };
+        let id = id.to_string();
+        let daemon = self.clone();
+        tokio::task::spawn_local(async move {
+            let restored = live.client.request("resize", json!({ "cols": cols, "rows": rows }), 20_000).await;
+            daemon.audit(None, Some(&id), "resize", Some(format!("{cols}x{rows}")), Some(if restored.is_ok() { code::OK } else { code::WORKER_UNREACHABLE }));
+        });
     }
 
     pub async fn stop(self: &Rc<Self>, id: &str, generation: u64, force: bool, client_id: Option<&str>, project_root: Option<&str>) -> Result<Value, String> {
@@ -911,7 +1025,11 @@ impl Daemon {
                 message,
             ));
         };
-        live.client.request("stop", json!({ "force": force }), 20_000).await?;
+        if let Err(error) = live.client.request_detailed("stop", json!({ "force": force }), 20_000).await {
+            let result = stop_failure(&error);
+            self.audit(client_id, Some(id), "stop", None, Some(results::code_of(&result)));
+            return Ok(result);
+        }
         self.audit(client_id, Some(id), "stop", None, Some(code::OK));
         let row = self.registry.get(id);
         Ok(ok_with(
@@ -976,6 +1094,10 @@ impl Daemon {
         let mut removed = Vec::new();
         let mut failed = Vec::new();
         for row in lost {
+            // delete's scope check resolves git for the row's own project; with
+            // `all` that may be a directory this daemon never saw, so resolve
+            // it off the event loop first instead of blocking it there.
+            crate::scope::git_roots(&row.project_root).await;
             match self.delete(&row.id, Some(row.generation), keep_logs, client_id, Some(&row.project_root)).await {
                 Ok(result) if is_ok(&result) => {
                     removed.push(json!({ "id": row.id, "name": row.name, "generation": row.generation, "project_root": row.project_root }));
@@ -1120,6 +1242,10 @@ impl Daemon {
         let start_cursor = crate::read_format::encode_cursor_with_state(&row.id, row.generation, resolved.next_seq, resolved.byte_offset, resolved.ansi_state);
         // Output read and passed over before the window that is returned.
         let mut skipped = false;
+        // Set when a read found the cursor older than retained output: what
+        // lay in between is gone, and the caller must hear so (gap=true and
+        // the earliest readable point), never a silent truncated:false.
+        let mut gap_cursor: Option<Value> = None;
         let mut tail = String::new();
         let mut from_seq = resolved.next_seq;
         let mut from_offset = resolved.byte_offset;
@@ -1142,6 +1268,9 @@ impl Daemon {
             if !read_ok && results::code_of(&read) != code::OUTPUT_GAP {
                 return read;
             }
+            if !read_ok {
+                gap_cursor = Some(read["oldest_available_cursor"].clone()).filter(|c| c.is_string());
+            }
             if read_ok {
                 if let Some(content) = read["content"].as_str().filter(|c| !c.is_empty()) {
                     let combined = format!("{tail}{content}");
@@ -1159,7 +1288,7 @@ impl Daemon {
                             "reason" => if finder.is_some() { "pattern" } else { "output" },
                             "content" => strip_ansi(window),
                             "next_cursor" => read["next_cursor"].clone(),
-                            "truncated" => skipped
+                            "truncated" => skipped || gap_cursor.is_some()
                         };
                         if let Some((start, end)) = range {
                             let (start, end) = (start - shift, end - shift);
@@ -1167,7 +1296,13 @@ impl Daemon {
                             let line_end = window[end..].find('\n').map(|i| end + i).unwrap_or(window.len());
                             result.insert("match_line".into(), Value::from(strip_ansi(&window[line_start..line_end])));
                         }
-                        if skipped {
+                        if let Some(oldest) = &gap_cursor {
+                            // Part of what followed the wait's cursor is no longer
+                            // retained; the rest is readable from the oldest point.
+                            result.insert("gap".into(), Value::Bool(true));
+                            result.insert("oldest_available_cursor".into(), oldest.clone());
+                            result.insert("earlier_cursor".into(), oldest.clone());
+                        } else if skipped {
                             // Output between the wait's cursor and this window was
                             // passed over; terminal_read from here returns it.
                             result.insert("earlier_cursor".into(), Value::from(start_cursor));
@@ -1186,7 +1321,7 @@ impl Daemon {
                 // LOST ends the process as surely as EXITED; waiting on it would
                 // only time out, on every call.
                 if let Some(latest) = latest.filter(|l| l.status == EXITED || l.status == LOST) {
-                    return ok(obj! {
+                    return ok(with_gap(&gap_cursor, obj! {
                         "matched" => true,
                         "reason" => if latest.status == LOST { "lost" } else { "exit" },
                         "status" => latest.status,
@@ -1196,13 +1331,13 @@ impl Daemon {
                         "output_complete" => latest.output_complete.map(|v| v != 0),
                         "unpersisted_bytes" => latest.unpersisted_bytes,
                         "next_cursor" => encode_cursor(&row.id, row.generation, from_seq, from_offset)
-                    });
+                    }));
                 }
             }
             let wait = deadline.saturating_duration_since(Instant::now()).as_millis().min(400) as u64;
             self.wait_for_output(&row.id, from_seq, wait).await;
         }
-        fail_with(code::WAIT_TIMEOUT, "Timed out waiting for terminal event", obj! { "next_cursor" => encode_cursor(&row.id, row.generation, from_seq, from_offset) })
+        fail_with(code::WAIT_TIMEOUT, "Timed out waiting for terminal event", with_gap(&gap_cursor, obj! { "next_cursor" => encode_cursor(&row.id, row.generation, from_seq, from_offset) }))
     }
 
     pub async fn search(self: &Rc<Self>, id: Option<&str>, name: Option<&str>, project_root: &str, query: &str, regex: bool, max_hits: Option<f64>) -> Value {
@@ -1373,7 +1508,13 @@ impl Daemon {
             if !is_ok(&result) {
                 return Ok(result);
             }
-            return Ok(ok_with(obj! { "terminal" => result["terminal"].clone(), "reused" => true }, "Reusing in-flight create"));
+            // The other caller's create ran (with its command, not this one's):
+            // like any reuse, the cursor is the terminal's current end.
+            let mut reused = obj! { "terminal" => result["terminal"].clone(), "reused" => true };
+            if let Some(row) = result["terminal"]["id"].as_str().and_then(|id| self.registry.get(id)) {
+                reused.insert("cursor".into(), Value::from(self.end_cursor(&row)));
+            }
+            return Ok(ok_with(reused, "Reusing in-flight create"));
         }
         let flight = Flight::new();
         self.creates.borrow_mut().insert(key.clone(), flight.clone());
@@ -1408,7 +1549,7 @@ impl Daemon {
             return None;
         }
         let fresh = self.registry.get(&row.id).unwrap_or_else(|| row.clone());
-        Some(ok_with(obj! { "terminal" => self.to_summary(&fresh, true), "reused" => true }, "Reusing running terminal with the same name"))
+        Some(ok_with(obj! { "terminal" => self.to_summary(&fresh, true), "reused" => true, "cursor" => self.end_cursor(&fresh) }, "Reusing running terminal with the same name"))
     }
 
     async fn create_unlocked(self: &Rc<Self>, input: CreateInput, project: crate::scope::NormalizedPath) -> Result<Value, String> {
@@ -1529,7 +1670,7 @@ impl Daemon {
             return Ok(self.started_but_unreachable(&id, &error, input.client_id.as_deref(), "create"));
         }
         self.audit(input.client_id.as_deref(), Some(&id), "create", None, Some(code::OK));
-        Ok(ok_with(obj! { "terminal" => self.to_summary(&row, true), "reused" => false }, "Terminal created"))
+        Ok(ok_with(obj! { "terminal" => self.to_summary(&row, true), "reused" => false, "cursor" => encode_cursor(&id, 1, 1, 0) }, "Terminal created"))
     }
 
     /// The worker runs and its row is recorded, but the first connection
@@ -1603,7 +1744,7 @@ impl Daemon {
             return Ok(self.started_but_unreachable(&existing.id, &error, input.client_id.as_deref(), "respawn"));
         }
         self.audit(input.client_id.as_deref(), Some(&existing.id), "respawn", None, Some(code::OK));
-        Ok(ok_with(obj! { "terminal" => self.to_summary(&row, true), "reused" => false }, "Terminal recreated with a new generation"))
+        Ok(ok_with(obj! { "terminal" => self.to_summary(&row, true), "reused" => false, "cursor" => encode_cursor(&existing.id, generation, 1, 0) }, "Terminal recreated with a new generation"))
     }
 
     pub async fn run_command(self: &Rc<Self>, id: &str, generation: u64, project_root: &str, client_id: Option<&str>, run: &Value) -> Value {
@@ -1620,7 +1761,7 @@ impl Daemon {
             return gate;
         }
         let Some(live) = self.live(id) else { return fail(code::WORKER_UNREACHABLE, "Cannot write: worker is not attached") };
-        match live.client.request("run", json!({ "run": run }), 10_000).await {
+        match live.client.request_detailed("run", json!({ "run": run }), 10_000).await {
             Ok(result) => {
                 let run = result.get("run").filter(|r| !r.is_null()).cloned();
                 if result["ok"] == Value::Bool(true) {
@@ -1637,7 +1778,7 @@ impl Daemon {
                     fail_with(&code::or(result["code"].as_str(), code::FEATURE_UNAVAILABLE), result["message"].as_str().unwrap_or("Command runs are unavailable"), extra)
                 }
             }
-            Err(message) => fail(if message.contains("unknown method") { code::FEATURE_UNAVAILABLE } else { code::INPUT_UNCONFIRMED }, &message),
+            Err(error) => fail(&run_failure_code(&error), error.message()),
         }
     }
 
@@ -1668,10 +1809,50 @@ impl Daemon {
             crate::log(&format!("retention sweep: {error}"));
             disk::SweepResult::default()
         });
+        let max_age_ms = config.retention.max_age_days * 24.0 * 60.0 * 60.0 * 1000.0;
+        self.forget_expired_records(max_age_ms);
         let mut ids: HashSet<String> = self.registry.all_ids().into_iter().collect();
         ids.extend(self.spawning.borrow().iter().cloned());
         disk::sweep_screen_checkpoints(&ids);
         result
+    }
+
+    /// Bound what retention leaves behind once output has aged out: DELETED
+    /// terminal rows (with their generation and run rows) whose output is
+    /// gone from disk, worker stderr logs of terminals that are neither
+    /// running nor have retained output, and finished task groups. All
+    /// untouched for the log retention age. A DELETED terminal whose logs are
+    /// still on disk keeps its rows: terminal_history reads them.
+    fn forget_expired_records(self: &Rc<Self>, max_age_ms: f64) -> (usize, usize, usize) {
+        if !max_age_ms.is_finite() || max_age_ms <= 0.0 {
+            return (0, 0, 0);
+        }
+        let cutoff = now_ms() as i64 - max_age_ms as i64;
+        let mut busy: HashSet<String> = self.live.borrow().keys().cloned().collect();
+        busy.extend(self.spawning.borrow().iter().cloned());
+        busy.extend(self.spawned.borrow().keys().cloned());
+        let mut rows = 0;
+        for (id, generation) in self.registry.deleted_terminals_idle_since(cutoff) {
+            if busy.contains(&id) || disk::has_retained_logs(&id) {
+                continue;
+            }
+            // Leftover screens, command records and an empty logs/<id> go
+            // first; a row is only forgotten once nothing on disk names it.
+            if !disk::remove_terminal_files(&id, generation) {
+                continue;
+            }
+            if self.registry.forget_deleted_terminal(&id).unwrap_or(false) {
+                rows += 1;
+            }
+        }
+        let mut keep = busy;
+        keep.extend(self.registry.list_all().into_iter().filter(|row| row.status == RUNNING || row.status == DETACHED).map(|row| row.id));
+        let worker_logs = disk::sweep_worker_logs(max_age_ms, &keep);
+        let groups = self.registry.activity().prune_finished_groups(cutoff);
+        if rows > 0 || worker_logs > 0 || groups > 0 {
+            crate::log(&format!("retention forgot deleted_terminals={rows} worker_logs={worker_logs} task_groups={groups}"));
+        }
+        (rows, worker_logs, groups)
     }
 }
 
@@ -1727,6 +1908,37 @@ pub fn claim_paste_command(token: &str, command: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_refusals_keep_their_code_and_only_silence_is_unconfirmed() {
+        let refused = |message: &str, reason: Option<&str>| WorkerError::Refused { message: message.into(), code: reason.map(str::to_string) };
+        assert_eq!(run_failure_code(&refused("Invalid params", Some("INVALID_ARGUMENT"))), code::INVALID_ARGUMENT);
+        assert_eq!(run_failure_code(&refused("open: Too many open files", Some("RESOURCE_EXHAUSTED"))), code::RESOURCE_EXHAUSTED);
+        assert_eq!(run_failure_code(&refused("unknown method run", Some("INVALID_ARGUMENT"))), code::FEATURE_UNAVAILABLE);
+        assert_eq!(run_failure_code(&refused("worker auth failed", None)), code::WORKER_UNREACHABLE, "a refusal without a code still typed nothing");
+        assert_eq!(run_failure_code(&refused("worker handler panicked", Some("INVALID_ARGUMENT"))), code::INPUT_UNCONFIRMED);
+        assert_eq!(run_failure_code(&WorkerError::Transport("worker RPC timeout".into())), code::INPUT_UNCONFIRMED);
+        assert_eq!(run_failure_code(&WorkerError::Transport("worker closed".into())), code::INPUT_UNCONFIRMED);
+
+        let full = stop_failure(&refused("Stop was not delivered: input queue full", Some("RESOURCE_EXHAUSTED")));
+        assert_eq!(full["code"], code::RESOURCE_EXHAUSTED);
+        assert_eq!(full["ok"], false);
+        assert_eq!(stop_failure(&refused("Stop was not delivered: write failed", Some("WORKER_UNREACHABLE")))["code"], code::WORKER_UNREACHABLE);
+        assert_eq!(stop_failure(&refused("odd", Some("NOT_A_CODE")))["code"], code::WORKER_UNREACHABLE);
+        let silent = stop_failure(&WorkerError::Transport("worker RPC timeout".into()));
+        assert_eq!(silent["code"], code::WORKER_UNREACHABLE);
+        assert_eq!(silent["stop_confirmed"], false);
+    }
+
+    #[test]
+    fn a_wait_result_reports_a_gap_with_the_oldest_cursor() {
+        let gap = Some(Value::from("tb1:t:1:40:0"));
+        let fields = with_gap(&gap, obj! { "next_cursor" => "tb1:t:1:41:0" });
+        assert_eq!(fields["gap"], true);
+        assert_eq!(fields["oldest_available_cursor"], "tb1:t:1:40:0");
+        let clean = with_gap(&None, obj! { "next_cursor" => "x" });
+        assert!(!clean.contains_key("gap") && !clean.contains_key("oldest_available_cursor"));
+    }
 
     #[test]
     fn create_reservation_increments_before_the_cap_check() {
