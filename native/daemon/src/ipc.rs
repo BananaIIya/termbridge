@@ -455,6 +455,18 @@ impl Daemon {
         self.audit(Some(client_id), terminal_id, action, None, Some(result_code));
     }
 
+    /// Tell a client that sent input as a notification (attach keystrokes)
+    /// that it was not accepted. Without a reply it would never know.
+    fn reject_notification_input(conn: &Connection, params: &Value, result: &Value) {
+        let mut note = obj! { "id" => params.get("id").cloned().unwrap_or(Value::Null), "code" => result["code"].clone(), "message" => result["message"].clone() };
+        for key in ["holder", "until"] {
+            if let Some(value) = result.get(key) {
+                note.insert(key.into(), value.clone());
+            }
+        }
+        conn.writer.write(notification("terminal.input_rejected", note));
+    }
+
     async fn handle(self: Rc<Self>, conn: Rc<Connection>, message: Value) {
         if conn.writer.destroyed() {
             return;
@@ -496,6 +508,8 @@ impl Daemon {
             diag::record_throttled("ipc_rejected:in_flight", 5000, "ipc_rejected", json!({ "stage": "in_flight", "method": method }));
             if let Some(id) = &id {
                 conn.writer.write(error_response(id, RPC_INTERNAL, "too many in-flight requests", Some(code::RESOURCE_EXHAUSTED)));
+            } else if method == "terminal.send" {
+                Self::reject_notification_input(&conn, &params, &fail(code::RESOURCE_EXHAUSTED, "Too many requests in flight on this connection; this input was not sent"));
             }
             return;
         }
@@ -520,6 +534,9 @@ impl Daemon {
         match outcome {
             Ok(result) => {
                 if result.get("ok") == Some(&Value::Bool(false)) {
+                    if is_notification && method == "terminal.send" {
+                        Self::reject_notification_input(&conn, &params, &result);
+                    }
                     let result_code = code_of(&result);
                     if [code::AUTH_FAILED, code::AUTH_SCOPE_DENIED, code::CONTROL_CONFLICT, code::PATH_NOT_ALLOWED].contains(&result_code) {
                         self.audit_denied(&conn.client_id, &method, &params, result_code);
@@ -532,6 +549,8 @@ impl Daemon {
             Err((rpc_code, error)) => {
                 if let Some(id) = &id {
                     conn.writer.write(error_response(id, rpc_code, &error, Some(failure_code(rpc_code, &error))));
+                } else if method == "terminal.send" {
+                    Self::reject_notification_input(&conn, &params, &fail(failure_code(rpc_code, &error), &error));
                 }
             }
         }
@@ -546,6 +565,9 @@ impl Daemon {
             return Ok(fail(code::WORKER_UNREACHABLE, "Connection closed"));
         }
         let Some(spec) = params::method_spec(method) else { return Err((RPC_METHOD_NOT_FOUND, format!("Method not found: {method}"))) };
+        if self.disposing.get() && spec.write && method != "daemon.shutdown" {
+            return Ok(fail(code::DAEMON_UNAVAILABLE, "The daemon is shutting down"));
+        }
         let raw_project = params.get("project_root").filter(|v| !v.is_null()).or_else(|| params.get("projectRoot"));
         let has_project = raw_project.and_then(Value::as_str).is_some_and(|p| !p.trim().is_empty());
         if spec.write && !has_project && conn.project_root.borrow().is_none() {
@@ -561,7 +583,7 @@ impl Daemon {
         // Scope checks below look up the project's git roots synchronously;
         // resolve them here, off the event loop, so a hanging git cannot stall
         // every other connection.
-        if method != "ping" {
+        if method != "ping" && method != "daemon.shutdown" {
             crate::scope::git_roots(&project).await;
         }
         let empty = Obj::new();
@@ -626,24 +648,13 @@ impl Daemon {
                 let id = text(p.get("id"));
                 let body = text(p.get("text"));
                 let submit = flag(p.get("submit"));
-                if !is_notification {
-                    self.send(&id, generation(), &body, submit, client, Some(project)).await
-                } else {
-                    // Keystrokes from a person attached to this terminal are never
-                    // refused by another client's write lease.
-                    let attached_here = conn.attached.borrow().as_ref().is_some_and(|(attached, _)| *attached == id);
-                    let sent = self.send_quiet(&id, generation(), &body, submit, client, Some(project), attached_here);
-                    if !is_ok(&sent) {
-                        let mut note = obj! { "id" => id, "code" => sent["code"].clone(), "message" => sent["message"].clone() };
-                        for key in ["holder", "until"] {
-                            if let Some(value) = sent.get(key) {
-                                note.insert(key.into(), value.clone());
-                            }
-                        }
-                        conn.writer.write(notification("terminal.input_rejected", note));
-                    }
-                    Value::Null
-                }
+                // Keystrokes (notifications) from a person attached to this
+                // terminal are never refused by another client's write lease;
+                // a request-style send is an API write and stays held to it.
+                // A notification's refusal reaches the client as
+                // terminal.input_rejected (see handle).
+                let attached_here = is_notification && conn.attached.borrow().as_ref().is_some_and(|(attached, _)| *attached == id);
+                self.send(&id, generation(), &body, submit, client, Some(project), attached_here).await
             }
             "terminal.stop" => self.stop(&text(p.get("id")), generation(), flag(p.get("force")), client, Some(project)).await?,
             "terminal.delete" => self.delete(&text(p.get("id")), Some(generation()), flag(p.get("keep_logs")), client, Some(project)).await?,
@@ -688,12 +699,15 @@ impl Daemon {
             "daemon.shutdown" => {
                 let kill_workers = flag(p.get("kill_workers"));
                 let requested = self.shutdown_requested.borrow().clone();
-                if let Some(request) = requested {
-                    tokio::task::spawn_local(async move {
-                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                        request(kill_workers);
-                    });
-                }
+                // Never acknowledge a shutdown nothing will carry out.
+                let Some(request) = requested else { return Ok(fail(code::DAEMON_UNAVAILABLE, "The daemon cannot shut down yet; retry in a moment")) };
+                // Refuse new writes and stop recovery from adopting more workers
+                // while the shutdown path takes over.
+                self.disposing.set(true);
+                tokio::task::spawn_local(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    request(kill_workers);
+                });
                 Value::Object(obj! { "ok" => true, "code" => code::OK, "message" => "Daemon shutting down" })
             }
             "audit.list" => {
@@ -795,7 +809,10 @@ impl Daemon {
         let workers = self.worker_health();
         let unreachable = workers.iter().filter(|w| w["ok"] != Value::Bool(true)).count();
         let lost = self.registry.list_all().iter().filter(|row| row.status == crate::state::LOST).count();
-        let ok = is_independent && listening && db_present && registry_writable && unreachable == 0 && lost == 0;
+        // The policy in force: the last valid config.json, or none at all when
+        // it never parsed (then terminal creation is refused).
+        let config = crate::config::load().ok();
+        let ok = crate::config::load_error().is_none() && is_independent && listening && db_present && registry_writable && unreachable == 0 && lost == 0;
         let now = crate::util::now_ms();
         Value::Object(obj! {
             "ok" => ok,
@@ -816,7 +833,7 @@ impl Daemon {
             "lost_terminals" => lost,
             "registry_writable" => registry_writable,
             "ipc_listening" => listening,
-            "config" => self.config().daemon_json()
+            "config" => config.map(|config| config.daemon_json())
         })
     }
 }

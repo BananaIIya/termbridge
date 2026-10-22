@@ -63,7 +63,10 @@ impl Daemon {
             Ok(usage) => usage,
             Err(error) => return crate::results::fail(code::WORKER_UNREACHABLE, &error),
         };
-        let config = self.config();
+        // The policy actually in force; None when config.json never parsed in
+        // this daemon, so doctor reports the start mode as unknown instead of
+        // the defaults.
+        let effective = crate::config::load().ok();
         let env: std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString> = std::env::vars_os().collect();
         let shell = match termbridge_common::shell::resolve_shell(&env) {
             Ok(launch) => json!({ "executable": launch.executable, "kind": launch.kind, "encoding": "utf-8" }),
@@ -108,7 +111,11 @@ impl Daemon {
                 loaded
             }
         };
-        let autostart = effective_autostart(config.daemon.autostart, &config.daemon.start_mode, loaded);
+        let autostart = match &effective {
+            Some(config) => effective_autostart(config.daemon.autostart, &config.daemon.start_mode, loaded),
+            None => "unknown",
+        };
+        let launch_agent_mode = effective.as_ref().is_some_and(|config| config.daemon.start_mode == "launch_agent");
         // Informational: a daemon that clients start on demand works without
         // the LaunchAgent, so its absence is not a failed check.
         findings.push(Finding {
@@ -117,7 +124,7 @@ impl Daemon {
             code: code::OK,
             message: match loaded {
                 Some(true) => format!("LaunchAgent {label} is loaded"),
-                Some(false) if autostart == "detached" && config.daemon.start_mode == "launch_agent" => {
+                Some(false) if autostart == "detached" && launch_agent_mode => {
                     format!("LaunchAgent {label} is not loaded; TermBridge clients start the daemon on demand instead (termbridge install registers the LaunchAgent)")
                 }
                 Some(false) => format!("LaunchAgent {label} is not loaded"),
@@ -241,7 +248,7 @@ impl Daemon {
             "config" => json!({ "path": crate::layout::config_path().display().to_string(), "valid": config_issue.is_none(), "error": config_issue, "warnings": clamps }),
             "daemon_impl" => "rust",
             "worker_impl" => "rust",
-            "daemon" => json!({ "pid": pid, "ppid": unsafe { libc::getppid() }, "alive": true, "independent": is_independent, "in_job": false, "ancestry": independent["ancestry"].clone(), "start_mode": config.daemon.start_mode }),
+            "daemon" => json!({ "pid": pid, "ppid": unsafe { libc::getppid() }, "alive": true, "independent": is_independent, "in_job": false, "ancestry": independent["ancestry"].clone(), "start_mode": effective.as_ref().map(|config| config.daemon.start_mode.clone()) }),
             "ipc" => json!({ "listening": listening, "pipe": pipe, "token_present": crate::layout::token_path().exists() }),
             "registry" => listed,
             "encoding" => json!({ "startup_protocol": "utf-8", "shell": shell }),

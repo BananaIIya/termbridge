@@ -280,8 +280,13 @@ for (const shell of ["/bin/zsh", "/bin/bash"]) test(`${shell}: orderly shutdown 
   const exit = records.find((entry) => entry.kind === "worker_exit" && entry.id === id);
   assert.ok(exit, "shutdown diagnostics must be persisted");
   assert.equal(exit.exit_code, 0);
-  assert.equal(exit.raw_exit_code, shell.endsWith("zsh") ? 1 : null);
-  assert.equal(exit.raw_exit_signal, shell.endsWith("bash") ? 1 : null);
+  // stop_pty sends both HUP and TERM, and which one ends the shell depends on
+  // its signal-handler timing. The public result above must stay exit 0.
+  assert.ok(
+    (exit.raw_exit_signal === null && [0, 1].includes(exit.raw_exit_code)) ||
+    (exit.raw_exit_code === null && [1, 15].includes(exit.raw_exit_signal)),
+    `orderly shutdown must keep an expected raw exit, never SIGKILL or an unknown result: ${JSON.stringify(exit)}`
+  );
 });
 
 test("a shell that exits while the daemon is disconnected recovers its final result", { timeout: 40000 }, async () => {

@@ -200,7 +200,10 @@ pub fn load() -> Result<Config, String> {
         return Ok(value);
     }
     let file = config_path();
-    let exists = file.exists();
+    // Only a path that is really absent selects the defaults. A dangling
+    // symlink, or one that cannot be checked, is a broken config that fails
+    // closed; `exists()` follows the link and would call it absent.
+    let exists = !matches!(fs::symlink_metadata(&file), Err(error) if error.kind() == std::io::ErrorKind::NotFound);
     let mut warnings = Vec::new();
     let mut value = if !exists {
         Config::default()

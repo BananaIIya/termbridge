@@ -818,6 +818,13 @@ pub fn known_exit_status(raw_code: Option<i64>, raw_sig: i32, reaped: Option<pty
 /// Flush, checkpoint and close the journal, then announce the exit. Every
 /// orderly exit announces; the daemon records LOST only when a worker dies
 /// without getting here (SIGKILL, or a critical task panicking in `supervise`).
+/// How long finalize drains the PTY into the journal before it writes the exit
+/// file, and how long a teardown that started finalize waits for it to finish.
+/// The wait must cover the drain plus the exit file and the exit notification,
+/// or a slow disk lets the process exit with output and exit.json unwritten.
+const FINALIZE_FLUSH_MS: u64 = 2500;
+const FINALIZE_WAIT_MS: u64 = FINALIZE_FLUSH_MS + 500;
+
 pub async fn finalize_exit(shared: Shared, raw_code: Option<i64>, raw_sig: i32) {
     let unknown = raw_code.is_none() && raw_sig == 0;
     let (mut raw_code, mut raw_sig) = {
@@ -840,7 +847,7 @@ pub async fn finalize_exit(shared: Shared, raw_code: Option<i64>, raw_sig: i32) 
         w.io.read_resume.notify_one();
     }
     arm_watchdog(10_000, "finalize");
-    flush_until_idle(&shared, 2500, true).await;
+    flush_until_idle(&shared, FINALIZE_FLUSH_MS, true).await;
     shared.borrow_mut().io.reader_hold = true;
     {
         let mut w = shared.borrow_mut();
@@ -957,7 +964,7 @@ pub async fn shutdown(shared: Shared, reply: impl FnOnce(&Shared)) {
         tokio::task::spawn_local(finalize_exit(shared.clone(), None, 0));
         tokio::task::yield_now().await;
     }
-    wait_for_finalize(&shared, 1500).await;
+    wait_for_finalize(&shared, FINALIZE_WAIT_MS).await;
     exit_process(0);
 }
 
@@ -1094,7 +1101,7 @@ async fn abandon_orphan(shared: Shared, reason: &'static str) {
         tokio::task::spawn_local(finalize_exit(shared.clone(), None, 0));
         tokio::task::yield_now().await;
     }
-    wait_for_finalize(&shared, 1500).await;
+    wait_for_finalize(&shared, FINALIZE_WAIT_MS).await;
     {
         let w = shared.borrow();
         diag::record(

@@ -26,6 +26,22 @@ import { readOrCreateToken } from "../auth/index.js";
 import { readPidFile } from "../fs-safe/index.js";
 import { loadConfig } from "../config/index.js";
 
+/** Bytes this client queues for a daemon that is not reading its socket. */
+const MAX_OUTBOUND_BYTES = 1024 * 1024;
+
+class OutboundFullError extends Error {
+  readonly code = ReasonCode.RESOURCE_EXHAUSTED;
+  constructor() {
+    super("The daemon is not reading this connection; the request was not sent");
+  }
+}
+
+function boundedFrame(socket: net.Socket, payload: JsonRpcRequest | JsonRpcNotification): Buffer {
+  const frame = encodeFrame(payload);
+  if (socket.writableLength + frame.length > MAX_OUTBOUND_BYTES) throw new OutboundFullError();
+  return frame;
+}
+
 export class DaemonClient {
   private readonly session: IpcSession;
 
@@ -265,17 +281,37 @@ export class IpcSession {
     }
   }
 
-  notify(method: string, params: Record<string, unknown> = {}): void {
-    if (!this.socket || this.socket.destroyed) return;
-    this.socket.write(
-      encodeFrame({
+  /**
+   * Fire-and-forget. Returns false when nothing was sent: disconnected, or
+   * the daemon has stopped reading and the outbound queue is full. Dropped
+   * terminal input is reported through onNotification as
+   * terminal.input_rejected, the same as a refusal from the daemon.
+   */
+  notify(method: string, params: Record<string, unknown> = {}): boolean {
+    try {
+      if (!this.socket || this.socket.destroyed) throw new Error("The daemon is disconnected; this input was not sent");
+      this.socket.write(boundedFrame(this.socket, {
         jsonrpc: "2.0",
         method,
         params,
         auth: this.token,
         client_id: this.clientId
-      })
-    );
+      }));
+      return true;
+    } catch (error) {
+      if (method === "terminal.send") {
+        this.onNotification?.({
+          jsonrpc: "2.0",
+          method: "terminal.input_rejected",
+          params: {
+            id: params.id,
+            code: error instanceof OutboundFullError ? error.code : ReasonCode.DAEMON_UNAVAILABLE,
+            message: error instanceof Error ? error.message : String(error)
+          }
+        });
+      }
+      return false;
+    }
   }
 
   async request<T extends object = Record<string, unknown>>(
@@ -316,7 +352,7 @@ export class IpcSession {
         };
         this.pending.set(id, entry);
         try {
-          const frame = encodeFrame(payload);
+          const frame = boundedFrame(socket, payload);
           deliveryAttempted = true;
           socket.write(frame);
         } catch (error) {
@@ -327,6 +363,10 @@ export class IpcSession {
       });
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
+      // Refused locally before any byte was written: definitely not sent.
+      if (error instanceof OutboundFullError) {
+        return failResult(ReasonCode.RESOURCE_EXHAUSTED, message) as ToolResult<T>;
+      }
       if (deliveryAttempted && ["terminal.send", "terminal.run", "tasks.start"].includes(method)) {
         return failResult(ReasonCode.INPUT_UNCONFIRMED,
           `${message}. The request may have executed; inspect its state before retrying.`,

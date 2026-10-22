@@ -179,7 +179,10 @@ async function scenario(): Promise<Step[]> {
 
     await call("stop.interrupt", "terminal.stop", { id, generation: 1, project_root });
     await call("stop.force", "terminal.stop", { id, generation: 1, force: true, project_root });
-    await call("wait.exit", "terminal.wait", { id, exit: true, timeout_ms: 5000, project_root });
+    // exit=true also returns on new output. Use a pattern the shell never
+    // prints so only the exit branch can answer, even when the shell's last
+    // output arrives after stop.force.
+    await call("wait.exit", "terminal.wait", { id, pattern: "PARITY_EXIT_ONLY_NEVER_PRINTED", exit: true, timeout_ms: 5000, project_root });
     await call("inspect.exited", "terminal.inspect", { id, project_root });
     await call("send.exited", "terminal.send", { id, generation: 1, text: "true", project_root });
     await call("create.respawn", "terminal.create", { name: "p1", project_root });

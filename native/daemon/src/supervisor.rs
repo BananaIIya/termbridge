@@ -14,7 +14,7 @@ use crate::procs::{self, matches_start};
 use crate::registry::{Col, TerminalRow};
 use crate::spawn::{self, check_protocol, PingReply, SpawnInput};
 use crate::state::{self, ExitDetails};
-use crate::worker_client::WorkerClient;
+use crate::worker_client::{WorkerClient, WorkerError};
 
 const HEARTBEAT_MS: u64 = 3000;
 const HEARTBEAT_CONCURRENCY: usize = 4;
@@ -43,6 +43,35 @@ thread_local! {
 fn readopt_delay_ms(failures: u32) -> u64 {
     let doublings = failures.saturating_sub(1).min(20);
     (HEARTBEAT_MS << doublings).min(READOPT_MAX_DELAY_MS)
+}
+
+/// Owns a terminal's entry in `reconnect_in_flight`. Dropping it (finished or
+/// cancelled, for example by a shutdown during startup recovery) removes the
+/// entry and releases every waiter, which would otherwise wait forever.
+struct FlightGuard<'a> {
+    daemon: &'a Daemon,
+    id: &'a str,
+    flight: Rc<Flight<bool>>,
+    result: bool,
+}
+
+impl<'a> FlightGuard<'a> {
+    fn register(daemon: &'a Daemon, id: &'a str) -> Self {
+        let flight = Flight::new();
+        daemon.reconnect_in_flight.borrow_mut().insert(id.to_string(), flight.clone());
+        FlightGuard { daemon, id, flight, result: false }
+    }
+}
+
+impl Drop for FlightGuard<'_> {
+    fn drop(&mut self) {
+        let mut flights = self.daemon.reconnect_in_flight.borrow_mut();
+        if flights.get(self.id).is_some_and(|f| Rc::ptr_eq(f, &self.flight)) {
+            flights.remove(self.id);
+        }
+        drop(flights);
+        self.flight.finish(self.result);
+    }
 }
 
 pub enum StartOutcome {
@@ -115,6 +144,9 @@ impl Daemon {
         self.sweep_orphans().await;
         let mut recovered = 0;
         for row in self.registry.list_active() {
+            if self.disposing.get() {
+                break;
+            }
             if self.reconnect(&row).await {
                 recovered += 1;
                 continue;
@@ -259,22 +291,16 @@ impl Daemon {
     }
 
     pub async fn reconnect(self: &Rc<Self>, row: &TerminalRow) -> bool {
-        if !self.is_current(row) {
+        if self.disposing.get() || !self.is_current(row) {
             return false;
         }
         let existing = self.reconnect_in_flight.borrow().get(&row.id).cloned();
         if let Some(flight) = existing {
             return flight.wait().await;
         }
-        let flight = Flight::new();
-        self.reconnect_in_flight.borrow_mut().insert(row.id.clone(), flight.clone());
-        let result = self.reconnect_worker(row).await;
-        let current = self.reconnect_in_flight.borrow().get(&row.id).is_some_and(|f| Rc::ptr_eq(f, &flight));
-        if current {
-            self.reconnect_in_flight.borrow_mut().remove(&row.id);
-        }
-        flight.finish(result);
-        result
+        let mut guard = FlightGuard::register(self, &row.id);
+        guard.result = self.reconnect_worker(row).await;
+        guard.result
     }
 
     /// Only background readopt counts failures: a client polling inspect or
@@ -353,14 +379,9 @@ impl Daemon {
     /// mid-handshake and fail the create. Registered before the first await,
     /// so it is in place the moment the row becomes visible.
     pub async fn adopt_started(self: &Rc<Self>, id: &str, generation: u64, meta: &WorkerMeta) -> Result<(), String> {
-        let flight = Flight::new();
-        self.reconnect_in_flight.borrow_mut().insert(id.to_string(), flight.clone());
+        let mut guard = FlightGuard::register(self, id);
         let result = self.adopt(id.to_string(), generation, meta).await;
-        let current = self.reconnect_in_flight.borrow().get(id).is_some_and(|f| Rc::ptr_eq(f, &flight));
-        if current {
-            self.reconnect_in_flight.borrow_mut().remove(id);
-        }
-        flight.finish(result.is_ok());
+        guard.result = result.is_ok();
         result
     }
 
@@ -405,6 +426,11 @@ impl Daemon {
         let identity: PingReply = client.call("ping", json!({}), 2500).await?;
         check_identity(&identity, generation, meta.pid)?;
         let protocol = check_protocol(&identity)?;
+        // Shutdown began during the handshake: publishing now would hand the
+        // shutdown path a worker it already decided to keep or kill.
+        if self.disposing.get() {
+            return Err("Daemon is shutting down".into());
+        }
         // The worker just answered on its own socket with this pid, so the
         // live process is the worker: when its metadata has no start time,
         // take it from the process, or later kills could never confirm it.
@@ -594,8 +620,10 @@ impl Daemon {
         // killed nor waited for (waiting would only end in "could not confirm
         // process exit" and leave the terminal undeletable).
         let still_owned = |candidate: Option<i64>, identity: Option<i64>| -> bool { candidate.is_some_and(|pid| procs::matches_start_strict(pid, identity)) };
+        // The worker replies, stops its shell (up to 1.5 s) and then finalizes
+        // (up to 3 s on a slow disk); killing it sooner loses that output.
         if let (Some(_), Some(pid)) = (&live, pid) {
-            let deadline = std::time::Instant::now() + Duration::from_millis(3500);
+            let deadline = std::time::Instant::now() + Duration::from_millis(5000);
             while procs::exists(pid) && std::time::Instant::now() < deadline {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
@@ -640,11 +668,11 @@ impl Daemon {
         let current = self.live(id).is_some_and(|l| Rc::ptr_eq(&l, &live));
         match result {
             Ok(_) if current => {
-                if self.listener_count(id) > 0 {
-                    live.body_subscribed.set(true);
-                } else {
-                    live.body_subscribed.set(false);
-                    live.client.notify("unsubscribe", json!({}));
+                // Subscribed either way; an unsubscribe that cannot be queued
+                // now is retried by the next heartbeat.
+                live.body_subscribed.set(true);
+                if self.listener_count(id) == 0 {
+                    self.maybe_unsubscribe_body(id);
                 }
             }
             Err(_) if current => live.body_subscribed.set(false),
@@ -657,8 +685,9 @@ impl Daemon {
         if !live.body_subscribed.get() || self.listener_count(id) > 0 {
             return;
         }
-        live.body_subscribed.set(false);
-        live.client.notify("unsubscribe", json!({}));
+        if live.client.notify("unsubscribe", json!({})).is_ok() {
+            live.body_subscribed.set(false);
+        }
     }
 
     /// Drop the connection (not the worker).
@@ -730,24 +759,56 @@ impl Daemon {
 
     async fn beat_one(self: &Rc<Self>, live: Rc<LiveWorker>) {
         if !matches_start(live.worker_pid, live.worker_started_at) {
-            self.handle_worker_gone(&live.id, true).await;
+            self.handle_beat_failure(&live, true);
             return;
         }
-        match live.client.request("ping", json!({}), 1500).await {
+        match live.client.request_detailed("ping", json!({}), 1500).await {
             Ok(_) => live.heartbeat_misses.set(0),
+            // The daemon's own queue to the worker is full: no ping was sent,
+            // so this says nothing about the worker. Try again next beat.
+            Err(WorkerError::QueueFull) => return,
             Err(_) => {
                 let misses = live.heartbeat_misses.get() + 1;
                 live.heartbeat_misses.set(misses);
                 if misses >= HEARTBEAT_MISS_LIMIT {
-                    self.handle_connection_lost(&live.id, Some(&live.client)).await;
+                    self.handle_beat_failure(&live, false);
                 }
                 return;
             }
         }
         self.push_worker_config(&live.id).await;
+        // Retry a subscription change that could not be queued under load.
+        if self.listener_count(&live.id) > 0 {
+            self.ensure_body_subscribed(&live.id).await;
+        } else {
+            self.maybe_unsubscribe_body(&live.id);
+        }
+    }
+
+    /// Handle a dead or unresponsive worker off the heartbeat. The handler
+    /// takes the terminal's lock, and a stop --force or delete can hold that
+    /// for seconds; awaiting it here would hold up every other worker's
+    /// heartbeat and the readopt pass behind it.
+    fn handle_beat_failure(self: &Rc<Self>, live: &Rc<LiveWorker>, gone: bool) {
+        if !self.beat_failures_in_flight.borrow_mut().insert(live.id.clone()) {
+            return;
+        }
+        let daemon = self.clone();
+        let live = live.clone();
+        tokio::task::spawn_local(async move {
+            if gone {
+                daemon.handle_worker_gone(&live.id, true).await;
+            } else {
+                daemon.handle_connection_lost(&live.id, Some(&live.client)).await;
+            }
+            daemon.beat_failures_in_flight.borrow_mut().remove(&live.id);
+        });
     }
 
     pub async fn push_worker_config(self: &Rc<Self>, id: &str) {
+        if self.disposing.get() {
+            return;
+        }
         let Some(live) = self.live(id) else { return };
         if !live.capabilities.iter().any(|c| c == "config.update") {
             return;
@@ -1431,5 +1492,38 @@ mod tests {
         let message = "connect /tmp/worker.sock: Connection refused (os error 61)";
         assert_eq!(classify_error(message), json!({ "name": "Error", "code": "error", "message": message }));
         assert_eq!(classify_error("worker RPC timeout")["code"], "timeout");
+    }
+
+
+    /// A shutdown that cancels startup recovery mid-handshake must release
+    /// the flight's waiters and close the socket the abandoned client opened.
+    #[test]
+    fn cancelling_recovery_releases_waiters_and_the_unpublished_socket() {
+        use tokio::io::AsyncReadExt;
+        use tokio::net::UnixListener;
+        let (daemon, registry, id) = stuck_terminal(None);
+        block_on(async {
+            let row = registry.get(&id).unwrap();
+            let meta = disk::read_worker_meta(&id).unwrap();
+            let listener = UnixListener::bind(&meta.pipe).unwrap();
+            let attempting = daemon.clone();
+            let task = tokio::task::spawn_local(async move { attempting.reconnect(&row).await });
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            assert!(stream.read(&mut buf).await.unwrap() > 0, "recovery must reach the handshake");
+            let flight = daemon.reconnect_in_flight.borrow().get(&id).unwrap().clone();
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+            let waited = tokio::time::timeout(Duration::from_secs(2), flight.wait()).await;
+            assert!(waited.is_ok(), "waiters on a cancelled reconnect flight must be released");
+            assert!(!waited.unwrap());
+            assert!(daemon.reconnect_in_flight.borrow().is_empty(), "the cancelled flight must be removed from reconnect_in_flight");
+            assert!(!daemon.has_live(&id));
+            let closed = tokio::time::timeout(Duration::from_secs(1), stream.read(&mut buf)).await;
+            assert!(closed.is_ok(), "the handshake socket must be closed when the reconnect is cancelled");
+            assert_eq!(closed.unwrap().unwrap(), 0);
+            let _ = std::fs::remove_file(&meta.pipe);
+        });
+        registry.close();
     }
 }

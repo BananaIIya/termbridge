@@ -189,6 +189,9 @@ pub struct Daemon {
     /// Worker processes spawned but not yet handshaken: id -> (pid, start time).
     pub spawned: RefCell<HashMap<String, (i64, Option<i64>)>>,
     pub subscribe_in_flight: RefCell<HashSet<String>>,
+    /// Terminals whose heartbeat failure is being handled off the beat, so a
+    /// slow handler (waiting behind a stop or delete) is not started twice.
+    pub beat_failures_in_flight: RefCell<HashSet<String>>,
     pub beating: Cell<bool>,
     pub disposing: Cell<bool>,
     // sessions
@@ -238,6 +241,7 @@ impl Daemon {
             spawning: RefCell::new(HashSet::new()),
             spawned: RefCell::new(HashMap::new()),
             subscribe_in_flight: RefCell::new(HashSet::new()),
+            beat_failures_in_flight: RefCell::new(HashSet::new()),
             beating: Cell::new(false),
             disposing: Cell::new(false),
             attach_listeners: RefCell::new(HashMap::new()),

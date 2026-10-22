@@ -142,7 +142,14 @@ export async function runAttach(options: AttachOptions): Promise<number> {
 
   session.onNotification = (note) => {
     if (note.method === "terminal.input_rejected") {
-      enqueue(() => controlLost(String(note.params?.message ?? "Input rejected")));
+      const message = String(note.params?.message ?? "Input rejected");
+      // A full queue is momentary: say the keys were not sent and stay
+      // attached. Any other refusal (a lease, an exited shell) ends control.
+      if (note.params?.code === "RESOURCE_EXHAUSTED") {
+        enqueue(() => { process.stderr.write(`\r\n[input not sent: ${message}]\r\n`); });
+      } else {
+        enqueue(() => controlLost(message));
+      }
       return;
     }
     if (note.method === "terminal.gap") {

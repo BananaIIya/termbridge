@@ -161,6 +161,7 @@ pub struct WaitInput {
 fn stop_failure(error: &WorkerError) -> Value {
     match error {
         WorkerError::Refused { message, code: reason } => fail(&code::or(reason.as_deref(), code::WORKER_UNREACHABLE), message),
+        WorkerError::QueueFull => fail(code::RESOURCE_EXHAUSTED, "The worker's request queue is full; Ctrl+C was not sent. Retry stop, or pass force=true."),
         WorkerError::Transport(message) => fail_full(
             code::WORKER_UNREACHABLE,
             &format!("The worker did not answer ({message}); the stop could not be confirmed. Inspect the terminal, then retry stop."),
@@ -181,6 +182,7 @@ fn run_failure_code(error: &WorkerError) -> String {
         WorkerError::Refused { message, .. } if message.contains("handler panicked") => code::INPUT_UNCONFIRMED.to_string(),
         WorkerError::Refused { code: reason, .. } => code::or(reason.as_deref(), code::WORKER_UNREACHABLE),
         WorkerError::Transport(_) => code::INPUT_UNCONFIRMED.to_string(),
+        WorkerError::QueueFull => code::RESOURCE_EXHAUSTED.to_string(),
     }
 }
 
@@ -495,7 +497,7 @@ impl Daemon {
         let mut used_worker = false;
         let mut worker_cache: Option<Value> = None;
         if let Some(live) = &live {
-            match live.client.call::<InspectReply>("inspect", json!({ "scrollback_lines": INSPECT_SCROLLBACK_LINES, "include_recent_ansi": false }), 4000).await {
+            match live.client.call_detailed::<InspectReply>("inspect", json!({ "scrollback_lines": INSPECT_SCROLLBACK_LINES, "include_recent_ansi": false }), 4000).await {
                 Ok(remote) => {
                     screen = Some(remote.screen);
                     recent = remote.recent_output.unwrap_or_default();
@@ -520,6 +522,9 @@ impl Daemon {
                     used_worker = true;
                     worker_cache = remote.cache;
                 }
+                // Our own queue is full: answer from the checkpoint and keep the
+                // connection, which is busy, not lost.
+                Err(WorkerError::QueueFull) => {}
                 Err(_) => {
                     let daemon = self.clone();
                     let lost_id = row.id.clone();
@@ -750,11 +755,17 @@ impl Daemon {
         self.recent_sends.borrow().get(id)?.iter().rev().find(|sent| sent.generation == generation && sent.seq >= from_seq && matches(&sent.text)).map(|sent| sent.text.clone())
     }
 
-    pub async fn send(self: &Rc<Self>, id: &str, generation: u64, text: &str, submit: bool, client_id: Option<&str>, project_root: Option<&str>) -> Value {
+    /// Input for a terminal, always as an acknowledged worker request, also
+    /// when the client sent it as a notification (attach keystrokes): the
+    /// worker's refusal (a full PTY queue, an exited shell) then reaches the
+    /// client instead of the input vanishing. `attached_here`: the sender is
+    /// attached to this terminal, and a person at the keyboard is never locked
+    /// out by another client's write lease.
+    pub async fn send(self: &Rc<Self>, id: &str, generation: u64, text: &str, submit: bool, client_id: Option<&str>, project_root: Option<&str>, attached_here: bool) -> Value {
         if let Some(denied) = self.reject_if_out_of_scope(id, project_root) {
             return denied;
         }
-        let gate = self.assert_write(id, generation, client_id, false);
+        let gate = self.assert_write(id, generation, client_id, attached_here);
         if !is_ok(&gate) {
             return gate;
         }
@@ -762,7 +773,11 @@ impl Daemon {
             return fail(code::INVALID_ARGUMENT, &invalid);
         }
         let Some(live) = self.live(id) else { return fail(code::WORKER_UNREACHABLE, "worker is not attached") };
-        let message = match live.client.call::<SendReply>("send", json!({ "text": text, "submit": submit }), 20_000).await {
+        let message = match live.client.call_detailed::<SendReply>("send", json!({ "text": text, "submit": submit }), 20_000).await {
+            Err(WorkerError::QueueFull) => return fail(code::RESOURCE_EXHAUSTED, "The worker is not reading input fast enough; this input was not sent. Inspect the terminal, then retry."),
+            // A refusal is definite: nothing was typed. A handler that
+            // panicked partway may have typed some of it.
+            Err(WorkerError::Refused { message, code: reason }) if !message.contains("handler panicked") => return fail(&code::or(reason.as_deref(), code::WORKER_UNREACHABLE), &message),
             Err(_) => {
                 let daemon = self.clone();
                 let lost_id = id.to_string();
@@ -786,24 +801,6 @@ impl Daemon {
         ok_with(extra, message.message.as_deref().filter(|text| !text.is_empty()).unwrap_or("Input accepted"))
     }
 
-    pub fn send_quiet(self: &Rc<Self>, id: &str, generation: u64, text: &str, submit: bool, client_id: Option<&str>, project_root: Option<&str>, attached_here: bool) -> Value {
-        if let Some(denied) = self.deny_if_known_id_out_of_scope(id, project_root) {
-            return denied;
-        }
-        let gate = self.assert_write(id, generation, client_id, attached_here);
-        if !is_ok(&gate) {
-            return gate;
-        }
-        if let Some(invalid) = invalid_input_text(text, submit) {
-            return fail(code::INVALID_ARGUMENT, &invalid);
-        }
-        if let Some(live) = self.live(id) {
-            live.client.notify("send", json!({ "text": text, "submit": submit }));
-        }
-        self.audit(client_id, Some(id), "send", Some(digest(text)), Some(code::OK));
-        ok_with(Obj::new(), "Input forwarded")
-    }
-
     /// `attach_key`: the resizing connection is attached to this terminal
     /// (its listener key). Its size is undone when it detaches, see
     /// `release_attach_size`.
@@ -818,8 +815,10 @@ impl Daemon {
         let Some(live) = self.live(id) else { return fail(code::WORKER_UNREACHABLE, "worker is not attached") };
         let cols = if cols.is_nan() { f64::NAN } else { cols.floor().clamp(20.0, 400.0) };
         let rows = if rows.is_nan() { f64::NAN } else { rows.floor().clamp(5.0, 120.0) };
-        if let Err(error) = live.client.request("resize", json!({ "cols": crate::util::json_number(cols), "rows": crate::util::json_number(rows) }), 20_000).await {
-            return fail(code::WORKER_UNREACHABLE, &error);
+        match live.client.request_detailed("resize", json!({ "cols": crate::util::json_number(cols), "rows": crate::util::json_number(rows) }), 20_000).await {
+            Err(WorkerError::QueueFull) => return fail(code::RESOURCE_EXHAUSTED, WorkerError::QueueFull.message()),
+            Err(error) => return fail(code::WORKER_UNREACHABLE, error.message()),
+            Ok(_) => {}
         }
         let (cols, rows) = (cols as i64, rows as i64);
         self.note_resize(id, live.generation, attach_key, (cols.max(0) as u64, rows.max(0) as u64));
@@ -853,7 +852,7 @@ impl Daemon {
         self.states.mark_attached(id);
         self.audit(client_id, Some(id), "attach", None, Some(code::OK));
         self.ensure_body_subscribed(id).await;
-        let remote = live.client.call::<InspectReply>("inspect", json!({ "wait_for_screen": true, "scrollback_lines": 0, "include_recent_ansi": false }), 20_000).await;
+        let remote = live.client.call_detailed::<InspectReply>("inspect", json!({ "wait_for_screen": true, "scrollback_lines": 0, "include_recent_ansi": false }), 20_000).await;
         match remote {
             Ok(remote) => {
                 if aborted() {
@@ -870,12 +869,16 @@ impl Daemon {
                 let result = ok_with(obj! { "cursor" => encode_cursor(&row.id, row.generation, next, 0), "screen" => cap_screen(remote.screen, 0), "attach_count" => self.attach_count(id) }, "Attached");
                 (result, Some(key))
             }
+            Err(WorkerError::QueueFull) => {
+                self.detach(id, key, client_id);
+                (fail(code::RESOURCE_EXHAUSTED, "The worker is busy and its request queue is full; attach did not complete. Retry in a moment."), None)
+            }
             Err(error) => {
                 self.detach(id, key, client_id);
                 if !aborted() {
                     self.handle_connection_lost(id, Some(&live.client)).await;
                 }
-                (fail(code::WORKER_UNREACHABLE, &error), None)
+                (fail(code::WORKER_UNREACHABLE, error.message()), None)
             }
         }
     }
@@ -1541,8 +1544,10 @@ impl Daemon {
         }
         if let Some(keep_awake) = keep_awake {
             let live = self.live(&row.id)?;
-            if live.client.request("set_keep_awake", json!({ "keep_awake": keep_awake }), 20_000).await.is_err() {
-                self.handle_connection_lost(&row.id, Some(&live.client)).await;
+            match live.client.request_detailed("set_keep_awake", json!({ "keep_awake": keep_awake }), 20_000).await {
+                Err(WorkerError::QueueFull) => return Some(fail(code::RESOURCE_EXHAUSTED, "The worker's request queue is full; keep_awake was not changed. Retry in a moment.")),
+                Err(_) => self.handle_connection_lost(&row.id, Some(&live.client)).await,
+                Ok(_) => {}
             }
         }
         if !self.has_live(&row.id) {
@@ -1919,6 +1924,8 @@ mod tests {
         assert_eq!(run_failure_code(&refused("worker handler panicked", Some("INVALID_ARGUMENT"))), code::INPUT_UNCONFIRMED);
         assert_eq!(run_failure_code(&WorkerError::Transport("worker RPC timeout".into())), code::INPUT_UNCONFIRMED);
         assert_eq!(run_failure_code(&WorkerError::Transport("worker closed".into())), code::INPUT_UNCONFIRMED);
+        assert_eq!(run_failure_code(&WorkerError::QueueFull), code::RESOURCE_EXHAUSTED, "a request never queued typed nothing");
+        assert_eq!(stop_failure(&WorkerError::QueueFull)["code"], code::RESOURCE_EXHAUSTED);
 
         let full = stop_failure(&refused("Stop was not delivered: input queue full", Some("RESOURCE_EXHAUSTED")));
         assert_eq!(full["code"], code::RESOURCE_EXHAUSTED);

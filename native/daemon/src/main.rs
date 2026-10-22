@@ -300,35 +300,10 @@ async fn run() -> Result<(), String> {
             }
         }
     };
-    daemon.serve(listener, &pipe);
-    write_pid_file(own_pid, procs::start_time(own_pid as i64).unwrap_or(util::now_ms() as i64), &pipe);
-
-    let recovered = daemon.recover().await;
-    if recovered > 0 {
-        log(&format!("reconnected {recovered} worker(s)"));
-    }
-    let sweep = |daemon: Rc<Daemon>| async move {
-        let result = daemon.sweep_logs().await;
-        if result.deleted_dirs > 0 || result.deleted_segments > 0 {
-            log(&format!("retention removed dirs={} segments={}", result.deleted_dirs, result.deleted_segments));
-        }
-    };
-    sweep(daemon.clone()).await;
-    let sweeper = {
-        let daemon = daemon.clone();
-        tokio::task::spawn_local(async move {
-            let mut interval = tokio::time::interval(Duration::from_millis(RETENTION_SWEEP_MS));
-            interval.tick().await;
-            loop {
-                interval.tick().await;
-                sweep(daemon.clone()).await;
-            }
-        })
-    };
-    log(&format!("termbridged {} listening on {} pid={own_pid} ppid={} impl=rust build={BUILD_ID}", termbridge_common::contract::PRODUCT_VERSION, pipe.display(), unsafe { libc::getppid() }));
-    diag::record("daemon_start", json!({ "pid": own_pid, "version": termbridge_common::contract::PRODUCT_VERSION, "launchd": launchd(), "daemon_impl": "rust" }));
-    print_json(json!({ "ok": true, "pid": own_pid, "pipe": pipe.display().to_string() }));
-
+    // Every way to stop the daemon has a consumer before the first client is
+    // served: startup recovery can take seconds per slow worker, and a
+    // `daemon stop` or SIGTERM in that window must neither be acknowledged
+    // and dropped nor kill the process without the shutdown below.
     let (request_tx, mut request_rx) = tokio::sync::mpsc::unbounded_channel::<(String, bool)>();
     {
         let tx = request_tx.clone();
@@ -339,14 +314,59 @@ async fn run() -> Result<(), String> {
     let root_watch = tokio::task::spawn_local(watch_state_root(request_tx.clone()));
     let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).map_err(|e| e.to_string())?;
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).map_err(|e| e.to_string())?;
+    let shutdown = async {
+        tokio::select! {
+            _ = sigint.recv() => ("SIGINT".to_string(), false),
+            _ = sigterm.recv() => ("SIGTERM".to_string(), false),
+            request = request_rx.recv() => request.unwrap_or(("rpc".into(), false)),
+        }
+    };
+    tokio::pin!(shutdown);
+    let sweep = |daemon: Rc<Daemon>| async move {
+        let result = daemon.sweep_logs().await;
+        if result.deleted_dirs > 0 || result.deleted_segments > 0 {
+            log(&format!("retention removed dirs={} segments={}", result.deleted_dirs, result.deleted_segments));
+        }
+    };
+
+    daemon.serve(listener, &pipe);
+    write_pid_file(own_pid, procs::start_time(own_pid as i64).unwrap_or(util::now_ms() as i64), &pipe);
+
+    // A shutdown during recovery cancels it. Cancelling is safe: an abandoned
+    // handshake closes its socket and releases anyone waiting on it, and the
+    // shutdown below applies keep/kill to workers not yet adopted as well.
+    let mut sweeper = None;
     let (reason, kill_workers) = tokio::select! {
-        _ = sigint.recv() => ("SIGINT".to_string(), false),
-        _ = sigterm.recv() => ("SIGTERM".to_string(), false),
-        request = request_rx.recv() => request.unwrap_or(("rpc".into(), false)),
+        reason = &mut shutdown => reason,
+        () = async {
+            let recovered = daemon.recover().await;
+            if recovered > 0 {
+                log(&format!("reconnected {recovered} worker(s)"));
+            }
+            sweep(daemon.clone()).await;
+        } => {
+            sweeper = Some({
+                let daemon = daemon.clone();
+                tokio::task::spawn_local(async move {
+                    let mut interval = tokio::time::interval(Duration::from_millis(RETENTION_SWEEP_MS));
+                    interval.tick().await;
+                    loop {
+                        interval.tick().await;
+                        sweep(daemon.clone()).await;
+                    }
+                })
+            });
+            log(&format!("termbridged {} listening on {} pid={own_pid} ppid={} impl=rust build={BUILD_ID}", termbridge_common::contract::PRODUCT_VERSION, pipe.display(), unsafe { libc::getppid() }));
+            diag::record("daemon_start", json!({ "pid": own_pid, "version": termbridge_common::contract::PRODUCT_VERSION, "launchd": launchd(), "daemon_impl": "rust" }));
+            print_json(json!({ "ok": true, "pid": own_pid, "pipe": pipe.display().to_string() }));
+            shutdown.await
+        }
     };
     log(&format!("shutdown {reason}{}", if kill_workers { " kill_workers" } else { "" }));
     diag::record("daemon_stop", json!({ "reason": reason, "kill_workers": kill_workers }));
-    sweeper.abort();
+    if let Some(sweeper) = sweeper {
+        sweeper.abort();
+    }
     root_watch.abort();
     daemon.disposing.set(true);
     daemon.flush_seq_updates();
