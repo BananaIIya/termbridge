@@ -88,9 +88,11 @@ that one until the file is fixed. A daemon that has not fails closed instead of
 falling back to the defaults, which would drop your `allowed_roots`,
 `allowed_shells` and retention settings: creating terminals, claims and task
 groups fail with `CONFIG_INVALID`, and log cleanup is skipped, while reading,
-stopping and deleting keep working. The CLI and MCP server first connect to
-an existing daemon without parsing the file. If no daemon is reachable, they
-read the file before startup and fail with that error until it is fixed.
+stopping and deleting keep working. Only a `config.json` that does not exist
+selects the defaults; a symlink whose target is missing counts as invalid. The
+CLI and MCP server first connect to an existing daemon without parsing the
+file. If no daemon is reachable, they read the file before startup and fail
+with that error until it is fixed.
 
 ## Environment variables
 

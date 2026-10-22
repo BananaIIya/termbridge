@@ -15,7 +15,8 @@
 | `WORKER_UNREACHABLE` | 看状态目录 `state/workers/ID.log`；确认 shell 可启动、`termbridge-worker` 与 daemon 在同一目录。daemon 重启后会尝试接回仍存活的 Worker。 |
 | Worker 被 SIGTERM 后变成 EXITED 而不是 LOST | 这是当前行为：SIGTERM 会刷盘、写 `exit.json`、按 shutdown 退出。要模拟崩溃请用 SIGKILL；`termbridge stop --force` 才是产品内的强制停止。 |
 | `TERMINAL_LIMIT` | 已达到 `terminal.max_total`（默认 24）。先 `stop --force` / `delete` 再 create。`daemon stop` 不杀 worker，重启仍占名额。 |
-| `RESOURCE_EXHAUSTED` | 单条 IPC 连接超过 32 个 in-flight，或 OS 返回 EMFILE/ENOSPC/ENOMEM。失败不排队；检查 `ulimit -n`、磁盘和 `daemon.log`。 |
+| `RESOURCE_EXHAUSTED` | 接收方没有在读，请求在发出前就被拒绝：shell 不读输入（PTY 输入队列 1 MiB）、worker 不读 daemon 的请求（1 MiB 或 1024 条）、daemon 不读客户端（1 MiB），或单条 IPC 连接超过 32 个 in-flight；OS 返回 EMFILE/ENOSPC/ENOMEM 时也是这个码。不会替你排队或重试：先 inspect，等程序读输入后再发。`attach` 会打印 `[input not sent: ...]` 并保持连接。另请检查 `ulimit -n`、磁盘和 `daemon.log`。 |
+| 受管终端里 `claude`、`codex` 等命令 `command not found` | 受管 shell 以较短的 `PATH` 启动（系统目录加 Homebrew），不继承启动 daemon 的那个 shell 的环境。装在 `~/.local/bin`、`~/.npm-global/bin` 或版本管理器里的工具，需要你的 `~/.zprofile` / `~/.zshrc`（bash 为 `~/.bash_profile`）把它们加进 PATH，和新开一个终端窗口时一样。 |
 | `DAEMON_INTERNAL_ERROR`，或消息与参数无关的 `INVALID_ARGUMENT` | daemon 处理请求时内部出错，不是参数问题，不要改参数重试。`daemon.log` 中有 `ipc METHOD failed (rpc CODE): ...`，`termbridge diagnostics log --kind ipc_request` 中该请求的 code 为 `DAEMON_INTERNAL_ERROR`。 |
 | `AUTH_FAILED`（"Sandboxed processes can't drive TermBridge"） | 命令运行在沙箱里（Codex 的命令沙箱、Claude Code 的 Bash 沙箱）。daemon 和 worker 拒绝沙箱进程，即使 token 正确。改用 MCP 工具，或在普通终端里运行 CLI。其他 `AUTH_FAILED` 通常是两个 `TERMBRIDGE_HOME` 的 token 不一致。 |
 | "The daemon can't run inside a sandbox" | CLI 在沙箱里尝试启动 daemon；daemon 发现自己在沙箱中会以状态 77 退出。在普通终端运行一次 `termbridge daemon start`，或交给 LaunchAgent / MCP server 启动。 |

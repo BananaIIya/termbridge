@@ -45,6 +45,8 @@ First public release. macOS only, zsh and bash only.
 - The Codex binary for the thread tools is looked up only in absolute `PATH`
   entries.
 - Deleting a terminal never follows symlinks out of the state directory.
+- A `config.json` symlink whose target is missing fails closed like any other
+  invalid config instead of selecting the defaults.
 
 ### Reliability
 
@@ -59,6 +61,18 @@ First public release. macOS only, zsh and bash only.
   cut off after 1 MiB of unread replies.
 - On an orderly shutdown, the shell's hangup exit is recorded as exit 0 (the
   raw status stays in `raw_exit_code` / `raw_exit_signal`).
+- `daemon stop`, SIGTERM and SIGINT work while a freshly started daemon is
+  still reconnecting to workers, and keep or end the workers as asked.
+- Input for a terminal whose program has stopped reading is bounded at every
+  hop: 1 MiB in the client, 1 MiB or 1024 messages per worker in the daemon,
+  1 MiB in the worker. Input that does not fit returns `RESOURCE_EXHAUSTED`
+  and was not sent; only `INPUT_UNCONFIRMED` means it may have been typed.
+  `attach` reports refused keystrokes instead of dropping them silently.
+- A worker stopped on a slow disk still writes its last output and exit file.
+- One terminal held up by a forced stop no longer delays the heartbeat of the
+  others.
+- `inspect`'s screen leaves out the lines the worker types into the shell to
+  load its integration and start tracked runs.
 - `diagnostics.jsonl` records failed and slow requests, rejected connections
   and worker spawns, rotates at 4 MiB and keeps three older files;
   `termbridge diagnostics verbose on` records every request.

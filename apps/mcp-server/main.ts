@@ -124,7 +124,7 @@ function createServer(): McpServer {
     "terminal_read",
     {
       title: "Read TermBridge output",
-      description: "Read output forward from a cursor: next_cursor or history_cursor from terminal_inspect, the cursor from terminal_send, or next_cursor from a previous read or wait. history_cursor starts at the oldest retained output.",
+      description: "Read output forward from a cursor: next_cursor or history_cursor from terminal_inspect, the cursor from terminal_send, or next_cursor from a previous read or wait. history_cursor starts at the oldest retained output. For a full-screen TUI (an agent CLI, vim, less) use format \"screen\": plain output runs its redraws together.",
       inputSchema: z.object({
         cursor: z.string().describe("Cursor from inspect/read, tb1:<id>:<generation>:<seq>"),
         project_root: projectRoot,
