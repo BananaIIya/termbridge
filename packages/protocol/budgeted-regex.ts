@@ -82,7 +82,7 @@ function schedule(): void {
       }
       schedule();
     });
-    worker.on("error", (error) => failWorker(worker, error));
+    worker.on("error", (error: unknown) => failWorker(worker, error instanceof Error ? error : new Error(String(error))));
     worker.on("exit", () => { if (runner === worker) failWorker(worker, new Error("Regex worker exited")); });
   }
   runner.ref();

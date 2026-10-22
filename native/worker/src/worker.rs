@@ -1182,7 +1182,9 @@ mod tests {
         assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
         unsafe { libc::close(fds[0]) };
         unsafe { libc::fcntl(fds[1], libc::F_SETFL, libc::O_NONBLOCK) };
-        Rc::new(AsyncFd::with_interest(unsafe { OwnedFd::from_raw_fd(fds[1]) }, tokio::io::Interest::WRITABLE).unwrap())
+        // SAFETY: the OwnedFd owns the pipe's write end and keeps it open
+        // until the AsyncFd drops it.
+        Rc::new(unsafe { AsyncFd::register_with_interest(OwnedFd::from_raw_fd(fds[1]), tokio::io::Interest::WRITABLE) }.unwrap())
     }
 
     /// A soft stop whose Ctrl+C cannot be delivered reports why, instead of

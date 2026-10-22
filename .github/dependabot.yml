@@ -17,6 +17,11 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 3
+    # @types/node tracks the oldest Node release in package.json "engines";
+    # newer majors would typecheck APIs that Node does not have.
+    ignore:
+      - dependency-name: "@types/node"
+        update-types: ["version-update:semver-major"]
     groups:
       npm-production:
         dependency-type: production

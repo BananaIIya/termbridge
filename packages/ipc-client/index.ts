@@ -229,7 +229,7 @@ export class IpcSession {
       socket.on("data", (chunk) => {
         let messages: unknown[];
         try {
-          messages = parser.push(chunk);
+          messages = parser.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
         } catch {
           socket.destroy();
           return;

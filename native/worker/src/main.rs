@@ -185,7 +185,9 @@ async fn run() -> i32 {
     let pty_started_at = procs::start_time_ms(pty_pid);
     SHELL_PID.store(pty_pid, Ordering::SeqCst);
     // Reads happen on the pty-reader thread; the event loop only waits to write.
-    let master = match AsyncFd::with_interest(spawned.master, tokio::io::Interest::WRITABLE) {
+    // SAFETY: the AsyncFd takes ownership of the OwnedFd, which keeps that
+    // descriptor open and unchanged until the AsyncFd drops it.
+    let master = match unsafe { AsyncFd::register_with_interest(spawned.master, tokio::io::Interest::WRITABLE) } {
         Ok(fd) => Rc::new(fd),
         Err(error) => {
             log_line!("worker pty spawn failed: {error}");
