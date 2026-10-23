@@ -13,7 +13,7 @@ publish = false
 [workspace.dependencies]
 termbridge-common = { path = "common" }
 alacritty_terminal = { version = "=0.26.0", default-features = false }
-base64 = "0.22"
+base64 = "0.23"
 getrandom = "0.4"
 libc = "0.2.189"
 regex = "1.13"

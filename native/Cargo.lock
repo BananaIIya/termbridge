@@ -17,7 +17,7 @@ version = "0.26.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bda177466b9524d59f1b12f0dd30b68696788e9992a7e959021c4a0ed96fcf59"
 dependencies = [
- "base64",
+ "base64 0.22.1",
  "bitflags",
  "home",
  "libc",
@@ -52,6 +52,12 @@ name = "base64"
 version = "0.22.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
+
+[[package]]
+name = "base64"
+version = "0.23.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 
 [[package]]
 name = "bitflags"
@@ -165,7 +171,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -519,7 +525,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -670,7 +676,7 @@ dependencies = [
 name = "termbridge-common"
 version = "0.1.0"
 dependencies = [
- "base64",
+ "base64 0.23.1",
  "getrandom",
  "libc",
  "regex",
@@ -684,7 +690,7 @@ dependencies = [
 name = "termbridge-daemon"
 version = "0.1.0"
 dependencies = [
- "base64",
+ "base64 0.23.1",
  "getrandom",
  "libc",
  "regex",
@@ -701,7 +707,7 @@ name = "termbridge-worker"
 version = "0.1.0"
 dependencies = [
  "alacritty_terminal",
- "base64",
+ "base64 0.23.1",
  "getrandom",
  "libc",
  "regex",
